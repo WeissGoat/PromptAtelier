@@ -1,312 +1,442 @@
-import { Columns, History, Loader2, Plus, RotateCcw } from "lucide-react";
-import { useCallback, useState } from "react";
+import { FolderInput, ImagePlus, Loader2, Layers, Upload, X } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import { getVariantIdentityMap } from "../compare/runnableVariants";
-import type { BaseTemplate, CompareRound } from "../compare/types";
-import { useCompareBatchRunner, type RoundRunTask } from "../compare/useCompareBatchRunner";
-import { CompareWorkspaceProvider } from "../compare/CompareWorkspaceProvider";
-import { useCompareWorkspace } from "../compare/useCompareWorkspace";
-import { CompareIndexSidebar } from "../components/CompareIndexSidebar";
-import { CompareRoundSection } from "../components/CompareRoundSection";
-import { CompareTemplateBar } from "../components/CompareTemplateBar";
-import { DeepCompareModal } from "../components/DeepCompareModal";
-import { ImageDetailDialog, type ImageDetailItem } from "../components/ImageDetailDialog";
+import { errorMessage } from "../api/client";
+import { ArtistSidebar } from "../compare/v2/components/ArtistSidebar";
+import { CaseFocusView } from "../compare/v2/components/CaseFocusView";
+import { CompareToolbar } from "../compare/v2/components/CompareToolbar";
+import { DeepCompareModalV2 } from "../compare/v2/components/DeepCompareModalV2";
+import { DiffGroupView } from "../compare/v2/components/DiffGroupView";
+import { ExperimentBriefBanner } from "../compare/v2/components/ExperimentBriefBanner";
+import { ImportCasesModal } from "../compare/v2/components/ImportCasesModal";
+import { ImportFolderModal } from "../compare/v2/components/ImportFolderModal";
+import { MatrixView } from "../compare/v2/components/MatrixView";
+import { VariantRecipeDrawer } from "../compare/v2/components/VariantRecipeDrawer";
+import { getCaseDuplicateMap } from "../compare/v2/diffEngine";
+import { extractImageFilesFromDataTransfer } from "../compare/v2/dropFiles";
+import type { ComparePairItem, CompareViewMode, OpenCompareDetailPayload } from "../compare/v2/types";
+import { readCompareHashParams, useCompareV2Workspace } from "../compare/v2/useCompareV2Workspace";
+import "../compare/v2/compareV2.css";
+import { ImageDetailDialog } from "../components/ImageDetailDialog";
 import type { OpenImageNodeInCustom } from "../workspace/useOpenImageNodeInCustom";
 
-function CompareStudioContent({ onOpenNode }: { onOpenNode?: OpenImageNodeInCustom }) {
-  const {
-    state,
-    updateVariant,
-    addNewRound,
-    batchDeriveRounds,
-    openDeepCompare,
-    closeDeepCompare,
-    findVariant,
-    clearWorkspace,
-    restoreBackendWorkspace,
-  } = useCompareWorkspace();
-  const {
-    runVariant,
-    runRound,
-    runRoundsSequence,
-    queueProgress,
-    isBusy,
-    stop,
-  } = useCompareBatchRunner();
-
-  const [selectedVariantIds, setSelectedVariantIds] = useState<string[]>([]);
-  const [selectedDetailImage, setSelectedDetailImage] = useState<{
-    paths?: string[];
-    items?: ImageDetailItem[];
-    index: number;
-  } | null>(null);
-  const [activeRoundId, setActiveRoundId] = useState<string>(state.rounds[0]?.id || "");
-  const [isSidebarCollapsed, setIsSidebarCollapsed] = useState<boolean>(false);
-
-  function toggleSelectVariant(id: string) {
-    setSelectedVariantIds((prev) => {
-      if (prev.includes(id)) {
-        return prev.filter((item) => item !== id);
-      }
-      if (prev.length >= 2) {
-        return [prev[1], id];
-      }
-      return [...prev, id];
-    });
-  }
-
-  const leftVariant =
-    state.deepCompare.leftVariantId ? findVariant(state.deepCompare.leftVariantId)?.variant ?? null : null;
-  const rightVariant =
-    state.deepCompare.rightVariantId ? findVariant(state.deepCompare.rightVariantId)?.variant ?? null : null;
-
-  const canOpenDeepCompare =
-    selectedVariantIds.length === 2 &&
-    findVariant(selectedVariantIds[0])?.variant.resultImage &&
-    findVariant(selectedVariantIds[1])?.variant.resultImage;
-
-  const handleBatchDerive = useCallback(
-    (
-      sourceRound: CompareRound,
-      items: Array<{ template: BaseTemplate; filename: string }>,
-      autoRun: boolean,
-    ) => {
-      const createdRounds = batchDeriveRounds(sourceRound.id, items);
-      if (createdRounds.length === 0) return;
-
-      if (autoRun) {
-        const tasks: RoundRunTask[] = createdRounds.map((r) => {
-          const identityMap = getVariantIdentityMap(r.variants, r.template);
-          const runnable = r.variants.filter((v) => identityMap.get(v.id)?.isRunnable ?? true);
-          return {
-            roundId: r.id,
-            roundName: r.name,
-            template: r.template,
-            variants: runnable,
-          };
-        });
-
-        void runRoundsSequence(tasks, (roundId, variantId, patch) => {
-          updateVariant(roundId, variantId, patch);
-        });
-      }
-    },
-    [batchDeriveRounds, runRoundsSequence, updateVariant],
-  );
-
-  const [isRestoring, setIsRestoring] = useState(false);
-  const [restoreMessage, setRestoreMessage] = useState<string | null>(null);
-
-  const handleRestore = useCallback(async () => {
-    setIsRestoring(true);
-    setRestoreMessage(null);
-    try {
-      const ok = await restoreBackendWorkspace();
-      if (ok) {
-        setRestoreMessage("已恢复最近自动保存的批次与生成图片");
-        setTimeout(() => setRestoreMessage(null), 4000);
-      } else {
-        setRestoreMessage("未找到可恢复的服务端快照");
-        setTimeout(() => setRestoreMessage(null), 3000);
-      }
-    } finally {
-      setIsRestoring(false);
-    }
-  }, [restoreBackendWorkspace]);
-
-  return (
-    <main className="page-panel compare-page">
-      <div className="compare-page-header">
-        <div className="page-title">
-          <h2>Compare Studio (提示词对比工坊)</h2>
-          <span className="status-pill">
-            {state.rounds.length > 0 ? `${state.rounds.length} 轮批次` : "就绪"}
-          </span>
-          {restoreMessage ? (
-            <span style={{ fontSize: 12, color: "#10b981", marginLeft: 8, fontWeight: 500 }}>
-              {restoreMessage}
-            </span>
-          ) : null}
-        </div>
-        <div className="compare-header-actions" style={{ display: "flex", gap: 8, alignItems: "center" }}>
-          <button
-            className="secondary-button compact"
-            onClick={handleRestore}
-            disabled={isRestoring}
-            title="从服务端自动备份恢复最近对比批次"
-            type="button"
-          >
-            {isRestoring ? <Loader2 className="spinning" size={14} /> : <History size={14} />} 找回/恢复最近对比
-          </button>
-          {state.rounds.length > 0 ? (
-            <button
-              className="secondary-button compact"
-              onClick={clearWorkspace}
-              title="清空重置全部对比批次"
-              type="button"
-            >
-              <RotateCcw size={14} /> 清空工作区
-            </button>
-          ) : null}
-        </div>
-      </div>
-
-      {state.rounds.length === 0 ? (
-        <>
-          <CompareTemplateBar />
-          <div className="compare-page-footer-actions" style={{ display: "flex", flexDirection: "column", gap: 8, alignItems: "center" }}>
-            <button
-              className="add-round-downward-btn"
-              onClick={() => {
-                const newId = addNewRound();
-                setActiveRoundId(newId);
-              }}
-              type="button"
-            >
-              <Plus size={18} /> 往下新增新的一批对比 (New Batch Below)
-            </button>
-            <button
-              className="secondary-button"
-              onClick={handleRestore}
-              disabled={isRestoring}
-              title="从服务端自动保存恢复所有批次"
-              type="button"
-            >
-              {isRestoring ? <Loader2 className="spinning" size={16} /> : <History size={16} />} 恢复最近自动保存的对比工作区
-            </button>
-          </div>
-        </>
-      ) : (
-        <div className="compare-layout-body">
-          <CompareIndexSidebar
-            activeRoundId={activeRoundId}
-            isCollapsed={isSidebarCollapsed}
-            onSelectRound={setActiveRoundId}
-            onToggleCollapse={() => setIsSidebarCollapsed((prev) => !prev)}
-          />
-
-          <div className="compare-main-content">
-            {queueProgress ? (
-              <div className="compare-queue-progress-banner" role="status">
-                <div className="queue-progress-info">
-                  <Loader2 className="spinning" size={16} />
-                  <span>
-                    正在跨批次连续出图: 批次 <strong>{queueProgress.currentRoundIndex}/{queueProgress.totalRounds}</strong>
-                    {queueProgress.roundName ? ` (${queueProgress.roundName})` : ""} · 变体 <strong>{queueProgress.currentVariantIndex}/{queueProgress.totalVariants}</strong>
-                    {queueProgress.variantName ? ` [${queueProgress.variantName}]` : ""}
-                  </span>
-                </div>
-                <button className="secondary-button compact danger" onClick={stop} type="button">
-                  停止排队出图
-                </button>
-              </div>
-            ) : null}
-
-            <div className="compare-rounds-container">
-              {state.rounds.map((round) => (
-                <CompareRoundSection
-                  canDeleteRound={state.rounds.length > 1}
-                  isBusy={isBusy}
-                  key={round.id}
-                  onBatchDerive={handleBatchDerive}
-                  onOpenImageDetail={setSelectedDetailImage}
-                  onRunRound={(r, runnableVariants) =>
-                    runRound(runnableVariants ?? r.variants, r.template, (vId, patch) => {
-                      updateVariant(r.id, vId, patch);
-                    })
-                  }
-                  onRunVariant={(v) =>
-                    runVariant(v, round.template, (patch) => {
-                      updateVariant(round.id, v.id, patch);
-                    })
-                  }
-                  onToggleSelectVariant={toggleSelectVariant}
-                  round={round}
-                  selectedVariantIds={selectedVariantIds}
-                  template={round.template}
-                />
-              ))}
-            </div>
-
-            <div className="compare-page-footer-actions">
-              <button
-                className="add-round-downward-btn"
-                onClick={() => {
-                  const newId = addNewRound();
-                  setActiveRoundId(newId);
-                  setTimeout(() => {
-                    document.getElementById(`round-section-${newId}`)?.scrollIntoView({
-                      behavior: "smooth",
-                      block: "start",
-                    });
-                  }, 60);
-                }}
-                type="button"
-              >
-                <Plus size={18} /> 往下新增新的一批对比 (New Batch Below)
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Floating comparison bar when cards are selected */}
-      {selectedVariantIds.length > 0 ? (
-        <aside className="floating-compare-bar" role="toolbar">
-          <div className="floating-bar-info">
-            <span>已选择 {selectedVariantIds.length} / 2 张图片进行比对</span>
-          </div>
-
-          <div className="floating-bar-actions">
-            <button
-              className="primary-button compact"
-              disabled={!canOpenDeepCompare}
-              onClick={() => {
-                if (selectedVariantIds.length === 2) {
-                  openDeepCompare(selectedVariantIds[0], selectedVariantIds[1], "split");
-                }
-              }}
-              type="button"
-            >
-              <Columns size={14} /> 进入深度视觉对比 (Deep Compare)
-            </button>
-            <button
-              className="secondary-button compact"
-              onClick={() => setSelectedVariantIds([])}
-              type="button"
-            >
-              清空勾选
-            </button>
-          </div>
-        </aside>
-      ) : null}
-
-      {/* Deep Compare Modal */}
-      <DeepCompareModal
-        isOpen={state.deepCompare.isOpen}
-        leftVariant={leftVariant}
-        onClose={closeDeepCompare}
-        rightVariant={rightVariant}
-      />
-
-      {/* Image Detail Dialog (aligned with CustomStudio) */}
-      {selectedDetailImage ? (
-        <ImageDetailDialog
-          initialIndex={selectedDetailImage.index}
-          items={selectedDetailImage.items}
-          onClose={() => setSelectedDetailImage(null)}
-          onOpenNode={onOpenNode}
-          paths={selectedDetailImage.paths}
-        />
-      ) : null}
-    </main>
-  );
+function hasDraggedFiles(dt: DataTransfer | null): boolean {
+  if (!dt) return false;
+  if (dt.types && Array.from(dt.types).includes("Files")) return true;
+  return (dt.files?.length ?? 0) > 0;
 }
 
 export function CompareStudio({ onOpenNode }: { onOpenNode?: OpenImageNodeInCustom }) {
+  const ws = useCompareV2Workspace();
+
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [viewMode, setViewMode] = useState<CompareViewMode>(
+    () => readCompareHashParams().view ?? "matrix",
+  );
+
+  useEffect(() => {
+    function syncViewFromHash() {
+      const hp = readCompareHashParams();
+      if (hp.view) setViewMode(hp.view);
+    }
+    window.addEventListener("hashchange", syncViewFromHash);
+    return () => window.removeEventListener("hashchange", syncViewFromHash);
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    if (!window.location.hash.startsWith("#/compare")) return;
+    if (!ws.activeArtistId && !ws.activeExperimentId) return;
+    const params = new URLSearchParams();
+    if (ws.activeArtistId) params.set("artist", ws.activeArtistId);
+    if (ws.activeExperimentId) params.set("exp", ws.activeExperimentId);
+    params.set("view", viewMode);
+    const nextHash = `#/compare?${params.toString()}`;
+    if (window.location.hash !== nextHash) {
+      window.history.replaceState(null, "", nextHash);
+    }
+  }, [viewMode, ws.activeArtistId, ws.activeExperimentId]);
+  const [recipeDrawerOpen, setRecipeDrawerOpen] = useState(false);
+  const [sweepModalOpen, setSweepModalOpen] = useState(false);
+  const [importCasesOpen, setImportCasesOpen] = useState(false);
+  const [droppedFiles, setDroppedFiles] = useState<File[] | null>(null);
+  const [isGlobalDragging, setIsGlobalDragging] = useState(false);
+  const dragDepthRef = useRef(0);
+
+  const [importFolderState, setImportFolderState] = useState<{
+    isOpen: boolean;
+    mode: "create_new" | "append_current";
+  }>({ isOpen: false, mode: "create_new" });
+
+  const [deepCompareState, setDeepCompareState] = useState<{
+    isOpen: boolean;
+    items: ComparePairItem[];
+    startIndex: number;
+  }>({ isOpen: false, items: [], startIndex: 0 });
+
+  const [detailState, setDetailState] = useState<OpenCompareDetailPayload | null>(null);
+
+  const isRunning = Boolean(
+    ws.activeJob && ["queued", "running", "cancelling"].includes(ws.activeJob.status),
+  );
+
+  const pendingCount = useMemo(() => {
+    if (!ws.experiment) return 0;
+    let count = 0;
+    for (const sc of ws.experiment.cases) {
+      const row = ws.experiment.cells[sc.id] ?? {};
+      const dupMap = getCaseDuplicateMap(sc, ws.experiment.variants, row);
+      for (const variant of ws.experiment.variants) {
+        const info = dupMap.get(variant.id);
+        if (!info?.isRunnable) continue;
+        const cell = row[variant.id];
+        if (cell?.status !== "succeeded" || !cell.resultImage?.path) {
+          count += 1;
+        }
+      }
+    }
+    return count;
+  }, [ws.experiment]);
+
+  const openDroppedFiles = useCallback((files: File[]) => {
+    if (files.length === 0) return;
+    setDroppedFiles(files);
+    setImportCasesOpen(true);
+  }, []);
+
+  // Global drag-and-drop prevention + recursive file/folder extraction
+  useEffect(() => {
+    function onDragEnter(e: DragEvent) {
+      if (!hasDraggedFiles(e.dataTransfer)) return;
+      e.preventDefault();
+      dragDepthRef.current += 1;
+      setIsGlobalDragging(true);
+    }
+
+    function onDragOver(e: DragEvent) {
+      if (!hasDraggedFiles(e.dataTransfer)) return;
+      e.preventDefault();
+      if (e.dataTransfer) {
+        e.dataTransfer.dropEffect = "copy";
+      }
+    }
+
+    function onDragLeave(e: DragEvent) {
+      if (!hasDraggedFiles(e.dataTransfer)) return;
+      dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+      if (dragDepthRef.current === 0) {
+        setIsGlobalDragging(false);
+      }
+    }
+
+    function onDrop(e: DragEvent) {
+      if (!hasDraggedFiles(e.dataTransfer)) return;
+      e.preventDefault();
+      dragDepthRef.current = 0;
+      setIsGlobalDragging(false);
+      void extractImageFilesFromDataTransfer(e.dataTransfer).then((files) => {
+        if (files.length > 0) {
+          openDroppedFiles(files);
+        }
+      });
+    }
+
+    window.addEventListener("dragenter", onDragEnter);
+    window.addEventListener("dragover", onDragOver);
+    window.addEventListener("dragleave", onDragLeave);
+    window.addEventListener("drop", onDrop);
+    return () => {
+      window.removeEventListener("dragenter", onDragEnter);
+      window.removeEventListener("dragover", onDragOver);
+      window.removeEventListener("dragleave", onDragLeave);
+      window.removeEventListener("drop", onDrop);
+    };
+  }, [openDroppedFiles]);
+
+  // Global paste
+  useEffect(() => {
+    function onPaste(e: ClipboardEvent) {
+      if (importCasesOpen || importFolderState.isOpen || deepCompareState.isOpen) return;
+      const items = e.clipboardData?.items;
+      if (!items) return;
+      const files: File[] = [];
+      for (const item of items) {
+        if (item.kind === "file" && item.type.startsWith("image/")) {
+          const f = item.getAsFile();
+          if (f) files.push(f);
+        }
+      }
+      if (files.length > 0) {
+        openDroppedFiles(files);
+      }
+    }
+    window.addEventListener("paste", onPaste);
+    return () => window.removeEventListener("paste", onPaste);
+  }, [deepCompareState.isOpen, importCasesOpen, importFolderState.isOpen, openDroppedFiles]);
+
   return (
-    <CompareWorkspaceProvider>
-      <CompareStudioContent onOpenNode={onOpenNode} />
-    </CompareWorkspaceProvider>
+    <div className="cv2-shell" data-testid="compare-studio-v2">
+      {isGlobalDragging && !importCasesOpen ? (
+        <div className="cv2-global-drop-overlay" data-testid="cv2-global-drop-overlay">
+          <div className="cv2-global-drop-card">
+            <Upload size={26} />
+            <span>松开即可导入拖入的图片或文件夹中的图片</span>
+          </div>
+        </div>
+      ) : null}
+
+      <ArtistSidebar
+        activeArtistId={ws.activeArtistId}
+        activeExperimentId={ws.activeExperimentId}
+        index={ws.index}
+        isCollapsed={sidebarCollapsed}
+        onCreateArtist={async (name) => {
+          await ws.addArtist(name);
+        }}
+        onCreateExperiment={async (artistId, name) => {
+          await ws.addExperiment(artistId, name);
+        }}
+        onDeleteArtist={ws.removeArtist}
+        onDeleteExperiment={ws.removeExperiment}
+        onImportFolderNew={() => setImportFolderState({ isOpen: true, mode: "create_new" })}
+        onRenameArtist={ws.renameArtist}
+        onSelectArtist={(id) => void ws.selectArtist(id)}
+        onSelectExperiment={(id) => void ws.selectExperiment(id)}
+        onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
+      />
+
+      <main className="cv2-main">
+        <CompareToolbar
+          activeJob={ws.activeJob}
+          artist={ws.activeArtist}
+          experiment={ws.experiment}
+          onCancelRun={() => void ws.cancelActiveRun()}
+          onChangeViewMode={setViewMode}
+          onOpenImportCases={() => {
+            setDroppedFiles(null);
+            setImportCasesOpen(true);
+          }}
+          onOpenImportFolderAppend={() =>
+            setImportFolderState({ isOpen: true, mode: "append_current" })
+          }
+          onOpenSweep={() => {
+            setRecipeDrawerOpen(true);
+            setSweepModalOpen(true);
+          }}
+          onRenameExperiment={ws.renameExperiment}
+          onResumeRun={() => void ws.resumeActiveRun()}
+          onRunPending={() => {
+            void ws.runCells(undefined, true).catch((err) => ws.setError(errorMessage(err)));
+          }}
+          onSyncNow={() => void ws.syncNow()}
+          onToggleRecipeDrawer={() => setRecipeDrawerOpen((o) => !o)}
+          pendingCount={pendingCount}
+          recipeDrawerOpen={recipeDrawerOpen}
+          viewMode={viewMode}
+        />
+
+        {ws.experiment ? (
+          <VariantRecipeDrawer
+            experiment={ws.experiment}
+            isOpen={recipeDrawerOpen}
+            onAddSweep={ws.addSweepVariants}
+            onAddVariant={ws.addVariant}
+            onClose={() => setRecipeDrawerOpen(false)}
+            onCloseSweep={() => setSweepModalOpen(false)}
+            onDuplicateVariant={ws.duplicateVariant}
+            onRemoveVariant={ws.removeVariant}
+            onReorderVariants={ws.reorderVariants}
+            onUpdateVariant={ws.updateVariant}
+            sweepModalOpen={sweepModalOpen}
+          />
+        ) : null}
+
+        <div className="cv2-canvas">
+          {ws.error ? (
+            <div className="cv2-error-bar">
+              <span>{ws.error}</span>
+              <button className="cv2-icon-btn xs" onClick={() => ws.setError(null)} type="button">
+                <X size={12} />
+              </button>
+            </div>
+          ) : null}
+
+          <ExperimentBriefBanner brief={ws.experiment?.brief} />
+
+          {ws.loadingIndex || ws.loadingExperiment ? (
+            <div className="cv2-empty-state">
+              <Loader2 className="spinning" size={24} />
+              <span>正在加载 Compare Studio 工作区...</span>
+            </div>
+          ) : !ws.experiment ? (
+            <div className="cv2-empty-state">
+              <Layers size={32} />
+              <h3 style={{ margin: 0 }}>按画师管理的提示词与参数对比工坊</h3>
+              <p className="cv2-hint" style={{ margin: 0 }}>
+                拖入图片或文件夹、Ctrl+V 粘贴图片自动按画师归类，或从左侧「导入目录新建实验」扫描本地脚本对比文件夹。
+              </p>
+              <div className="cv2-empty-actions">
+                <button
+                  className="cv2-btn primary"
+                  onClick={() => {
+                    setDroppedFiles(null);
+                    setImportCasesOpen(true);
+                  }}
+                  type="button"
+                >
+                  <ImagePlus size={15} /> 导入测试底图
+                </button>
+                <button
+                  className="cv2-btn secondary"
+                  onClick={() => setImportFolderState({ isOpen: true, mode: "create_new" })}
+                  type="button"
+                >
+                  <FolderInput size={15} /> 导入目录新建实验
+                </button>
+              </div>
+            </div>
+          ) : ws.experiment.cases.length === 0 ? (
+            <div className="cv2-empty-state">
+              <ImagePlus size={30} />
+              <h3 style={{ margin: 0 }}>当前实验「{ws.experiment.name}」还没有底图</h3>
+              <p className="cv2-hint" style={{ margin: 0 }}>
+                拖拽 PNG 或文件夹到页面任意处、Ctrl+V 粘贴图片，或点击下方按钮导入底图 / 追加本地对比目录。
+              </p>
+              <div className="cv2-empty-actions">
+                <button
+                  className="cv2-btn primary"
+                  onClick={() => {
+                    setDroppedFiles(null);
+                    setImportCasesOpen(true);
+                  }}
+                  type="button"
+                >
+                  <ImagePlus size={14} /> 导入测试底图
+                </button>
+                <button
+                  className="cv2-btn secondary"
+                  onClick={() => setImportFolderState({ isOpen: true, mode: "append_current" })}
+                  type="button"
+                >
+                  <FolderInput size={14} /> 追加对比目录
+                </button>
+              </div>
+            </div>
+          ) : viewMode === "matrix" ? (
+            <MatrixView
+              experiment={ws.experiment}
+              isRunning={isRunning}
+              onOpenDeepCompare={(items, startIndex) =>
+                setDeepCompareState({ isOpen: true, items, startIndex })
+              }
+              onOpenImageDetail={setDetailState}
+              onRateCell={(cid, vid, rating) => void ws.rateCell(cid, vid, rating)}
+              onRemoveCase={ws.removeCase}
+              onRunCells={(cellKeys, skipCompleted) => {
+                void ws
+                  .runCells(cellKeys, skipCompleted)
+                  .catch((err) => ws.setError(errorMessage(err)));
+              }}
+              onToggleVariantVisible={(vid, visible) =>
+                ws.updateVariant(vid, { visible }, true)
+              }
+            />
+          ) : viewMode === "diff-group" ? (
+            <DiffGroupView
+              artistId={ws.activeArtistId}
+              experiment={ws.experiment}
+              onOpenDeepCompare={(items, startIndex) =>
+                setDeepCompareState({ isOpen: true, items, startIndex })
+              }
+              onOpenImageDetail={setDetailState}
+              onRateCell={(cid, vid, rating, expId) => void ws.rateCell(cid, vid, rating, expId)}
+            />
+          ) : (
+            <CaseFocusView
+              experiment={ws.experiment}
+              isRunning={isRunning}
+              onOpenDeepCompare={(items, startIndex) =>
+                setDeepCompareState({ isOpen: true, items, startIndex })
+              }
+              onOpenImageDetail={setDetailState}
+              onRateCell={(cid, vid, rating) => void ws.rateCell(cid, vid, rating)}
+              onRunCells={(cellKeys, skipCompleted) => {
+                void ws
+                  .runCells(cellKeys, skipCompleted)
+                  .catch((err) => ws.setError(errorMessage(err)));
+              }}
+            />
+          )}
+        </div>
+      </main>
+
+      <DeepCompareModalV2
+        initialIndex={deepCompareState.startIndex}
+        isOpen={deepCompareState.isOpen}
+        items={deepCompareState.items}
+        onClose={() => setDeepCompareState((prev) => ({ ...prev, isOpen: false }))}
+        onNoteItem={(item, note) => {
+          if (!item.rightVariantId) return;
+          void ws.noteCell(item.caseId, item.rightVariantId, note, item.experimentId);
+          const trimmed = note.trim() || undefined;
+          setDeepCompareState((prev) => ({
+            ...prev,
+            items: prev.items.map((it) =>
+              it.id === item.id ? { ...it, note: trimmed } : it,
+            ),
+          }));
+        }}
+        onRateItem={(item, rating) => {
+          if (!item.rightVariantId) return;
+          void ws.rateCell(item.caseId, item.rightVariantId, rating, item.experimentId);
+          setDeepCompareState((prev) => ({
+            ...prev,
+            items: prev.items.map((it) =>
+              it.id === item.id ? { ...it, rating: rating ?? undefined } : it,
+            ),
+          }));
+        }}
+      />
+
+      <ImportCasesModal
+        hasActiveExperiment={Boolean(ws.experiment)}
+        initialFiles={droppedFiles}
+        isOpen={importCasesOpen}
+        onClose={() => {
+          setImportCasesOpen(false);
+          setDroppedFiles(null);
+        }}
+        onCommit={ws.addInspectedCases}
+      />
+
+      <ImportFolderModal
+        currentExperiment={
+          ws.experiment
+            ? {
+                id: ws.experiment.id,
+                name: ws.experiment.name,
+                artistName: ws.activeArtist?.name,
+              }
+            : null
+        }
+        defaultMode={importFolderState.mode}
+        isOpen={importFolderState.isOpen}
+        onClose={() => setImportFolderState((prev) => ({ ...prev, isOpen: false }))}
+        onImported={async ({ artistId, expId }) => {
+          await ws.refreshIndex(artistId ?? null, expId ?? null);
+        }}
+      />
+
+      {detailState && ((detailState.items?.length ?? 0) > 0 || (detailState.series?.length ?? 0) > 0) ? (
+        <ImageDetailDialog
+          initialIndex={detailState.index}
+          initialSeriesIndex={detailState.seriesIndex}
+          items={detailState.items}
+          onClose={() => setDetailState(null)}
+          onOpenNode={onOpenNode}
+          series={detailState.series}
+        />
+      ) : null}
+    </div>
   );
 }

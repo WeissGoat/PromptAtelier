@@ -1,0 +1,367 @@
+import type { ImageDetailItem, ImageDetailSeries } from "../../components/ImageDetailDialog";
+import type { BaseTemplate } from "../types";
+
+export type OpenCompareDetailPayload = {
+  items?: ImageDetailItem[];
+  index: number;
+  series?: ImageDetailSeries[];
+  seriesIndex?: number;
+};
+
+export type CellRating = "star" | "pass" | "fail";
+export type DiffKind = "prompt" | "negative" | "cfg" | "params" | "vibe";
+export type CompareViewMode = "matrix" | "diff-group" | "case-focus";
+export type DiffGroupDisplayMode = "grid" | "pair";
+export type DeepCompareVisualMode = "split" | "flicker" | "side-by-side";
+
+export type SourceVibeSummary = {
+  count: number;
+  hashes: string[];
+  strengths: number[];
+  infoExtracted: number[];
+  label?: string | null;
+};
+
+export type CompareTemplateV2 = BaseTemplate & {
+  cfg_rescale?: number | null;
+  noise_schedule?: string | null;
+  skip_cfg_above_sigma?: number | null;
+  smea?: boolean | null;
+  smea_dyn?: boolean | null;
+  vibeSummary?: SourceVibeSummary;
+};
+
+export type CompareArtist = {
+  id: string;
+  name: string;
+  nodeRef?: string | null;
+  coverPath?: string | null;
+  pinned?: boolean;
+  createdAt: string;
+};
+
+export type CompareExperimentSummary = {
+  id: string;
+  artistId: string;
+  name: string;
+  description?: string;
+  briefGoal?: string;
+  caseCount: number;
+  variantCount: number;
+  runnableCount: number;
+  succeededCount: number;
+  activeJobId?: string | null;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type ExperimentBrief = {
+  goal?: string;
+  hypothesis?: string;
+  planSummary?: string;
+  conclusion?: string;
+  tags?: string[];
+  updatedBy?: string;
+  updatedAt?: string;
+};
+
+export type CompareIndexV2 = {
+  schema: string;
+  artists: CompareArtist[];
+  experiments: CompareExperimentSummary[];
+  external_roots: string[];
+  legacy_migrated: boolean;
+  legacy_backup_path?: string | null;
+  legacy_available?: boolean;
+};
+
+export type SourceCase = {
+  id: string;
+  name: string;
+  artist?: string | null;
+  character?: string | null;
+  action?: string | null;
+  template: CompareTemplateV2;
+};
+
+export type NumericOverride = {
+  mode: "set" | "delta";
+  value: number;
+};
+
+export type ParamOverrides = {
+  scale?: NumericOverride;
+  cfg_rescale?: NumericOverride;
+  steps?: number;
+  sampler?: string;
+  noise_schedule?: string;
+  model?: string;
+  seed?: number | null;
+  seedOffset?: number;
+  smea?: boolean;
+  smea_dyn?: boolean;
+  skip_cfg_above_sigma?: number | null;
+};
+
+export type VibeOverride =
+  | { mode: "inherit" }
+  | { mode: "off" }
+  | {
+      mode: "adjust_source";
+      strengths?: number[];
+      strengthScale?: number;
+      strengthDelta?: number;
+      infoExtracted?: number[];
+    }
+  | {
+      mode: "artist_vibe";
+      artistRef: string;
+      strengths?: number[];
+      strengthScale?: number;
+      strengthDelta?: number;
+      infoExtracted?: number[];
+    }
+  | {
+      mode: "image_vibe";
+      paths: string[];
+      strengths?: number[];
+      infoExtracted?: number[];
+    };
+
+export type ImportedVibeSignature = {
+  count: number;
+  hashes: string[];
+  strengths: number[];
+  infoExtracted: number[];
+  label?: string | null;
+};
+
+export type RegexReplaceRule = {
+  pattern: string;
+  replacement: string;
+  flags?: string;
+};
+
+export type VariantSpec = {
+  id: string;
+  name: string;
+  role: "baseline" | "variant";
+  order: number;
+  visible: boolean;
+  promptDiff?: {
+    added: string[];
+    removed: string[];
+    replaced?: Array<{ from: string; to: string }>;
+    regexReplaces?: RegexReplaceRule[];
+  };
+  negativeDiff?: {
+    added: string[];
+    removed: string[];
+    replaced?: Array<{ from: string; to: string }>;
+    regexReplaces?: RegexReplaceRule[];
+  };
+  paramOverrides?: ParamOverrides;
+  vibeOverride?: VibeOverride;
+  importedVibeSignature?: ImportedVibeSignature;
+};
+
+export type ParamChangeItem = {
+  key: string;
+  label: string;
+  from: string | number | null | undefined;
+  to: string | number | null | undefined;
+};
+
+export type ActualCellDiff = {
+  promptAdded: string[];
+  promptRemoved: string[];
+  negativeAdded: string[];
+  negativeRemoved: string[];
+  paramChanges: ParamChangeItem[];
+  vibeChange?: {
+    mode: string;
+    fromSummary: string;
+    toSummary: string;
+    label: string;
+  } | null;
+};
+
+export type CellOverride = {
+  prompt?: string;
+  negative?: string;
+  seed?: number;
+};
+
+export type CellResult = {
+  status: "idle" | "queued" | "running" | "succeeded" | "failed";
+  jobId?: string | null;
+  resultImage?: {
+    path: string;
+    seed?: number | null;
+    durationMs?: number;
+  };
+  error?: string;
+  rating?: CellRating;
+  note?: string;
+  cellOverride?: CellOverride;
+  actualDiff?: ActualCellDiff;
+  actualDiffKey?: string;
+  diffKinds?: DiffKind[];
+  isNoOp?: boolean;
+};
+
+export type CompareExperiment = {
+  schema: string;
+  id: string;
+  artistId: string;
+  name: string;
+  description?: string;
+  brief?: ExperimentBrief | null;
+  cases: SourceCase[];
+  variants: VariantSpec[];
+  cells: Record<string, Record<string, CellResult>>;
+  activeJobId?: string | null;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type EffectiveResolvedCell = {
+  effectivePrompt: string;
+  effectiveNegative: string;
+  effectiveParams: {
+    scale: number;
+    cfg_rescale: number | null;
+    steps: number;
+    sampler: string;
+    noise_schedule: string | null;
+    model: string;
+    seed: number;
+    smea?: boolean | null;
+    smea_dyn?: boolean | null;
+    skip_cfg_above_sigma?: number | null;
+  };
+  effectiveVibe: {
+    mode: string;
+    count: number;
+    hashes: string[];
+    strengths: number[];
+    infoExtracted: number[];
+    label?: string | null;
+    artistRef?: string;
+    strengthScale?: number;
+    strengthDelta?: number;
+    paths?: string[];
+  };
+  actualDiff: ActualCellDiff;
+  actualDiffKey: string;
+  diffKinds: DiffKind[];
+  isNoOp: boolean;
+  effectiveSignature: string;
+};
+
+export type DiffBadge = {
+  text: string;
+  tone: "added" | "removed" | "replaced" | "cfg" | "params" | "vibe" | "baseline" | "noop";
+};
+
+export type DiffGroupItem = {
+  experimentId: string;
+  experimentName: string;
+  caseId: string;
+  caseName: string;
+  variantId: string;
+  variantName: string;
+  sourcePath?: string | null;
+  baselinePath?: string | null;
+  resultPath?: string | null;
+  status: CellResult["status"];
+  rating?: CellRating;
+  note?: string;
+  isNoOp: boolean;
+  actualDiff: ActualCellDiff;
+  actualDiffKey: string;
+  diffKinds: DiffKind[];
+  effectiveParams: EffectiveResolvedCell["effectiveParams"];
+  effectiveVibe: EffectiveResolvedCell["effectiveVibe"];
+  effectivePrompt: string;
+};
+
+export type DiffGroup = {
+  key: string;
+  label: string;
+  isBaseline: boolean;
+  diffKinds: DiffKind[];
+  actualDiff: ActualCellDiff;
+  totalCount: number;
+  succeededCount: number;
+  ratings: { star: number; pass: number; fail: number };
+  items: DiffGroupItem[];
+};
+
+export type FolderScanResult = {
+  path: string;
+  mode: "single_folder" | "multi_folder";
+  total_case_dirs: number;
+  scanned_count: number;
+  offset: number;
+  limit: number;
+  total_images_scanned: number;
+  artists: Array<{ name: string; caseCount: number }>;
+  variant_signatures: Array<{ key: string; name: string; count: number; isBaseline: boolean }>;
+  sample_cases: Array<{
+    name: string;
+    path: string;
+    artist: string;
+    character?: string | null;
+    imageCount: number;
+    seed?: number | null;
+    variants: string[];
+  }>;
+};
+
+export type CompareBatchJobSnapshot = {
+  schema?: string;
+  experimentId: string;
+  experimentName?: string;
+  total: number;
+  counts: {
+    queued: number;
+    running: number;
+    succeeded: number;
+    failed: number;
+    cancelled: number;
+  };
+  aborted_reason?: string;
+  items: Array<{
+    index: number;
+    caseId: string;
+    caseName?: string;
+    variantId: string;
+    variantName?: string;
+    status: string;
+    error?: string | null;
+    resultImage?: { path: string; seed?: number; durationMs?: number } | null;
+  }>;
+};
+
+export type ComparePairSide = {
+  label: string;
+  path: string;
+  prompt?: string;
+  params?: EffectiveResolvedCell["effectiveParams"];
+  vibe?: EffectiveResolvedCell["effectiveVibe"];
+  actualDiff?: ActualCellDiff;
+};
+
+export type ComparePairItem = {
+  id: string;
+  experimentId: string;
+  caseId: string;
+  caseName: string;
+  leftVariantId?: string;
+  rightVariantId?: string;
+  left: ComparePairSide;
+  right: ComparePairSide;
+  rating?: CellRating;
+  note?: string;
+};

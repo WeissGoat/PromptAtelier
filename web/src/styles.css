@@ -1472,6 +1472,41 @@
   border-color: var(--accent);
 }
 
+.detail-quick-nav-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.detail-nav-pill-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 4px 8px;
+  font-size: 12px;
+  color: var(--on-inverse);
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 5px;
+  cursor: pointer;
+}
+
+.detail-nav-pill-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.detail-nav-pill-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.detail-series-label {
+  font-size: 11px;
+  color: var(--text-4);
+  padding: 0 3px;
+}
+
 .reference-swap-btn {
   background: var(--inverse);
   color: var(--accent-muted);

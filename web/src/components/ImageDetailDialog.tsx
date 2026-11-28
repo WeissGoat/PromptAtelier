@@ -1,8 +1,10 @@
 import {
   ArrowUpRight,
   ArrowLeftRight,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
   Columns,
   Dices,
   Eye,
@@ -12,28 +14,37 @@ import {
   Sparkles,
   X,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import { apiGet, apiPost, apiUrl, errorMessage, thumbUrl } from "../api/client";
 import type {
-  ImageMetadataResponse,
   ImageParameterDiffItem,
   ImageParameterDiffResponse,
+  ImageMetadataResponse,
 } from "../api/types";
 import { formatImageTiming } from "../generation/timing";
 import type { OpenImageNodeInCustom } from "../workspace/useOpenImageNodeInCustom";
 
 export type ImageDetailItem = {
   path: string;
+  columnKey?: string;
   label?: string;
   name?: string;
   badge?: string;
   isControlGroup?: boolean;
 };
 
+export type ImageDetailSeries = {
+  id: string;
+  title: string;
+  items: ImageDetailItem[];
+};
+
 type ImageDetailDialogProps = {
   paths?: string[];
   items?: ImageDetailItem[];
+  series?: ImageDetailSeries[];
+  initialSeriesIndex?: number;
   initialIndex: number;
   onClose(): void;
   onOpenNode?: OpenImageNodeInCustom;
@@ -322,8 +333,23 @@ function DiffGroup({
   );
 }
 
-export function ImageDetailDialog({ paths, items, initialIndex, onClose, onOpenNode }: ImageDetailDialogProps) {
+export function ImageDetailDialog({
+  paths,
+  items,
+  series,
+  initialSeriesIndex = 0,
+  initialIndex,
+  onClose,
+  onOpenNode,
+}: ImageDetailDialogProps) {
+  const safeSeries = useMemo(() => (series && series.length > 0 ? series : null), [series]);
+  const [seriesIndex, setSeriesIndex] = useState(() =>
+    safeSeries ? Math.min(Math.max(initialSeriesIndex, 0), safeSeries.length - 1) : 0,
+  );
+  const activeSeries = safeSeries ? safeSeries[Math.min(seriesIndex, safeSeries.length - 1)] : null;
+
   const resolvedItems: ImageDetailItem[] = useMemo(() => {
+    if (activeSeries && activeSeries.items.length > 0) return activeSeries.items;
     if (items && items.length > 0) return items;
     if (paths && paths.length > 0) {
       return paths.map((p, idx) => ({
@@ -333,18 +359,24 @@ export function ImageDetailDialog({ paths, items, initialIndex, onClose, onOpenN
       }));
     }
     return [];
-  }, [items, paths]);
+  }, [activeSeries, items, paths]);
 
   const safeInitialIndex = Math.min(Math.max(initialIndex, 0), Math.max(resolvedItems.length - 1, 0));
   const [currentIndex, setCurrentIndex] = useState(safeInitialIndex);
 
-  // Initialize reference index: if safeInitialIndex > 0, default to control group or 0; if at 0, default to null
+  const hasExplicitItems = Boolean(safeSeries || (items && items.length > 0));
+  // Initialize reference index: if safeInitialIndex > 0, default to control group or 0;
+  // for explicit Compare items/series opened at index 0 (e.g. 底图原图), pick control group or index 1.
   const [referenceIndex, setReferenceIndex] = useState<number | null>(() => {
     if (resolvedItems.length <= 1) return null;
     if (safeInitialIndex > 0) {
       const ctrlIdx = resolvedItems.findIndex((item) => item.isControlGroup);
       if (ctrlIdx >= 0 && ctrlIdx !== safeInitialIndex) return ctrlIdx;
       return 0;
+    }
+    if (hasExplicitItems) {
+      const ctrlIdx = resolvedItems.findIndex((item, idx) => idx !== 0 && item.isControlGroup);
+      return ctrlIdx >= 0 ? ctrlIdx : 1;
     }
     return null;
   });
@@ -381,6 +413,8 @@ export function ImageDetailDialog({ paths, items, initialIndex, onClose, onOpenN
 
   const hasPrevious = currentIndex > 0;
   const hasNext = currentIndex < resolvedItems.length - 1;
+  const hasPrevSeries = Boolean(safeSeries && seriesIndex > 0);
+  const hasNextSeries = Boolean(safeSeries && seriesIndex < safeSeries.length - 1);
 
   function handleSelectCurrent(newIndex: number) {
     setCurrentIndex(newIndex);
@@ -391,6 +425,38 @@ export function ImageDetailDialog({ paths, items, initialIndex, onClose, onOpenN
       // If user chooses current to be the same as reference, pick an alternative reference
       setReferenceIndex(newIndex === 0 ? (resolvedItems.length > 1 ? 1 : null) : 0);
     }
+  }
+
+  function handleSelectSeries(nextSeriesIdx: number) {
+    if (!safeSeries || nextSeriesIdx < 0 || nextSeriesIdx >= safeSeries.length) return;
+    const nextItems = safeSeries[nextSeriesIdx].items;
+    const targetKey = currentItem?.columnKey ?? currentItem?.label;
+    const refKey = referenceItem?.columnKey ?? referenceItem?.label;
+
+    let matchedCur = targetKey
+      ? nextItems.findIndex((it) => (it.columnKey ?? it.label) === targetKey)
+      : -1;
+    if (matchedCur < 0) {
+      matchedCur = Math.min(currentIndex, Math.max(0, nextItems.length - 1));
+    }
+
+    let matchedRef: number | null = refKey
+      ? nextItems.findIndex((it) => (it.columnKey ?? it.label) === refKey)
+      : -1;
+    if (matchedRef < 0 || matchedRef === matchedCur) {
+      const ctrlIdx = nextItems.findIndex((it, idx) => idx !== matchedCur && it.isControlGroup);
+      if (ctrlIdx >= 0) {
+        matchedRef = ctrlIdx;
+      } else if (nextItems.length > 1) {
+        matchedRef = matchedCur === 0 ? 1 : 0;
+      } else {
+        matchedRef = null;
+      }
+    }
+
+    setSeriesIndex(nextSeriesIdx);
+    setCurrentIndex(matchedCur);
+    setReferenceIndex(matchedRef);
   }
 
   // Fetch metadata for currently viewed image
@@ -468,7 +534,7 @@ export function ImageDetailDialog({ paths, items, initialIndex, onClose, onOpenN
     };
   }, [isDraggingSlider]);
 
-  // Keyboard navigation
+  // Keyboard navigation: ←/→ step columns in every view, ↑/↓ step rows/cases, Space flips flicker
   useEffect(() => {
     function handleKeyDown(event: KeyboardEvent) {
       if (event.key === "Escape") {
@@ -478,20 +544,29 @@ export function ImageDetailDialog({ paths, items, initialIndex, onClose, onOpenN
       const target = event.target;
       if (target instanceof Element && target.matches("input, textarea, select")) return;
 
-      if (compareMode === "flicker") {
-        if (event.key === " " || event.key === "ArrowLeft" || event.key === "ArrowRight") {
-          event.preventDefault();
-          setFlickerTarget((prev) => (prev === "current" ? "reference" : "current"));
-          return;
-        }
+      if (compareMode === "flicker" && event.key === " ") {
+        event.preventDefault();
+        setFlickerTarget((prev) => (prev === "current" ? "reference" : "current"));
+        return;
       }
 
-      if (event.key === "ArrowLeft") handleSelectCurrent(Math.max(0, currentIndex - 1));
-      if (event.key === "ArrowRight") handleSelectCurrent(Math.min(resolvedItems.length - 1, currentIndex + 1));
+      if (event.key === "ArrowLeft") {
+        event.preventDefault();
+        handleSelectCurrent(Math.max(0, currentIndex - 1));
+      } else if (event.key === "ArrowRight") {
+        event.preventDefault();
+        handleSelectCurrent(Math.min(resolvedItems.length - 1, currentIndex + 1));
+      } else if (event.key === "ArrowUp" && safeSeries && seriesIndex > 0) {
+        event.preventDefault();
+        handleSelectSeries(seriesIndex - 1);
+      } else if (event.key === "ArrowDown" && safeSeries && seriesIndex < safeSeries.length - 1) {
+        event.preventDefault();
+        handleSelectSeries(seriesIndex + 1);
+      }
     }
     document.addEventListener("keydown", handleKeyDown);
     return () => document.removeEventListener("keydown", handleKeyDown);
-  }, [compareMode, currentIndex, onClose, resolvedItems.length, referenceIndex]);
+  }, [compareMode, currentIndex, onClose, resolvedItems.length, referenceIndex, safeSeries, seriesIndex]);
 
   const comfyui = parameter(metadata, "backend") === "comfyui";
   const commonParameters = useMemo(() => {
@@ -563,10 +638,12 @@ export function ImageDetailDialog({ paths, items, initialIndex, onClose, onOpenN
         <header className="image-detail-header">
           <div>
             <div className="image-detail-title-row">
-              <h2>{metadata?.filename ?? currentItem?.name ?? currentItem?.label ?? "图片详情"}</h2>
-              {currentItem?.label && currentItem.label !== metadata?.filename ? (
-                <span className="image-detail-variant-name">{currentItem.label}</span>
-              ) : null}
+              <h2>
+                {activeSeries ? `${activeSeries.title} · ` : ""}
+                {currentItem?.label && currentItem.label !== metadata?.filename
+                  ? currentItem.label
+                  : (metadata?.filename ?? currentItem?.name ?? "图片详情")}
+              </h2>
               {currentItem?.badge ? (
                 <span className="image-detail-badge">{currentItem.badge}</span>
               ) : null}
@@ -608,6 +685,34 @@ export function ImageDetailDialog({ paths, items, initialIndex, onClose, onOpenN
                   <Sparkles size={13} /> 瞬切闪烁
                 </button>
               </div>
+
+              {safeSeries && safeSeries.length > 1 ? (
+                <div className="detail-quick-nav-group">
+                  <button
+                    aria-label="上一行"
+                    className="detail-nav-pill-btn"
+                    disabled={!hasPrevSeries}
+                    onClick={() => handleSelectSeries(seriesIndex - 1)}
+                    title="切换到上一行底图 (↑ 键)"
+                    type="button"
+                  >
+                    <ChevronUp size={13} /> 上一行
+                  </button>
+                  <span className="detail-series-label">
+                    {seriesIndex + 1}/{safeSeries.length} 行
+                  </span>
+                  <button
+                    aria-label="下一行"
+                    className="detail-nav-pill-btn"
+                    disabled={!hasNextSeries}
+                    onClick={() => handleSelectSeries(seriesIndex + 1)}
+                    title="切换到下一行底图 (↓ 键)"
+                    type="button"
+                  >
+                    下一行 <ChevronDown size={13} />
+                  </button>
+                </div>
+              ) : null}
 
               {resolvedItems.length > 1 ? (
                 <div className="reference-select-group">

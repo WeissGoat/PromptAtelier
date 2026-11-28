@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import os
 import re
 import tempfile
@@ -18,6 +19,88 @@ from tags_machine_core.verification.image_params import (
 from tags_machine_core.web.errors import ApiError
 
 router = APIRouter()
+
+
+def _clean_text(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def _node_role_name(core_info: Any, role: str) -> str | None:
+    if not isinstance(core_info, dict):
+        return None
+    for item in core_info.get("nodes") or []:
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("role") or "").strip().lower() != role:
+            continue
+        name = _clean_text(item.get("id")) or _clean_text(item.get("name"))
+        if name:
+            return name
+        ref = _clean_text(item.get("ref"))
+        if ref:
+            return Path(ref).name or ref
+    for item in core_info.get("random_nodes") or []:
+        if not isinstance(item, dict):
+            continue
+        candidate = item.get("candidate") if isinstance(item.get("candidate"), dict) else item
+        item_role = str(item.get("role") or candidate.get("role") or "").strip().lower()
+        if item_role != role:
+            continue
+        name = _clean_text(candidate.get("name")) or _clean_text(candidate.get("id"))
+        if name:
+            return name
+        ref = _clean_text(candidate.get("ref")) or _clean_text(candidate.get("relative"))
+        if ref:
+            return Path(ref).name or ref
+    return None
+
+
+def _float_list(value: Any) -> list[float]:
+    if not isinstance(value, list):
+        return []
+    result: list[float] = []
+    for item in value:
+        try:
+            result.append(float(item))
+        except (TypeError, ValueError):
+            continue
+    return result
+
+
+def extract_artist_metadata(
+    params_dict: dict[str, Any],
+    png_text: dict[str, Any],
+) -> dict[str, Any]:
+    """提取图元信息中的 artist / character / action 与 Vibe 摘要。"""
+    core_info = png_text.get("tags_machine_core")
+    artist = _clean_text(png_text.get("artist")) or _node_role_name(core_info, "artist")
+    character = _clean_text(png_text.get("character")) or _node_role_name(core_info, "character")
+    action = _clean_text(png_text.get("action")) or _node_role_name(core_info, "action")
+
+    ref_imgs = params_dict.get("reference_image_multiple") or []
+    if not isinstance(ref_imgs, list):
+        ref_imgs = []
+    hashes = [hashlib.sha256(str(item).encode("utf-8")).hexdigest()[:8] for item in ref_imgs if item]
+    strengths = _float_list(params_dict.get("reference_strength_multiple"))
+    info_extracted = _float_list(params_dict.get("reference_information_extracted_multiple"))
+    vibe_label = _clean_text(png_text.get("vibe"))
+    count = len(hashes) if hashes else len(strengths)
+
+    return {
+        "artist": artist,
+        "character": character,
+        "action": action,
+        "vibe_summary": {
+            "count": count,
+            "hashes": hashes,
+            "strengths": strengths,
+            "info_extracted": info_extracted,
+            "label": vibe_label,
+        },
+    }
 
 
 def _parse_meta_dict(
@@ -115,6 +198,11 @@ def _parse_meta_dict(
             if sampler_m:
                 sampler = sampler_m.group(1).strip()
 
+    extra_meta = extract_artist_metadata(params_dict or {}, png_text or {})
+    cfg_rescale = params_dict.get("cfg_rescale")
+    noise_schedule = params_dict.get("noise_schedule")
+    skip_cfg_above_sigma = params_dict.get("skip_cfg_above_sigma")
+
     return {
         "filename": filename,
         "source_path": str(target_path.resolve()) if target_path and target_path.exists() else None,
@@ -126,6 +214,13 @@ def _parse_meta_dict(
         "scale": float(scale) if scale is not None else 5.0,
         "sampler": str(sampler) if sampler is not None else None,
         "model": str(model) if model is not None else None,
+        "cfg_rescale": float(cfg_rescale) if cfg_rescale is not None else None,
+        "noise_schedule": str(noise_schedule) if noise_schedule is not None else None,
+        "skip_cfg_above_sigma": float(skip_cfg_above_sigma) if skip_cfg_above_sigma is not None else None,
+        "artist": extra_meta["artist"],
+        "character": extra_meta["character"],
+        "action": extra_meta["action"],
+        "vibe_summary": extra_meta["vibe_summary"],
         "is_infilling": is_infilling,
         "notice": notice,
         "raw_parameters": params_dict or {},

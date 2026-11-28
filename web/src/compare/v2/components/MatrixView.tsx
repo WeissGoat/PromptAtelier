@@ -1,0 +1,616 @@
+import {
+  Check,
+  Columns,
+  Eye,
+  Loader2,
+  Play,
+  Star,
+  Trash2,
+  X as XIcon,
+} from "lucide-react";
+import { useMemo, useState } from "react";
+
+import { thumbUrl } from "../../../api/client";
+import type { ImageDetailItem, ImageDetailSeries } from "../../../components/ImageDetailDialog";
+import {
+  formatActualDiffBadges,
+  formatActualDiffLabel,
+  formatVariantBadges,
+  getCaseDuplicateMap,
+} from "../diffEngine";
+import type {
+  CellRating,
+  CellResult,
+  CompareExperiment,
+  ComparePairItem,
+  OpenCompareDetailPayload,
+  SourceCase,
+  VariantSpec,
+} from "../types";
+
+type MatrixViewProps = {
+  experiment: CompareExperiment;
+  isRunning: boolean;
+  onRunCells: (cellKeys: Array<{ caseId: string; variantId: string }>, skipCompleted?: boolean) => void;
+  onRateCell: (caseId: string, variantId: string, rating: CellRating | null) => void;
+  onRemoveCase: (caseId: string) => void;
+  onToggleVariantVisible: (variantId: string, visible: boolean) => void;
+  onOpenDeepCompare: (items: ComparePairItem[], startIndex: number) => void;
+  onOpenImageDetail: (payload: OpenCompareDetailPayload) => void;
+};
+
+export function MatrixView({
+  experiment,
+  isRunning,
+  onRunCells,
+  onRateCell,
+  onRemoveCase,
+  onToggleVariantVisible,
+  onOpenDeepCompare,
+  onOpenImageDetail,
+}: MatrixViewProps) {
+  const [thumbSize, setThumbSize] = useState(200);
+  const [stickyBaseline, setStickyBaseline] = useState(true);
+  const [pageSize, setPageSize] = useState(20);
+  const [page, setPage] = useState(0);
+  const [searchQuery, setSearchQuery] = useState("");
+
+  const visibleVariants = useMemo(
+    () => experiment.variants.filter((v) => v.visible !== false),
+    [experiment.variants],
+  );
+  const baselineVariant = useMemo(
+    () => experiment.variants.find((v) => v.role === "baseline") ?? experiment.variants[0] ?? null,
+    [experiment.variants],
+  );
+
+  const filteredCases = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return experiment.cases;
+    return experiment.cases.filter(
+      (c) =>
+        c.name.toLowerCase().includes(q) ||
+        (c.character ?? "").toLowerCase().includes(q) ||
+        String(c.template.seed).includes(q),
+    );
+  }, [experiment.cases, searchQuery]);
+
+  const totalPages = pageSize <= 0 ? 1 : Math.max(1, Math.ceil(filteredCases.length / pageSize));
+  const safePage = Math.min(page, totalPages - 1);
+  const pagedCases = useMemo(() => {
+    if (pageSize <= 0) return filteredCases;
+    return filteredCases.slice(safePage * pageSize, (safePage + 1) * pageSize);
+  }, [filteredCases, pageSize, safePage]);
+
+  const columnStats = useMemo(() => {
+    const map = new Map<
+      string,
+      { succeeded: number; runnable: number; star: number; pass: number; fail: number }
+    >();
+    for (const v of experiment.variants) {
+      map.set(v.id, { succeeded: 0, runnable: 0, star: 0, pass: 0, fail: 0 });
+    }
+    for (const sc of experiment.cases) {
+      const row = experiment.cells[sc.id] ?? {};
+      const dupMap = getCaseDuplicateMap(sc, experiment.variants, row);
+      for (const v of experiment.variants) {
+        const entry = map.get(v.id)!;
+        const info = dupMap.get(v.id);
+        if (info?.isRunnable) entry.runnable += 1;
+        const cell = row[v.id];
+        if (cell?.status === "succeeded" && cell.resultImage?.path) entry.succeeded += 1;
+        if (cell?.rating) entry[cell.rating] += 1;
+      }
+    }
+    return map;
+  }, [experiment.cases, experiment.cells, experiment.variants]);
+
+  const rowDetailSeries = useMemo<ImageDetailSeries[]>(() => {
+    return filteredCases
+      .map((sc) => {
+        const row = experiment.cells[sc.id] ?? {};
+        const dupMap = getCaseDuplicateMap(sc, experiment.variants, row);
+        const sp = sc.template.sourceImage?.sourcePath;
+        const hasBaseResult = Boolean(baselineVariant && row[baselineVariant.id]?.resultImage?.path);
+        const items: ImageDetailItem[] = [];
+        if (sp) {
+          items.push({
+            path: sp,
+            columnKey: "__source__",
+            label: "底图原图",
+            name: `${sc.name} · 底图原图`,
+            badge: `原图 · #${sc.template.seed}`,
+            isControlGroup: !hasBaseResult,
+          });
+        }
+        for (const v of visibleVariants) {
+          const p = row[v.id]?.resultImage?.path;
+          if (!p) continue;
+          const isBase = v.role === "baseline";
+          const resolved = dupMap.get(v.id)?.resolved;
+          items.push({
+            path: p,
+            columnKey: v.id,
+            label: v.name,
+            name: `${sc.name} · ${v.name}`,
+            badge: isBase
+              ? "对照组 (基准)"
+              : resolved
+              ? formatActualDiffLabel(resolved.actualDiff, false)
+              : undefined,
+            isControlGroup: isBase,
+          });
+        }
+        return { id: sc.id, title: sc.name, items };
+      })
+      .filter((s) => s.items.length > 0);
+  }, [baselineVariant, experiment.cells, experiment.variants, filteredCases, visibleVariants]);
+
+  function openRowDetail(caseId: string, targetPath: string) {
+    const sIdx = rowDetailSeries.findIndex((s) => s.id === caseId);
+    if (sIdx < 0) return;
+    const colIdx = rowDetailSeries[sIdx].items.findIndex((it) => it.path === targetPath);
+    onOpenImageDetail({
+      series: rowDetailSeries,
+      seriesIndex: sIdx,
+      index: Math.max(0, colIdx),
+    });
+  }
+
+  function openCompareForCell(
+    sourceCase: SourceCase,
+    variant: VariantSpec,
+    cell: CellResult,
+    targetMode: "baseline" | "source",
+  ) {
+    if (!cell.resultImage?.path) return;
+    const pairs: ComparePairItem[] = [];
+    let targetIdx = 0;
+
+    for (const sc of filteredCases) {
+      const row = experiment.cells[sc.id] ?? {};
+      const rCell = row[variant.id];
+      if (!rCell?.resultImage?.path) continue;
+      const baseCell = baselineVariant ? row[baselineVariant.id] : undefined;
+      const leftPath =
+        targetMode === "source"
+          ? sc.template.sourceImage?.sourcePath
+          : baseCell?.resultImage?.path ?? sc.template.sourceImage?.sourcePath;
+      if (!leftPath) continue;
+
+      const resolvedRight = getCaseDuplicateMap(sc, [variant], row).get(variant.id)?.resolved;
+      const resolvedLeft =
+        targetMode === "baseline" && baselineVariant
+          ? getCaseDuplicateMap(sc, [baselineVariant], row).get(baselineVariant.id)?.resolved
+          : undefined;
+
+      if (sc.id === sourceCase.id) {
+        targetIdx = pairs.length;
+      }
+
+      pairs.push({
+        id: `${sc.id}::${variant.id}`,
+        experimentId: experiment.id,
+        caseId: sc.id,
+        caseName: sc.name,
+        leftVariantId: targetMode === "baseline" ? baselineVariant?.id : undefined,
+        rightVariantId: variant.id,
+        left: {
+          label: targetMode === "source" ? "底图原图" : baselineVariant?.name || "对照组",
+          path: leftPath,
+          prompt: resolvedLeft?.effectivePrompt ?? sc.template.prompt,
+          params: resolvedLeft?.effectiveParams,
+          vibe: resolvedLeft?.effectiveVibe,
+          actualDiff: resolvedLeft?.actualDiff,
+        },
+        right: {
+          label: variant.name,
+          path: rCell.resultImage.path,
+          prompt: resolvedRight?.effectivePrompt,
+          params: resolvedRight?.effectiveParams,
+          vibe: resolvedRight?.effectiveVibe,
+          actualDiff: resolvedRight?.actualDiff,
+        },
+        rating: rCell.rating,
+        note: rCell.note,
+      });
+    }
+
+    if (pairs.length > 0) {
+      onOpenDeepCompare(pairs, targetIdx);
+    }
+  }
+
+  return (
+    <div
+      className="cv2-matrix-wrapper"
+      style={{ display: "flex", flexDirection: "column", gap: 10, flex: 1, minHeight: 0 }}
+    >
+      <div className="cv2-view-bar">
+        <div className="cv2-view-bar-group">
+          <input
+            className="cv2-input compact"
+            onChange={(e) => {
+              setSearchQuery(e.target.value);
+              setPage(0);
+            }}
+            placeholder="搜索底图 / 角色 / Seed..."
+            style={{ width: 180 }}
+            value={searchQuery}
+          />
+          <label style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+            <span>缩略图</span>
+            <input
+              max={340}
+              min={130}
+              onChange={(e) => setThumbSize(Number(e.target.value))}
+              step={10}
+              type="range"
+              value={thumbSize}
+            />
+            <span>{thumbSize}px</span>
+          </label>
+          <label style={{ display: "inline-flex", alignItems: "center", gap: 4, cursor: "pointer" }}>
+            <input
+              checked={stickyBaseline}
+              onChange={(e) => setStickyBaseline(e.target.checked)}
+              type="checkbox"
+            />
+            <span>固定对照组列</span>
+          </label>
+        </div>
+
+        <div className="cv2-view-bar-group">
+          <span className="cv2-hint">列显示:</span>
+          {experiment.variants.map((v) => (
+            <label
+              key={v.id}
+              style={{ display: "inline-flex", alignItems: "center", gap: 3, fontSize: 11, cursor: "pointer" }}
+            >
+              <input
+                checked={v.visible !== false}
+                onChange={(e) => onToggleVariantVisible(v.id, e.target.checked)}
+                type="checkbox"
+              />
+              <span>{v.name}</span>
+            </label>
+          ))}
+        </div>
+
+        <div className="cv2-view-bar-group">
+          <select
+            className="cv2-input compact"
+            onChange={(e) => {
+              setPageSize(Number(e.target.value));
+              setPage(0);
+            }}
+            value={pageSize}
+          >
+            <option value={20}>每页 20 张</option>
+            <option value={50}>每页 50 张</option>
+            <option value={100}>每页 100 张</option>
+            <option value={0}>全部 ({filteredCases.length})</option>
+          </select>
+          {totalPages > 1 ? (
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+              <button
+                className="cv2-btn secondary compact"
+                disabled={safePage === 0}
+                onClick={() => setPage((p) => Math.max(0, p - 1))}
+                type="button"
+              >
+                上一页
+              </button>
+              <span>
+                {safePage + 1}/{totalPages}
+              </span>
+              <button
+                className="cv2-btn secondary compact"
+                disabled={safePage >= totalPages - 1}
+                onClick={() => setPage((p) => Math.min(totalPages - 1, p + 1))}
+                type="button"
+              >
+                下一页
+              </button>
+            </div>
+          ) : null}
+        </div>
+      </div>
+
+      <div className="cv2-matrix-scroll">
+        <table className="cv2-matrix-table">
+          <thead>
+            <tr>
+              <th className="cv2-sticky-col">
+                <div className="cv2-col-header-top">
+                  <span className="cv2-col-title">底图行 ({filteredCases.length})</span>
+                </div>
+                <div className="cv2-hint">可直接拖入 PNG 到表格快速新增</div>
+              </th>
+              {visibleVariants.map((variant, vIdx) => {
+                const badges = formatVariantBadges(variant);
+                const stats = columnStats.get(variant.id);
+                const isBaselineSticky =
+                  stickyBaseline &&
+                  (variant.id === baselineVariant?.id || (vIdx === 0 && variant.role === "baseline"));
+                return (
+                  <th
+                    className={isBaselineSticky ? "cv2-sticky-baseline" : undefined}
+                    key={variant.id}
+                    style={{ width: thumbSize + 24, minWidth: thumbSize + 24 }}
+                  >
+                    <div className="cv2-col-header">
+                      <div className="cv2-col-header-top">
+                        <span className="cv2-col-title" title={variant.name}>
+                          {variant.name}
+                        </span>
+                        <button
+                          className="cv2-btn secondary compact"
+                          disabled={isRunning}
+                          onClick={() =>
+                            onRunCells(
+                              experiment.cases.map((c) => ({ caseId: c.id, variantId: variant.id })),
+                              true,
+                            )
+                          }
+                          title="运行本列所有未完成底图"
+                          type="button"
+                        >
+                          <Play size={11} /> 跑本列
+                        </button>
+                      </div>
+                      <div className="cv2-badges-wrap">
+                        {badges.slice(0, 4).map((b, i) => (
+                          <span className={`cv2-badge ${b.tone}`} key={i}>
+                            {b.text}
+                          </span>
+                        ))}
+                      </div>
+                      {stats ? (
+                        <div className="cv2-col-stats">
+                          <span>
+                            出图 {stats.succeeded}/{stats.runnable}
+                          </span>
+                          <span>
+                            ★{stats.star} ✓{stats.pass} ✗{stats.fail}
+                          </span>
+                        </div>
+                      ) : null}
+                    </div>
+                  </th>
+                );
+              })}
+            </tr>
+          </thead>
+
+          <tbody>
+            {pagedCases.map((sourceCase) => {
+              const row = experiment.cells[sourceCase.id] ?? {};
+              const dupMap = getCaseDuplicateMap(sourceCase, experiment.variants, row);
+              const sourcePath = sourceCase.template.sourceImage?.sourcePath;
+              const vibeCount = sourceCase.template.vibeSummary?.count ?? 0;
+
+              return (
+                <tr key={sourceCase.id}>
+                  <td className="cv2-sticky-col">
+                    <div className="cv2-case-card">
+                      {sourcePath ? (
+                        <div
+                          className="cv2-case-thumb-wrap"
+                          onClick={() => openRowDetail(sourceCase.id, sourcePath)}
+                          title="点击查看底图详情（支持 → 切换各变体、↑↓ 切换上下底图）"
+                        >
+                          <img
+                            alt={sourceCase.name}
+                            loading="lazy"
+                            src={thumbUrl(sourcePath, 240)}
+                          />
+                        </div>
+                      ) : null}
+                      <div className="cv2-case-title-row">
+                        <span className="cv2-case-name" title={sourceCase.name}>
+                          {sourceCase.name}
+                        </span>
+                        <button
+                          className="cv2-icon-btn xs danger"
+                          onClick={() => onRemoveCase(sourceCase.id)}
+                          title="移除此底图"
+                          type="button"
+                        >
+                          <Trash2 size={11} />
+                        </button>
+                      </div>
+                      <div className="cv2-case-meta">
+                        <span className="cv2-meta-pill">#{sourceCase.template.seed}</span>
+                        <span className="cv2-meta-pill">CFG {sourceCase.template.scale}</span>
+                        {vibeCount > 0 ? (
+                          <span className="cv2-meta-pill">
+                            Vibe×{vibeCount} [{(sourceCase.template.vibeSummary?.strengths ?? []).join(",")}]
+                          </span>
+                        ) : null}
+                      </div>
+                      <button
+                        className="cv2-btn secondary compact"
+                        disabled={isRunning}
+                        onClick={() =>
+                          onRunCells(
+                            visibleVariants.map((v) => ({ caseId: sourceCase.id, variantId: v.id })),
+                            true,
+                          )
+                        }
+                        type="button"
+                      >
+                        <Play size={11} /> 跑本行未完成
+                      </button>
+                    </div>
+                  </td>
+
+                  {visibleVariants.map((variant, vIdx) => {
+                    const cell: CellResult = row[variant.id] ?? { status: "idle" };
+                    const info = dupMap.get(variant.id);
+                    const resolved = info?.resolved;
+                    const isBaseline = variant.role === "baseline";
+                    const isNoOp = Boolean(resolved?.isNoOp);
+                    const isDup = Boolean(info?.isDuplicate);
+                    const isBaselineSticky =
+                      stickyBaseline &&
+                      (variant.id === baselineVariant?.id || (vIdx === 0 && variant.role === "baseline"));
+
+                    const actualBadges = resolved
+                      ? formatActualDiffBadges(resolved.actualDiff, {
+                          isBaseline,
+                          isNoOp: isNoOp || isDup,
+                        })
+                      : [];
+
+                    return (
+                      <td
+                        className={isBaselineSticky ? "cv2-sticky-baseline" : undefined}
+                        key={variant.id}
+                        style={{ width: thumbSize + 24, minWidth: thumbSize + 24 }}
+                      >
+                        <div className="cv2-cell">
+                          <div className="cv2-cell-img-box" style={{ minHeight: Math.round(thumbSize * 0.85) }}>
+                            {cell.resultImage?.path ? (
+                              <>
+                                <img
+                                  alt={`${sourceCase.name} - ${variant.name}`}
+                                  loading="lazy"
+                                  onClick={() => openRowDetail(sourceCase.id, cell.resultImage!.path)}
+                                  src={thumbUrl(cell.resultImage.path, Math.min(480, Math.max(240, thumbSize * 2)))}
+                                />
+                                <div className="cv2-cell-overlay">
+                                  {!isBaseline ? (
+                                    <button
+                                      className="cv2-overlay-btn"
+                                      onClick={() => openCompareForCell(sourceCase, variant, cell, "baseline")}
+                                      type="button"
+                                    >
+                                      <Columns size={11} /> vs 对照组
+                                    </button>
+                                  ) : null}
+                                  {sourcePath ? (
+                                    <button
+                                      className="cv2-overlay-btn"
+                                      onClick={() => openCompareForCell(sourceCase, variant, cell, "source")}
+                                      type="button"
+                                    >
+                                      <Columns size={11} /> vs 原图
+                                    </button>
+                                  ) : null}
+                                  <button
+                                    className="cv2-overlay-btn"
+                                    onClick={() => openRowDetail(sourceCase.id, cell.resultImage!.path)}
+                                    type="button"
+                                  >
+                                    <Eye size={11} /> 详情
+                                  </button>
+                                  <button
+                                    className="cv2-overlay-btn"
+                                    disabled={isRunning}
+                                    onClick={() =>
+                                      onRunCells([{ caseId: sourceCase.id, variantId: variant.id }], false)
+                                    }
+                                    type="button"
+                                  >
+                                    <Play size={11} /> 重跑
+                                  </button>
+                                </div>
+                              </>
+                            ) : (
+                              <div className={`cv2-cell-placeholder ${cell.status === "failed" ? "failed" : ""}`}>
+                                {cell.status === "running" || cell.status === "queued" ? (
+                                  <>
+                                    <Loader2 className="spinning" size={18} />
+                                    <span>{cell.status === "running" ? "生成中..." : "排队中"}</span>
+                                  </>
+                                ) : cell.status === "failed" ? (
+                                  <>
+                                    <span>失败: {cell.error?.slice(0, 60)}</span>
+                                    <button
+                                      className="cv2-btn secondary compact"
+                                      disabled={isRunning}
+                                      onClick={() =>
+                                        onRunCells([{ caseId: sourceCase.id, variantId: variant.id }], false)
+                                      }
+                                      type="button"
+                                    >
+                                      重试
+                                    </button>
+                                  </>
+                                ) : isNoOp ? (
+                                  <span>无实际差异 (跳过)</span>
+                                ) : isDup ? (
+                                  <span>与前序变体重复 (跳过)</span>
+                                ) : (
+                                  <button
+                                    className="cv2-btn secondary compact"
+                                    disabled={isRunning}
+                                    onClick={() =>
+                                      onRunCells([{ caseId: sourceCase.id, variantId: variant.id }], false)
+                                    }
+                                    type="button"
+                                  >
+                                    <Play size={11} /> 生成
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="cv2-badges-wrap">
+                            {actualBadges.slice(0, 3).map((b, i) => (
+                              <span className={`cv2-badge ${b.tone}`} key={i}>
+                                {b.text}
+                              </span>
+                            ))}
+                            {actualBadges.length > 3 ? (
+                              <span className="cv2-badge muted">+{actualBadges.length - 3}</span>
+                            ) : null}
+                          </div>
+
+                          <div className="cv2-cell-footer">
+                            <span className="cv2-hint">
+                              {cell.resultImage?.durationMs
+                                ? `${(cell.resultImage.durationMs / 1000).toFixed(1)}s`
+                                : ""}
+                            </span>
+                            <div className="cv2-rating-group">
+                              {(
+                                [
+                                  ["star", Star, "推荐"],
+                                  ["pass", Check, "可用"],
+                                  ["fail", XIcon, "翻车"],
+                                ] as const
+                              ).map(([rKey, IconComp, title]) => (
+                                <button
+                                  className={`cv2-rate-btn ${cell.rating === rKey ? `active ${rKey}` : ""}`}
+                                  key={rKey}
+                                  onClick={() =>
+                                    onRateCell(
+                                      sourceCase.id,
+                                      variant.id,
+                                      cell.rating === rKey ? null : rKey,
+                                    )
+                                  }
+                                  title={title}
+                                  type="button"
+                                >
+                                  <IconComp size={11} />
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        </div>
+                      </td>
+                    );
+                  })}
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}

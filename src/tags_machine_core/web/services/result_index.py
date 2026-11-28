@@ -76,6 +76,15 @@ class ResultIndex:
         self.roots = list(dict.fromkeys(Path(root).resolve() for root in roots))
         self.thumb_dir = Path(thumb_dir) if thumb_dir else None
         self._thumb_lock = threading.Lock()
+        self._roots_lock = threading.Lock()
+
+    def add_root(self, root: str | Path) -> Path:
+        """动态登记可访问的图片根目录（用于外部对比目录导入）。"""
+        resolved = Path(root).resolve()
+        with self._roots_lock:
+            if resolved not in self.roots:
+                self.roots.append(resolved)
+        return resolved
 
     def thumbnail(self, path: str | Path, size: int) -> Path:
         """缩略图（WebP，长边 size 像素），按原图路径 + mtime 缓存；没有缓存目录时直接返回原图。"""

@@ -39,8 +39,14 @@ from .routes import (
     style_lab_workflow,
 )
 from .services.comfyui_targets import ComfyUITargetService
+from .services.compare_v2 import (
+    COMPARE_BATCH_JOB,
+    COMPARE_V2_ROOT,
+    CompareV2Store,
+    recover_interrupted_compare_batch,
+)
 from .services.generate_batch import GENERATE_BATCH_JOB, recover_interrupted_batch
-from .services.job_manager import JobManager
+from .services.job_manager import JobManager, JobRecord
 from .services.node_workspace import NodeWorkspace
 from .services.novelai_tokens import NovelAITokenStore
 from .services.output_history import OutputHistory
@@ -76,6 +82,7 @@ def create_app(
     config_path: str | Path | None = None,
     llm_client: LLMClient | None = None,
     style_lab_dir: str | Path = Path("runtime") / "stylelab",
+    compare_v2_dir: str | Path | None = None,
     static_dir: str | Path | None = None,
     novelai_token_store: NovelAITokenStore | None = None,
 ) -> FastAPI:
@@ -84,10 +91,17 @@ def create_app(
     config = load_config(resolved_config_path)
     app = FastAPI(title="PromptAtelier Web Console", version="0.1.0")
     web_data_dir = Path(config.runtime.output_dir) / ".web"
+
+    def _recover_job(job: JobRecord) -> None:
+        if job.name == COMPARE_BATCH_JOB:
+            recover_interrupted_compare_batch(job)
+        else:
+            recover_interrupted_batch(job)
+
     app.state.job_manager = job_manager or JobManager(
         persist_dir=web_data_dir / "jobs",
-        persist_names={GENERATE_BATCH_JOB},
-        recover=recover_interrupted_batch,
+        persist_names={GENERATE_BATCH_JOB, COMPARE_BATCH_JOB},
+        recover=_recover_job,
     )
     app.state.config = config
     app.state.generation_reuse = GenerationReuse(config.runtime.output_dir)
@@ -116,6 +130,12 @@ def create_app(
             roots.append(config.legacy.tags_machine_root)
     roots.extend(config.web.history_roots)
     app.state.result_index = result_index or ResultIndex(roots=roots, thumb_dir=web_data_dir / "thumbs")
+    app.state.compare_v2_store = CompareV2Store(
+        root=compare_v2_dir or COMPARE_V2_ROOT,
+        legacy_path=compare.AUTOSAVE_PATH,
+    )
+    for ext_root in app.state.compare_v2_store.list_external_roots():
+        app.state.result_index.add_root(ext_root)
     app.state.output_history = OutputHistory(
         config.runtime.output_dir,
         extra_roots=config.web.history_roots,

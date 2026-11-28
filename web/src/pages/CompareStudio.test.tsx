@@ -1,247 +1,275 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { CompareStudio } from "./CompareStudio";
 
-describe("CompareStudio", () => {
-  beforeAll(() => {
-    window.HTMLElement.prototype.scrollIntoView = vi.fn();
-  });
+const mockIndex = {
+  schema: "promptatelier.compare-index/v2",
+  artists: [
+    {
+      id: "artist_1",
+      name: "动画_电影感_nai4_改3",
+      createdAt: "2026-11-28T00:00:00Z",
+    },
+  ],
+  experiments: [
+    {
+      id: "exp_1",
+      artistId: "artist_1",
+      name: "去高光与 Vibe 测试",
+      caseCount: 2,
+      variantCount: 2,
+      runnableCount: 3,
+      succeededCount: 2,
+      createdAt: "2026-11-28T00:00:00Z",
+      updatedAt: "2026-11-28T00:00:00Z",
+    },
+  ],
+  external_roots: [],
+  legacy_migrated: false,
+  legacy_available: true,
+};
 
+const mockExperiment = {
+  schema: "promptatelier.compare-experiment/v2",
+  id: "exp_1",
+  artistId: "artist_1",
+  name: "去高光与 Vibe 测试",
+  brief: {
+    goal: "测试去掉 shiny skin 是否能缓解油腻高光",
+    hypothesis: "去除 shiny skin 后皮肤质感更干净",
+    tags: ["去高光", "Agent"],
+    updatedBy: "Agent",
+  },
+  cases: [
+    {
+      id: "case_1",
+      name: "homura_01",
+      artist: "动画_电影感_nai4_改3",
+      template: {
+        prompt: "1girl, shiny skin, bokeh",
+        negative: "lowres",
+        seed: 1001,
+        width: 1024,
+        height: 1024,
+        steps: 28,
+        scale: 6.0,
+        cfg_rescale: 0.7,
+        sampler: "k_euler_ancestral",
+        model: "nai-diffusion-4-5-full",
+        sourceImage: { filename: "homura_01.png", sourcePath: "output/homura_01.png" },
+      },
+    },
+    {
+      id: "case_2",
+      name: "nanoha_02",
+      artist: "动画_电影感_nai4_改3",
+      template: {
+        prompt: "1girl, solo",
+        negative: "lowres",
+        seed: 2002,
+        width: 1024,
+        height: 1024,
+        steps: 28,
+        scale: 6.0,
+        cfg_rescale: 0.7,
+        sampler: "k_euler_ancestral",
+        model: "nai-diffusion-4-5-full",
+        sourceImage: { filename: "nanoha_02.png", sourcePath: "output/nanoha_02.png" },
+      },
+    },
+  ],
+  variants: [
+    {
+      id: "var_base",
+      name: "对照组 (基准)",
+      role: "baseline",
+      order: 0,
+      visible: true,
+    },
+    {
+      id: "var_clean",
+      name: "去高光",
+      role: "variant",
+      order: 1,
+      visible: true,
+      promptDiff: { added: [], removed: ["shiny skin"] },
+    },
+  ],
+  cells: {
+    case_1: {
+      var_base: {
+        status: "succeeded",
+        resultImage: { path: "output/r_base.png", seed: 1001 },
+      },
+      var_clean: {
+        status: "succeeded",
+        resultImage: { path: "output/r_clean.png", seed: 1001 },
+      },
+    },
+    case_2: {
+      var_base: { status: "idle" },
+      var_clean: { status: "idle" },
+    },
+  },
+  createdAt: "2026-11-28T00:00:00Z",
+  updatedAt: "2026-11-28T00:00:00Z",
+};
+
+function setupFetchMock() {
+  return vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+    const url = String(input);
+    if (url.includes("/compare/v2/index")) {
+      return new Response(JSON.stringify(mockIndex), { status: 200 });
+    }
+    if (url.includes("/compare/v2/experiments/exp_1")) {
+      return new Response(JSON.stringify(mockExperiment), { status: 200 });
+    }
+    if (url.includes("/results/image-metadata")) {
+      const path = new URL(url, "http://127.0.0.1").searchParams.get("path") || "unknown.png";
+      return new Response(
+        JSON.stringify({
+          schema: "tags-machine-core.web.image-metadata/v1",
+          path,
+          filename: path.split("/").pop() || "unknown.png",
+          size_bytes: 1024,
+          modified_at: "2026-11-28T00:00:00Z",
+          dimensions: { width: 1024, height: 1024 },
+          png_text: {},
+          parameters: { seed: 1001, scale: 6.0, steps: 28, sampler: "k_euler_ancestral", prompt: "1girl" },
+          nodes: [],
+          random_nodes: [],
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.includes("/results/image-parameter-diff")) {
+      return new Response(
+        JSON.stringify({ schema: "tags-machine-core.web.image-parameter-diff/v1", match: true, diff_count: 0, diffs: [] }),
+        { status: 200 },
+      );
+    }
+    return new Response(JSON.stringify({}), { status: 200 });
+  });
+}
+
+describe("CompareStudio v2", () => {
   afterEach(() => {
     cleanup();
+    vi.restoreAllMocks();
+    window.location.hash = "";
   });
 
-  function clickAddRound() {
-    const btn = screen.getByRole("button", { name: /往下新增新的一批对比/ });
-    fireEvent.click(btn);
-  }
-
-  it("renders template bar with dropzone instructions", () => {
+  it("renders artist sidebar, brief banner, sync button, and matrix with actual diff badges", async () => {
+    setupFetchMock();
     render(<CompareStudio />);
 
-    expect(screen.getByText(/拖拽 PNG 图片至此处/)).toBeTruthy();
-    expect(screen.getByText(/读入参数生成模板/)).toBeTruthy();
-  });
-
-  it("renders '往下新增新的一批对比' button", () => {
-    render(<CompareStudio />);
-
-    const addRoundButton = screen.getByRole("button", {
-      name: /往下新增新的一批对比/,
-    });
-    expect(addRoundButton).toBeTruthy();
-  });
-
-  it("allows clicking add round to create a new round section", () => {
-    render(<CompareStudio />);
-
-    clickAddRound();
-
-    expect(screen.getAllByText("第 1 批对比").length).toBeGreaterThanOrEqual(1);
-    expect(screen.getByDisplayValue("变体 1-A")).toBeTruthy();
-
-    const clearButton = screen.getByRole("button", {
-      name: /清空工作区/,
-    });
-    fireEvent.click(clearButton);
-
-    expect(screen.queryByText("第 1 批对比")).toBeNull();
-  });
-
-  it("allows deleting a round when multiple rounds exist", () => {
-    render(<CompareStudio />);
-
-    clickAddRound(); // Round 1
-    clickAddRound(); // Round 2
-
-    expect(screen.getAllByText("第 1 批对比").length).toBeGreaterThanOrEqual(1);
-    expect(screen.getAllByText("第 2 批对比").length).toBeGreaterThanOrEqual(1);
-
-    const deleteButtons = screen.getAllByRole("button", { name: /删除整批/ });
-    expect(deleteButtons.length).toBe(2);
-
-    // Delete Round 2
-    fireEvent.click(deleteButtons[1]);
-
-    expect(screen.getAllByText("第 1 批对比").length).toBeGreaterThanOrEqual(1);
-    expect(screen.queryByText("第 2 批对比")).toBeNull();
-
-    // Now only Round 1 remains, canDeleteRound is false, so delete button disappears
-    expect(screen.queryByRole("button", { name: /删除整批/ })).toBeNull();
-  });
-
-  it("renders left batch index sidebar and allows quick switching", () => {
-    render(<CompareStudio />);
-
-    clickAddRound(); // Round 1
-    clickAddRound(); // Round 2
-
-    const sidebar = screen.getByTestId("compare-index-sidebar");
-    expect(sidebar).toBeTruthy();
-    expect(screen.getByText("批次索引")).toBeTruthy();
-    expect(sidebar.querySelector(".sidebar-count-badge")?.textContent).toContain("2 批");
-
-    // Clicking sidebar item scrolls into view
-    const roundItems = screen.getAllByText(/#1/);
-    expect(roundItems.length).toBeGreaterThanOrEqual(1);
-    fireEvent.click(roundItems[0]);
-  });
-
-  it("allows deriving a new round downwards directly from sidebar", () => {
-    render(<CompareStudio />);
-
-    clickAddRound(); // Round 1
-    clickAddRound(); // Round 2
-
-    const sidebar = screen.getByTestId("compare-index-sidebar");
-    expect(sidebar.querySelector(".sidebar-count-badge")?.textContent).toContain("2 批");
-
-    // Click "向下派生" on Round 1 in sidebar
-    const deriveButtons = screen.getAllByRole("button", { name: /向下派生/ });
-    expect(deriveButtons.length).toBeGreaterThanOrEqual(2);
-
-    // Derive downward from round 1
-    fireEvent.click(deriveButtons[0]);
-
-    // Should now have 3 rounds, and newly derived round is inserted between round 1 and round 2
-    expect(sidebar.querySelector(".sidebar-count-badge")?.textContent).toContain("3 批");
-  });
-
-  it("allows reordering rounds via sidebar up and down buttons", () => {
-    render(<CompareStudio />);
-
-    clickAddRound(); // Round 1
-    clickAddRound(); // Round 2
-
-    const downButtons = screen.getAllByRole("button", { name: /下移批次/ });
-    expect(downButtons.length).toBe(2);
-    // First round can move down
-    expect(downButtons[0].hasAttribute("disabled")).toBe(false);
-    // Last round cannot move down
-    expect(downButtons[1].hasAttribute("disabled")).toBe(true);
-
-    // Move Round 1 down
-    fireEvent.click(downButtons[0]);
-
-    // Verify reordering took effect
-    const upButtons = screen.getAllByRole("button", { name: /上移批次/ });
-    // First item now cannot move up
-    expect(upButtons[0].hasAttribute("disabled")).toBe(true);
-  });
-
-  it("allows collapsing and expanding sidebar", () => {
-    render(<CompareStudio />);
-
-    clickAddRound();
-
-    const collapseButton = screen.getByRole("button", { name: /折叠批次索引/ });
-    fireEvent.click(collapseButton);
-
-    expect(screen.getByRole("button", { name: /展开批次索引/ })).toBeTruthy();
-
-    const expandButton = screen.getByRole("button", { name: /展开批次索引/ });
-    fireEvent.click(expandButton);
-
-    expect(screen.getByText("批次索引")).toBeTruthy();
-  });
-
-  it("preserves first base-identical variant as control group and skips subsequent duplicates", () => {
-    render(<CompareStudio />);
-
-    clickAddRound(); // Creates Round 1 with Variant 1-A (which has base prompt, identical to base)
-
-    // Variant 1-A is identical to base template, but acts as the control group (对照组), so it is runnable!
-    expect(screen.getByText("对照组 (与基准一致)")).toBeTruthy();
-    const runBatchBtn = screen.getByRole("button", { name: /运行本批全部变体 \(1\)/ });
-    expect(runBatchBtn).toBeTruthy();
-    expect(runBatchBtn.hasAttribute("disabled")).toBe(false);
-
-    // Click "+ 新增横向变体" to add Variant 1-B (initial prompt is base prompt, identical to base)
-    const addVarBtn = screen.getByText("新增横向变体");
-    fireEvent.click(addVarBtn);
-
-    // Total variants = 2. Variant 1-A is control group, but Variant 1-B duplicates control group, so runnable count remains 1!
-    expect(screen.getByRole("button", { name: /运行本批全部变体 \(1\)/ })).toBeTruthy();
-    expect(screen.getByText("与对照组重复 (跳过)")).toBeTruthy();
-
-    // Now edit Variant 1-B to something unique ("1girl, solo, glasses")
-    const allPromptInputs = screen.getAllByLabelText("变体提示词");
-    expect(allPromptInputs.length).toBe(2);
-    fireEvent.change(allPromptInputs[1], { target: { value: "1girl, solo, glasses" } });
-
-    // Now both variants are runnable (Variant 1-A control group + Variant 1-B unique diff), count is 2!
-    expect(screen.getByRole("button", { name: /运行本批全部变体 \(2\)/ })).toBeTruthy();
-
-    // Now edit Variant 1-A to the same prompt as Variant 1-B ("1girl, solo, glasses")
-    fireEvent.change(allPromptInputs[0], { target: { value: "1girl, solo, glasses" } });
-
-    // Now Variant 1-B is a duplicate of Variant 1-A (both non-base identical), runnable count drops back to 1!
-    expect(screen.getByRole("button", { name: /运行本批全部变体 \(1\)/ })).toBeTruthy();
-    expect(screen.getByText("与同批变体重复 (跳过)")).toBeTruthy();
-  });
-
-  it("opens BatchDeriveDialog from round action and derives multiple rounds", async () => {
-    const mockInspectResponse = {
-      filename: "summer_beach.png",
-      dimensions: { width: 1024, height: 1024 },
-      prompt: "beach, ocean, sunny day",
-      negative_prompt: "worst quality",
-      seed: 999111,
-      steps: 28,
-      scale: 5.0,
-      sampler: "k_euler",
-      model: "nai-diffusion-4-5-full",
-    };
-
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
-      const url = String(input);
-      if (url.includes("/image-meta/inspect")) {
-        return new Response(JSON.stringify(mockInspectResponse), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        });
-      }
-      return new Response("Not found", { status: 404 });
-    });
-
-    render(<CompareStudio />);
-    clickAddRound(); // Creates Round 1
-
-    expect(screen.getAllByText("第 1 批对比").length).toBeGreaterThanOrEqual(1);
-
-    // Click "多图批量派生..." button
-    const batchDeriveBtn = screen.getByRole("button", { name: /多图批量派生/ });
-    fireEvent.click(batchDeriveBtn);
-
-    // Dialog opens
-    expect(screen.getByRole("dialog")).toBeTruthy();
-    expect(screen.getByText(/多图批量派生新批次/)).toBeTruthy();
-
-    // Upload an image
-    const file = new File(["test data"], "summer_beach.png", { type: "image/png" });
-    const fileInput = screen.getByRole("dialog").querySelector('input[type="file"]') as HTMLInputElement;
-    fireEvent.change(fileInput, { target: { files: [file] } });
-
-    // Wait for card to be ready
     await waitFor(() => {
-      expect(screen.getByText("1024×1024")).toBeTruthy();
+      expect(screen.getAllByText("去高光与 Vibe 测试").length).toBeGreaterThanOrEqual(1);
     });
 
-    // Uncheck autoRun for test simplicity
-    const autoRunCheckbox = screen.getByRole("checkbox");
-    fireEvent.click(autoRunCheckbox);
+    expect(screen.queryByText("发现旧版对比存档")).toBeNull();
+    expect(screen.getByTestId("cv2-brief-banner")).toBeTruthy();
+    expect(screen.getByText(/测试去掉 shiny skin 是否能缓解油腻高光/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: /同步/ })).toBeTruthy();
+    expect(screen.getAllByText("动画_电影感_nai4_改3").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByRole("button", { name: /导入目录新建实验/ })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /追加对比目录/ })).toBeTruthy();
+    expect(screen.getByText("homura_01")).toBeTruthy();
+    expect(screen.getByText("nanoha_02")).toBeTruthy();
+    // case_2 does not contain shiny skin, so actual diff marks it as skipped
+    expect(screen.getAllByText("无实际差异 (跳过)").length).toBeGreaterThanOrEqual(1);
 
-    // Confirm batch derive
-    const confirmBtn = screen.getByRole("button", { name: /确定派生 1 个新批次/ });
-    fireEvent.click(confirmBtn);
+    // Global dragover with Files must call preventDefault so browser never navigates to dropped file/folder
+    const dragOverEvt = new Event("dragover", { bubbles: true, cancelable: true });
+    Object.defineProperty(dragOverEvt, "dataTransfer", {
+      value: { types: ["Files"], files: [], dropEffect: "none" },
+    });
+    window.dispatchEvent(dragOverEvt);
+    expect(dragOverEvt.defaultPrevented).toBe(true);
+  });
 
-    // Dialog should close and new round should appear
+  it("switches across Matrix, Group by Diff, and Case Focus views and opens Recipe Drawer & Deep Compare", async () => {
+    setupFetchMock();
+    render(<CompareStudio />);
+
     await waitFor(() => {
-      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(screen.getByText("homura_01")).toBeTruthy();
     });
 
-    expect(screen.getAllByText("第 1 批对比 - summer_beach").length).toBeGreaterThanOrEqual(1);
+    // Open Recipe Drawer
+    fireEvent.click(screen.getByRole("button", { name: /变体配方/ }));
+    expect(screen.getByTestId("cv2-recipe-drawer")).toBeTruthy();
+
+    // Open DeepCompareModalV2 from cell hover button
+    const vsBtns = screen.getAllByRole("button", { name: /vs 对照组/ });
+    fireEvent.click(vsBtns[0]);
+    expect(screen.getByText("深度视觉对比")).toBeTruthy();
+    expect(screen.getByRole("button", { name: /并排同步/ })).toBeTruthy();
+    fireEvent.click(screen.getByTitle("关闭 (Esc)"));
+
+    // Switch to Group by Diff
+    fireEvent.click(screen.getByRole("button", { name: /按 Diff 分组/ }));
+    expect(screen.getByText("当前画师全实验聚合")).toBeTruthy();
+    expect(screen.getByText("联系表")).toBeTruthy();
+    expect(screen.getByRole("button", { name: /连续对比本组/ })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /按住看基准/ })).toBeTruthy();
+
+    // Switch to Case Focus
+    fireEvent.click(screen.getByRole("button", { name: /单图精调/ }));
+    expect(screen.getByRole("button", { name: /下一张底图/ })).toBeTruthy();
+  });
+
+  it("respects deep-link hash params and saves cell note from DeepCompareModalV2", async () => {
+    window.location.hash = "#/compare?artist=artist_1&exp=exp_1&view=diff-group";
+    const fetchSpy = setupFetchMock();
+    render(<CompareStudio />);
+
+    await waitFor(() => {
+      expect(screen.getByText("当前画师全实验聚合")).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /连续对比本组/ }));
+    expect(screen.getByText("深度视觉对比")).toBeTruthy();
+
+    const noteInput = screen.getByPlaceholderText(/给 Agent 留备注/);
+    fireEvent.change(noteInput, { target: { value: "这张皮肤柔和很多" } });
+    fireEvent.keyDown(noteInput, { key: "Enter" });
+
+    await waitFor(() => {
+      const patchCall = fetchSpy.mock.calls.find((call) => String(call[0]).includes("/cells/case_1/var_clean"));
+      expect(patchCall).toBeTruthy();
+      expect(String((patchCall?.[1] as RequestInit)?.body ?? "")).toContain("这张皮肤柔和很多");
+    });
+  });
+
+  it("opens full row & 2D series navigation with rich labels when clicking Matrix source thumbnail", async () => {
+    setupFetchMock();
+    render(<CompareStudio />);
+
+    await waitFor(() => {
+      expect(screen.getByText("homura_01")).toBeTruthy();
+    });
+
+    // Click the source thumbnail in row 1 (homura_01)
+    const srcImg = screen.getByRole("img", { name: "homura_01" });
+    fireEvent.click(srcImg);
+
+    const dialog = await screen.findByRole("dialog", { name: "图片详情" });
+    // Shows descriptive label instead of generic 第 1 张, allows stepping right via 下一张图片/ArrowRight, and does not show redundant 下一列 button
+    expect(dialog.textContent).toContain("homura_01 · 底图原图");
+    expect(dialog.textContent).toContain("1 / 3");
+    expect(dialog.textContent).not.toContain("第 1 张");
+    expect(screen.queryByRole("button", { name: "下一列" })).toBeNull();
+
+    // Step right to next column (对照组 (基准)) via keyboard ArrowRight
+    fireEvent.keyDown(document, { key: "ArrowRight" });
+    expect(dialog.textContent).toContain("homura_01 · 对照组 (基准)");
+    expect(dialog.textContent).toContain("2 / 3");
+
+    // Step down to next case row (nanoha_02) via 下一行 button
+    fireEvent.click(screen.getByRole("button", { name: "下一行" }));
+    expect(dialog.textContent).toContain("nanoha_02 · 底图原图");
+    expect(dialog.textContent).toContain("2/2 行");
   });
 });
-

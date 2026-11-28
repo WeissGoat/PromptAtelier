@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import io
 import json
 import os
@@ -33,6 +34,7 @@ from tags_machine_core.error_classification import (
     is_rate_limit_error,
 )
 from tags_machine_core.logging_config import get_logger
+from tags_machine_core.nodes.novelai_artist import NovelAIArtistRepository
 from tags_machine_core.renderers.comfyui_workflow import normalize_binding_paths
 from tags_machine_core.verification import read_image_parameters
 
@@ -265,13 +267,90 @@ def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
     return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", checksum)
 
 
-def _hydrate_reference_images(request: RenderRequest) -> RenderRequest:
+def _align_vibe_float_list(raw: Any, count: int) -> list[float] | None:
+    if raw is None:
+        return None
+    values_in = raw if isinstance(raw, list) else [raw]
+    parsed: list[float] = []
+    for item in values_in:
+        try:
+            parsed.append(float(item))
+        except (TypeError, ValueError):
+            continue
+    if not parsed or count <= 0:
+        return None
+    if len(parsed) == 1:
+        return parsed * count
+    if len(parsed) >= count:
+        return parsed[:count]
+    return parsed + [parsed[-1]] * (count - len(parsed))
+
+
+def _compute_relative_vibe_strengths(
+    base_strengths: list[float],
+    count: int,
+    vibe_override: dict[str, Any],
+) -> list[float] | None:
+    explicit = _align_vibe_float_list(vibe_override.get("strengths"), count)
+    if explicit is not None:
+        return explicit
+    raw_scale = vibe_override.get("strengthScale")
+    if raw_scale is None:
+        raw_scale = vibe_override.get("strength_scale")
+    raw_delta = vibe_override.get("strengthDelta")
+    if raw_delta is None:
+        raw_delta = vibe_override.get("strength_delta")
+    if raw_scale is None and raw_delta is None:
+        return None
+    scale = float(raw_scale) if raw_scale is not None else 1.0
+    delta = float(raw_delta) if raw_delta is not None else 0.0
+    aligned_base = _align_vibe_float_list(base_strengths, count) or ([0.6] * count)
+    return [round(min(1.0, max(0.0, s * scale + delta)), 4) for s in aligned_base]
+
+
+def _clear_vibe_params(params: dict[str, Any]) -> bool:
+    changed = False
+    for key in (
+        "reference_image_multiple",
+        "reference_strength_multiple",
+        "reference_information_extracted_multiple",
+    ):
+        if key in params:
+            params.pop(key, None)
+            changed = True
+    return changed
+
+
+def _hydrate_reference_images(
+    request: RenderRequest,
+    *,
+    design_root: Path | None = None,
+) -> RenderRequest:
     params = dict(request.params)
+    vibe_override = params.pop("vibe_override", None) or request.meta.get("vibe_override")
+    disable_source_vibe = bool(params.pop("disable_source_vibe", False))
+    override_mode = (
+        str(vibe_override.get("mode") or "inherit").strip().lower()
+        if isinstance(vibe_override, dict)
+        else ("off" if disable_source_vibe else "inherit")
+    )
+    if disable_source_vibe:
+        override_mode = "off"
+
+    updated = (
+        override_mode != "inherit"
+        or "vibe_override" in request.params
+        or "disable_source_vibe" in request.params
+    )
+    if override_mode in ("off", "artist_vibe", "image_vibe"):
+        if _clear_vibe_params(params):
+            updated = True
+
     has_ref_images = bool(params.get("reference_image_multiple"))
     has_director_images = bool(params.get("director_reference_images"))
 
-    if has_ref_images and (has_director_images or not params.get("director_references")):
-        return request
+    need_ref_hydrate = override_mode in ("inherit", "adjust_source") and not has_ref_images
+    need_director_hydrate = not has_director_images and bool(params.get("director_references"))
 
     source_path_val = (
         request.meta.get("source_image_path")
@@ -281,53 +360,143 @@ def _hydrate_reference_images(request: RenderRequest) -> RenderRequest:
         or request.meta.get("source_path")
         or params.get("source_path")
     )
-    if not source_path_val:
-        return request
 
-    source_path = Path(source_path_val)
-    if not source_path.is_absolute():
-        source_path = (Path.cwd() / source_path).resolve()
-    if not source_path.is_file():
-        logger.warning("source_image_path specified but file does not exist: %s", source_path)
-        return request
+    if (need_ref_hydrate or need_director_hydrate) and source_path_val:
+        source_path = Path(source_path_val)
+        if not source_path.is_absolute():
+            source_path = (Path.cwd() / source_path).resolve()
+        if not source_path.is_file():
+            logger.warning("source_image_path specified but file does not exist: %s", source_path)
+        else:
+            try:
+                source_meta = read_image_parameters(source_path)
+                source_params = source_meta.get("parameters") or {}
+            except Exception as exc:
+                logger.warning("Failed to read image parameters from %s: %s", source_path, exc)
+                source_params = {}
 
-    try:
-        source_meta = read_image_parameters(source_path)
-        source_params = source_meta.get("parameters") or {}
-    except Exception as exc:
-        logger.warning("Failed to read image parameters from %s: %s", source_path, exc)
-        return request
+            if need_ref_hydrate and source_params.get("reference_image_multiple"):
+                params["reference_image_multiple"] = list(source_params["reference_image_multiple"])
+                if not params.get("reference_strength_multiple") and source_params.get("reference_strength_multiple"):
+                    params["reference_strength_multiple"] = list(source_params["reference_strength_multiple"])
+                if not params.get("reference_information_extracted_multiple") and source_params.get("reference_information_extracted_multiple"):
+                    params["reference_information_extracted_multiple"] = list(source_params["reference_information_extracted_multiple"])
+                updated = True
+                logger.info(
+                    "Hydrated %d reference_image_multiple from source image: %s",
+                    len(params["reference_image_multiple"]),
+                    source_path,
+                )
 
-    updated = False
-    if not has_ref_images and source_params.get("reference_image_multiple"):
-        params["reference_image_multiple"] = list(source_params["reference_image_multiple"])
-        if not params.get("reference_strength_multiple") and source_params.get("reference_strength_multiple"):
-            params["reference_strength_multiple"] = list(source_params["reference_strength_multiple"])
-        if not params.get("reference_information_extracted_multiple") and source_params.get("reference_information_extracted_multiple"):
-            params["reference_information_extracted_multiple"] = list(source_params["reference_information_extracted_multiple"])
-        updated = True
-        logger.info(
-            "Hydrated %d reference_image_multiple from source image: %s",
-            len(params["reference_image_multiple"]),
-            source_path,
+            if not has_director_images and source_params.get("director_reference_images"):
+                params["director_reference_images"] = list(source_params["director_reference_images"])
+                for key in [
+                    "director_references",
+                    "director_reference_strengths",
+                    "director_reference_descriptions",
+                    "director_reference_information_extracted",
+                    "director_reference_secondary_strengths",
+                ]:
+                    if key not in params and key in source_params:
+                        params[key] = source_params[key]
+                updated = True
+                logger.info(
+                    "Hydrated director_reference_images from source image: %s",
+                    source_path,
+                )
+
+    if override_mode == "adjust_source" and isinstance(vibe_override, dict):
+        ref_images = params.get("reference_image_multiple") or []
+        ref_count = len(ref_images) if isinstance(ref_images, list) else 0
+        if ref_count > 0:
+            base_strengths = [
+                float(x) for x in (params.get("reference_strength_multiple") or []) if x is not None
+            ]
+            aligned_strengths = _compute_relative_vibe_strengths(base_strengths, ref_count, vibe_override)
+            if aligned_strengths is not None:
+                params["reference_strength_multiple"] = aligned_strengths
+                updated = True
+            raw_ie = vibe_override.get("info_extracted")
+            if raw_ie is None:
+                raw_ie = vibe_override.get("infoExtracted")
+            aligned_ie = _align_vibe_float_list(raw_ie, ref_count)
+            if aligned_ie is not None:
+                params["reference_information_extracted_multiple"] = aligned_ie
+                updated = True
+
+    elif override_mode == "artist_vibe" and isinstance(vibe_override, dict):
+        artist_ref = str(vibe_override.get("artist_ref") or vibe_override.get("artistRef") or "").strip()
+        if not artist_ref:
+            raise ValueError("vibe_override mode 'artist_vibe' requires artistRef")
+        raw_design_root = (
+            design_root
+            or vibe_override.get("design_root")
+            or request.meta.get("design_root")
+            or Path("design")
         )
-
-    if not has_director_images and source_params.get("director_reference_images"):
-        params["director_reference_images"] = list(source_params["director_reference_images"])
-        for key in [
-            "director_references",
-            "director_reference_strengths",
-            "director_reference_descriptions",
-            "director_reference_information_extracted",
-            "director_reference_secondary_strengths",
-        ]:
-            if key not in params and key in source_params:
-                params[key] = source_params[key]
-        updated = True
-        logger.info(
-            "Hydrated director_reference_images from source image: %s",
-            source_path,
+        repo = NovelAIArtistRepository(Path(raw_design_root))
+        clean_ref = artist_ref
+        if not (repo.artist_root / clean_ref).exists() and clean_ref.startswith(("画风/", "画风\\")):
+            clean_ref = clean_ref[3:]
+        node = repo.load_node(clean_ref)
+        artist_payload = node.renderers.get("novelai", {})
+        artist_params = artist_payload.get("params", {}) if isinstance(artist_payload, dict) else {}
+        images = [str(item) for item in (artist_params.get("reference_image_multiple") or []) if item]
+        if not images:
+            raise ValueError(f"artist_vibe source has no reference_image_multiple: {artist_ref}")
+        ref_count = len(images)
+        base_strengths = [
+            float(x) for x in (artist_params.get("reference_strength_multiple") or []) if x is not None
+        ]
+        base_ie = [
+            float(x) for x in (artist_params.get("reference_information_extracted_multiple") or []) if x is not None
+        ]
+        eff_strengths = (
+            _compute_relative_vibe_strengths(base_strengths, ref_count, vibe_override)
+            or _align_vibe_float_list(base_strengths, ref_count)
+            or ([0.6] * ref_count)
         )
+        raw_ie = vibe_override.get("info_extracted")
+        if raw_ie is None:
+            raw_ie = vibe_override.get("infoExtracted")
+        eff_ie = (
+            _align_vibe_float_list(raw_ie, ref_count)
+            or _align_vibe_float_list(base_ie, ref_count)
+            or ([1.0] * ref_count)
+        )
+        params["reference_image_multiple"] = images
+        params["reference_strength_multiple"] = eff_strengths
+        params["reference_information_extracted_multiple"] = eff_ie
+        updated = True
+
+    elif override_mode == "image_vibe" and isinstance(vibe_override, dict):
+        raw_paths = vibe_override.get("paths")
+        if not raw_paths and vibe_override.get("path"):
+            raw_paths = [vibe_override.get("path")]
+        paths_list = [str(p).strip() for p in (raw_paths or []) if str(p).strip()]
+        if not paths_list:
+            raise ValueError("vibe_override mode 'image_vibe' requires paths")
+        encoded_images: list[str] = []
+        for p_str in paths_list:
+            p_obj = Path(p_str)
+            if not p_obj.is_absolute():
+                p_obj = (Path.cwd() / p_obj).resolve()
+            if not p_obj.is_file():
+                raise FileNotFoundError(f"image_vibe file not found: {p_obj}")
+            raw_bytes = p_obj.read_bytes()
+            if not raw_bytes:
+                raise ValueError(f"image_vibe file is empty: {p_obj}")
+            encoded_images.append(base64.b64encode(raw_bytes).decode("ascii"))
+        ref_count = len(encoded_images)
+        eff_strengths = _align_vibe_float_list(vibe_override.get("strengths"), ref_count) or ([0.6] * ref_count)
+        raw_ie = vibe_override.get("info_extracted")
+        if raw_ie is None:
+            raw_ie = vibe_override.get("infoExtracted")
+        eff_ie = _align_vibe_float_list(raw_ie, ref_count) or ([1.0] * ref_count)
+        params["reference_image_multiple"] = encoded_images
+        params["reference_strength_multiple"] = eff_strengths
+        params["reference_information_extracted_multiple"] = eff_ie
+        updated = True
 
     if updated:
         return request.model_copy(update={"params": params})
@@ -352,7 +521,10 @@ def execute_novelai_generation(
         )
     client = _novelai_executor_client(config, access_token)
     output_path = Path(output_dir or config.runtime.output_dir)
-    request = _hydrate_reference_images(request)
+    request = _hydrate_reference_images(
+        request,
+        design_root=getattr(getattr(config, "legacy", None), "design_root", None),
+    )
     requests = split_novelai_samples(request)
     logger.info(
         "execute_novelai_generation start model=%s split_requests=%s output_dir=%s",
