@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+from collections.abc import Callable
 import io
 import json
 import os
@@ -509,6 +510,7 @@ def execute_novelai_generation(
     *,
     output_dir: str | Path | None,
     image_format: str,
+    retry_sample: Callable[[Exception], bool] | None = None,
 ) -> GenerationResult:
     sanitize_proxy_env()
     access_token = config.novelai.access_token or os.environ.get(config.novelai.access_token_env)
@@ -561,11 +563,16 @@ def execute_novelai_generation(
     request_bodies: list[dict[str, Any]] = []
     gateway_records: list[dict[str, Any]] = []
     for index, split_request in enumerate(requests):
-        raw_images, timing = _generate_novelai_images(
-            client,
-            split_request,
-            request_interval=config.novelai.request_interval,
-        )
+        # 由批次决定是否重试，同一张沿用原请求和种子。
+        while True:
+            try:
+                raw_images, timing = _generate_novelai_images(
+                    client, split_request, request_interval=config.novelai.request_interval,
+                )
+                break
+            except Exception as exc:
+                if retry_sample is None or not retry_sample(exc):
+                    raise
         generated = save_generated_images(
             raw_images,
             output_dir=output_path,
@@ -975,6 +982,7 @@ def execute_render_request(
     comfyui_max_wait_seconds: float | None = None,
     comfyui_target: str | None = None,
     on_progress: ProgressCallback | None = None,
+    retry_sample: Callable[[Exception], bool] | None = None,
 ) -> GenerationResult:
     ensure_backend_can_execute(
         request.backend,
@@ -990,6 +998,7 @@ def execute_render_request(
             request,
             output_dir=output_dir,
             image_format=image_format,
+            retry_sample=retry_sample,
         )
     if request.backend == "comfyui":
         return execute_comfyui_generation(
