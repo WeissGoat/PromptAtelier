@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -67,6 +68,7 @@ class BatchExecutor:
         config: AppConfig,
         output_dir: str | Path | None = None,
         mock: bool = False,
+        retry_sample: Callable[[Exception], bool] | None = None,
     ) -> BatchExecutionResult:
         resolved_nodes = self._resolved_nodes(task, config=config)
         try:
@@ -109,6 +111,7 @@ class BatchExecutor:
                 output_dir=output_dir or task.render.output_dir,
                 image_format=task.render.image_format,
                 allow_experimental_backend=False,
+                retry_sample=retry_sample,
             )
         return BatchExecutionResult(
             status="succeeded",

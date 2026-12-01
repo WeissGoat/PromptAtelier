@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 from tags_machine_core.batch import (
     ArchiveConfig,
@@ -36,6 +37,7 @@ from tags_machine_core.batch.models import (
 )
 from tags_machine_core.batch.report import write_report
 from tags_machine_core.cli import main
+from tags_machine_core.clients import NovelAIImage
 from tags_machine_core.config import AppConfig, LegacyConfig
 from tags_machine_core.contracts import GeneratedImage, GenerationResult, PromptBundle, RenderRequest
 from tags_machine_core.nodes.models import NodeDocument
@@ -2022,6 +2024,86 @@ expand:
             self.assertFalse(first.cache.cache_hit)
             self.assertTrue(second.cache.cache_hit)
             self.assertEqual(second.prompt.positive, "akemi homura, standing")
+
+    def test_novelai_batch_retries_only_the_failed_sample(self):
+        from PIL import Image
+
+        png = io.BytesIO()
+        Image.new("RGB", (8, 8)).save(png, format="PNG")
+        image = NovelAIImage(filename="sample.png", content=png.getvalue())
+        cases = [
+            ({2: 502}, [100, 101, 101, 102], "succeeded", 2),
+            ({3: 502}, [100, 101, 102, 102], "succeeded", 2),
+            ({2: 502, 4: 502}, [100, 101, 101, 102], "failed", 2),
+            ({2: 402}, [100, 101], "failed", 1),
+        ]
+        for errors, expected_seeds, status, attempt in cases:
+            with self.subTest(errors=errors), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                output = root / "images"
+                task = BatchTask(
+                    id="split", index=0, composer="full", prompt="landscape",
+                    render=RenderOptions(nt=3, seed=100),
+                    output={"task_dir": str(root / "work/tasks/split"), "output_dir": str(output)},
+                )
+                seeds = []
+
+                def generate(request):
+                    seeds.append(request.seed)
+                    if len(seeds) in errors:
+                        raise RuntimeError(f"HTTP {errors[len(seeds)]}")
+                    return [image]
+
+                with (
+                    patch.dict("os.environ", {"NAI_ACCESS_TOKEN": "offline"}),
+                    patch("tags_machine_core.execution.NovelAIClient.generate_images",
+                          side_effect=generate),
+                    patch("tags_machine_core.execution._wait_for_novelai_request_slot"),
+                ):
+                    result = BatchRunner().run_tasks(
+                        run_dir=root / "work", tasks=[task], config=_config(root),
+                        run_config=RunConfig(retry=RetryConfig(max_attempts=2, backoff_seconds=[0])),
+                    )
+
+                entry = result["entries"][0]
+                self.assertEqual(seeds, expected_seeds)
+                self.assertEqual((entry["status"], entry["attempt"]), (status, attempt))
+                self.assertEqual(len(entry["retry_records"]), len(errors))
+                if status == "failed":
+                    self.assertFalse((output / "images.json").exists())
+                    continue
+                listed = json.loads((output / "images.json").read_text(encoding="utf-8"))["images"]
+                self.assertEqual(len(listed), 3)
+                files = {p.name for p in output.glob("*.png")}
+                self.assertEqual({row["filename"] for row in listed}, files)
+                self.assertEqual([row["meta"]["split_request_index"] for row in listed], [0, 1, 2])
+
+    def test_retry_archiving_reuses_generated_images(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            task = BatchTask(
+                id="archive_retry", index=0, composer="full", prompt="landscape",
+                render=RenderOptions(), output={"task_dir": str(root / "run/tasks/archive_retry")},
+            )
+            executor = SuccessfulExecutor()
+            archive_success = BatchArchive.archive_success
+            attempts = []
+
+            def archive(archive_self, **kwargs):
+                attempts.append(kwargs["generation_result"])
+                if len(attempts) == 1:
+                    raise TimeoutError("archive timeout")
+                return archive_success(archive_self, **kwargs)
+
+            with patch.object(BatchArchive, "archive_success", archive):
+                result = BatchRunner(executor=executor).run_tasks(
+                    run_dir=root / "run", tasks=[task], config=_config(root),
+                    run_config=RunConfig(retry=RetryConfig(max_attempts=2, backoff_seconds=[0])),
+                )
+            self.assertEqual(result["counts"], {"succeeded": 1})
+            self.assertEqual(result["entries"][0]["attempt"], 2)
+            self.assertEqual(executor.calls, 1)
+            self.assertIs(attempts[0], attempts[1])
 
     def test_runner_retries_retryable_errors_and_applies_timeout(self):
         with tempfile.TemporaryDirectory() as tmp:

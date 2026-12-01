@@ -557,6 +557,7 @@ gen_json, {"model":"nai-diffusion-4-5-full","reference_image_multiple":["vibe-a"
                 request,
                 output_dir="custom_outputs",
                 image_format="webp",
+                retry_sample=None,
             )
 
     def test_execute_comfyui_generation_can_queue_without_waiting(self):

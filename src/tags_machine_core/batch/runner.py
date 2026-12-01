@@ -5,6 +5,7 @@ import logging
 import time
 import json
 import shutil
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -157,7 +158,6 @@ class BatchRunner:
                 task=run_task,
                 config=effective_config,
                 run_config=run_config,
-                archive_config=archive_config,
             )
             entries.append(result)
             progress_level = "error" if result["status"] == "failed" else "info"
@@ -242,12 +242,12 @@ class BatchRunner:
         task: BatchTask,
         config: AppConfig,
         run_config: RunConfig,
-        archive_config: ArchiveConfig,
     ) -> dict[str, Any]:
         max_attempts = run_config.retry.max_attempts
-        last_error: str | None = None
         retry_records: list[dict[str, Any]] = []
-        for attempt in range(1, max_attempts + 1):
+        attempt = 1
+
+        def record_attempt() -> None:
             self.archive.write_status(task, status="running", attempt=attempt)
             append_manifest_entry(
                 root,
@@ -258,15 +258,42 @@ class BatchRunner:
                     attempt=attempt,
                 ),
             )
+
+        def schedule_retry(exc: Exception) -> bool:
+            nonlocal attempt
+            if attempt >= max_attempts or not _retryable(exc, run_config.retry.retry_on):
+                return False
+            delay = _retry_delay(run_config.retry.backoff_seconds, attempt)
+            retry_records.append(
+                {"attempt": attempt, "error": str(exc), "retryable": True, "delay_seconds": delay}
+            )
+            logger.warning(
+                "batch task retry scheduled task_id=%s attempt=%s/%s delay=%s source=%s error=%s",
+                task.id, attempt, max_attempts, delay, _source_log(task), exc,
+            )
+            self.archive.write_status(
+                task, status="running", attempt=attempt,
+                warning=f"retry scheduled after error: {exc}",
+            )
+            time.sleep(delay)
+            attempt += 1
+            record_attempt()
+            return True
+
+        record_attempt()
+        output_dir = Path(task.output.output_dir or task.render.output_dir or task.output.task_dir)
+        result = None
+        while True:
             try:
-                output_dir = Path(task.output.output_dir or task.render.output_dir or task.output.task_dir)
-                result = _execute_task(
-                    self.executor,
-                    task,
-                    config=config,
-                    output_dir=output_dir,
-                    mock=run_config.execution_mode == "mock",
-                )
+                if result is None:
+                    result = _execute_task(
+                        self.executor,
+                        task,
+                        config=config,
+                        output_dir=output_dir,
+                        mock=run_config.execution_mode == "mock",
+                        retry_sample=schedule_retry,
+                    )
                 entry = self._handle_execution_result(
                     root=root,
                     task=task,
@@ -277,59 +304,23 @@ class BatchRunner:
                     entry["retry_records"] = retry_records
                 return entry
             except Exception as exc:
-                last_error = str(exc)
-                retry_record = {
-                    "attempt": attempt,
-                    "error": last_error,
-                    "retryable": attempt < max_attempts and _retryable(exc, run_config.retry.retry_on),
-                }
-                if attempt >= max_attempts or not _retryable(exc, run_config.retry.retry_on):
-                    retry_records.append(retry_record)
-                    logger.error(
-                        "batch task failed after retry task_id=%s attempt=%s/%s source=%s error=%s",
-                        task.id,
-                        attempt,
-                        max_attempts,
-                        _source_log(task),
-                        last_error,
-                    )
-                    entry = self._record(
-                        run_dir=root,
-                        task=task,
-                        status="failed",
-                        attempt=attempt,
-                        image_paths=[],
-                        error=last_error,
-                    )
-                    entry["retry_records"] = retry_records
-                    return entry
-                delay = _retry_delay(run_config.retry.backoff_seconds, attempt)
-                retry_record["delay_seconds"] = delay
-                retry_records.append(retry_record)
-                logger.warning(
-                    "batch task retry scheduled task_id=%s attempt=%s/%s delay=%s source=%s error=%s",
-                    task.id,
-                    attempt,
-                    max_attempts,
-                    delay,
-                    _source_log(task),
-                    last_error,
+                if schedule_retry(exc):
+                    continue
+                retry_records.append({"attempt": attempt, "error": str(exc), "retryable": False})
+                logger.error(
+                    "batch task failed after retry task_id=%s attempt=%s/%s source=%s error=%s",
+                    task.id, attempt, max_attempts, _source_log(task), exc,
                 )
-                self.archive.write_status(
-                    task,
-                    status="running",
+                entry = self._record(
+                    run_dir=root,
+                    task=task,
+                    status="failed",
                     attempt=attempt,
-                    warning=f"retry scheduled after error: {last_error}",
+                    image_paths=[] if result is None else result.image_paths,
+                    error=str(exc),
                 )
-                time.sleep(delay)
-        return self._record(
-            run_dir=root,
-            task=task,
-            status="failed",
-            attempt=max_attempts,
-            image_paths=[],
-            error=last_error or "unknown error",
-        )
+                entry["retry_records"] = retry_records
+                return entry
 
     def _handle_execution_result(
         self,
@@ -495,11 +486,15 @@ def _execute_task(
     config: AppConfig,
     output_dir: Path,
     mock: bool,
+    retry_sample: Callable[[Exception], bool],
 ) -> BatchExecutionResult:
     parameters = inspect.signature(executor.execute).parameters
+    options: dict[str, Any] = {}
     if "mock" in parameters:
-        return executor.execute(task, config=config, output_dir=output_dir, mock=mock)
-    return executor.execute(task, config=config, output_dir=output_dir)
+        options["mock"] = mock
+    if "retry_sample" in parameters:
+        options["retry_sample"] = retry_sample
+    return executor.execute(task, config=config, output_dir=output_dir, **options)
 
 
 def _resume_task_snapshot(task: BatchTask) -> BatchTask:
