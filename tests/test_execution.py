@@ -775,10 +775,19 @@ gen_json, {"model":"nai-diffusion-4-5-full","reference_image_multiple":["vibe-a"
 
 class NovelAIThrottleTest(unittest.TestCase):
     def setUp(self):
+        import tags_machine_core.execution as ex
+
+        self._tmp_shared_dir = tempfile.TemporaryDirectory()
+        self._orig_shared_dir = ex._NOVELAI_SHARED_STATE_DIR
+        ex._NOVELAI_SHARED_STATE_DIR = Path(self._tmp_shared_dir.name)
         reset_novelai_throttle_state()
 
     def tearDown(self):
+        import tags_machine_core.execution as ex
+
         reset_novelai_throttle_state()
+        ex._NOVELAI_SHARED_STATE_DIR = self._orig_shared_dir
+        self._tmp_shared_dir.cleanup()
 
     def test_failed_first_request_still_enforces_cooldown_on_next_request(self):
         request = RenderRequest(backend="novelai", prompt="1girl")
@@ -929,6 +938,137 @@ class NovelAIThrottleTest(unittest.TestCase):
 
         self.assertEqual(max_in_flight, 1)
         self.assertEqual(sleeps, [5.5])
+
+    def test_cross_process_same_token_serializes_with_shared_cooldown(self):
+        import subprocess
+        import sys
+
+        state_dir = Path(self._tmp_shared_dir.name)
+        events_file = state_dir / "events.jsonl"
+        worker_code = "\n".join([
+            "import json, sys, time",
+            "from pathlib import Path",
+            "from types import SimpleNamespace",
+            "import tags_machine_core.execution as ex",
+            "from tags_machine_core.contracts import RenderRequest",
+            "ex._NOVELAI_SHARED_STATE_DIR = Path(sys.argv[1])",
+            "ex.NOVELAI_MIN_REQUEST_INTERVAL = 0.4",
+            "ex.NOVELAI_JITTER_RANGE = (0.1, 0.1)",
+            "tag, token, out_path = sys.argv[2], sys.argv[3], sys.argv[4]",
+            "def fake_gen(_req):",
+            "    st = time.time()",
+            "    time.sleep(0.25)",
+            "    ed = time.time()",
+            "    with open(out_path, 'a', encoding='utf-8') as f:",
+            "        f.write(json.dumps({'tag': tag, 'start': st, 'end': ed}) + '\\n')",
+            "    return [SimpleNamespace(filename='o.png', content=b'p')]",
+            "client = SimpleNamespace(access_token=token, generate_images=fake_gen)",
+            "ex._generate_novelai_images(client, RenderRequest(backend='novelai', prompt='1girl'), request_interval=0.0)",
+        ])
+
+        p1 = subprocess.Popen([sys.executable, "-c", worker_code, str(state_dir), "p1", "same-tok", str(events_file)])
+        p2 = subprocess.Popen([sys.executable, "-c", worker_code, str(state_dir), "p2", "same-tok", str(events_file)])
+        self.assertEqual(p1.wait(timeout=15), 0)
+        self.assertEqual(p2.wait(timeout=15), 0)
+
+        rows = [json.loads(line) for line in events_file.read_text().splitlines() if line.strip()]
+        rows.sort(key=lambda r: r["start"])
+        self.assertEqual(len(rows), 2)
+        gap = rows[1]["start"] - rows[0]["end"]
+        self.assertGreaterEqual(gap, 0.45, f"Expected cross-process cooldown >= 0.45s, got {gap:.3f}s")
+
+    def test_cross_process_different_tokens_run_in_parallel_without_blocking(self):
+        import subprocess
+        import sys
+
+        state_dir = Path(self._tmp_shared_dir.name)
+        events_file = state_dir / "events_diff.jsonl"
+        worker_code = "\n".join([
+            "import json, sys, time",
+            "from pathlib import Path",
+            "from types import SimpleNamespace",
+            "import tags_machine_core.execution as ex",
+            "from tags_machine_core.contracts import RenderRequest",
+            "ex._NOVELAI_SHARED_STATE_DIR = Path(sys.argv[1])",
+            "ex.NOVELAI_MIN_REQUEST_INTERVAL = 3.0",
+            "ex.NOVELAI_JITTER_RANGE = (0.0, 0.0)",
+            "tag, token, out_path = sys.argv[2], sys.argv[3], sys.argv[4]",
+            "def fake_gen(_req):",
+            "    st = time.time()",
+            "    time.sleep(1.2)",
+            "    ed = time.time()",
+            "    with open(out_path, 'a', encoding='utf-8') as f:",
+            "        f.write(json.dumps({'tag': tag, 'start': st, 'end': ed}) + '\\n')",
+            "    return [SimpleNamespace(filename='o.png', content=b'p')]",
+            "client = SimpleNamespace(access_token=token, generate_images=fake_gen)",
+            "ex._generate_novelai_images(client, RenderRequest(backend='novelai', prompt='1girl'), request_interval=0.0)",
+        ])
+
+        p1 = subprocess.Popen([sys.executable, "-c", worker_code, str(state_dir), "p1", "tok-alpha", str(events_file)])
+        p2 = subprocess.Popen([sys.executable, "-c", worker_code, str(state_dir), "p2", "tok-beta", str(events_file)])
+        self.assertEqual(p1.wait(timeout=15), 0)
+        self.assertEqual(p2.wait(timeout=15), 0)
+
+        rows = [json.loads(line) for line in events_file.read_text().splitlines() if line.strip()]
+        rows.sort(key=lambda r: r["start"])
+        self.assertEqual(len(rows), 2)
+        self.assertLess(rows[1]["start"], rows[0]["end"])
+
+    def test_cross_process_429_cooldown_is_shared_with_next_process(self):
+        import subprocess
+        import sys
+
+        state_dir = Path(self._tmp_shared_dir.name)
+        events_file = state_dir / "events_429.jsonl"
+        worker_429 = "\n".join([
+            "import json, sys, time",
+            "from pathlib import Path",
+            "from types import SimpleNamespace",
+            "import tags_machine_core.execution as ex",
+            "from tags_machine_core.contracts import RenderRequest",
+            "ex._NOVELAI_SHARED_STATE_DIR = Path(sys.argv[1])",
+            "ex.NOVELAI_429_COOLDOWN_STEPS = (0.8,)",
+            "ex.NOVELAI_JITTER_RANGE = (0.0, 0.0)",
+            "class Fake429(RuntimeError):",
+            "    status_code = 429",
+            "def fail_gen(_req):",
+            "    ed = time.time()",
+            "    with open(sys.argv[2], 'a', encoding='utf-8') as f:",
+            "        f.write(json.dumps({'tag': 'p1', 'end': ed}) + '\\n')",
+            "    raise Fake429('Rate limited')",
+            "client = SimpleNamespace(access_token='shared-tok', generate_images=fail_gen)",
+            "try:",
+            "    ex._generate_novelai_images(client, RenderRequest(backend='novelai', prompt='1girl'), request_interval=0.0)",
+            "except Fake429:",
+            "    pass",
+        ])
+        worker_ok = "\n".join([
+            "import json, sys, time",
+            "from pathlib import Path",
+            "from types import SimpleNamespace",
+            "import tags_machine_core.execution as ex",
+            "from tags_machine_core.contracts import RenderRequest",
+            "ex._NOVELAI_SHARED_STATE_DIR = Path(sys.argv[1])",
+            "ex.NOVELAI_MIN_REQUEST_INTERVAL = 0.1",
+            "ex.NOVELAI_JITTER_RANGE = (0.0, 0.0)",
+            "def ok_gen(_req):",
+            "    st = time.time()",
+            "    with open(sys.argv[2], 'a', encoding='utf-8') as f:",
+            "        f.write(json.dumps({'tag': 'p2', 'start': st}) + '\\n')",
+            "    return [SimpleNamespace(filename='o.png', content=b'p')]",
+            "client = SimpleNamespace(access_token='shared-tok', generate_images=ok_gen)",
+            "ex._generate_novelai_images(client, RenderRequest(backend='novelai', prompt='1girl'), request_interval=0.0)",
+        ])
+
+        p1 = subprocess.run([sys.executable, "-c", worker_429, str(state_dir), str(events_file)], timeout=15)
+        self.assertEqual(p1.returncode, 0)
+        p2 = subprocess.run([sys.executable, "-c", worker_ok, str(state_dir), str(events_file)], timeout=15)
+        self.assertEqual(p2.returncode, 0)
+
+        rows = [json.loads(line) for line in events_file.read_text().splitlines() if line.strip()]
+        self.assertEqual(len(rows), 2)
+        gap = rows[1]["start"] - rows[0]["end"]
+        self.assertGreaterEqual(gap, 0.75, f"Expected shared 429 cooldown >= 0.75s, got {gap:.3f}s")
 
 
 if __name__ == "__main__":
