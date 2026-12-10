@@ -2,12 +2,16 @@ from __future__ import annotations
 
 import base64
 from collections.abc import Callable
+from contextlib import contextmanager
+import hashlib
 import io
 import json
 import os
 from pathlib import Path
 import random
 import struct
+import sys
+import tempfile
 import threading
 import time
 from typing import Any
@@ -791,14 +795,98 @@ def _mock_png_bytes(request: RenderRequest) -> bytes:
     return buffer.getvalue()
 
 
+# 显式开关：开启后所有进程（定时跑图/视觉重构/待办处理/手动生图）按 NovelAI 账号指纹共用跨进程排队锁与冷却计时；
+# 设为 False 可立即切回原纯进程内内存锁，不影响 ComfyUI 与 SD 后端。
+ENABLE_CROSS_PROCESS_NOVELAI_LOCK = True
+
 NOVELAI_MIN_REQUEST_INTERVAL = 4.0
 NOVELAI_JITTER_RANGE = (1.0, 3.5)
 NOVELAI_429_COOLDOWN_STEPS = (20.0, 40.0, 60.0)
 NOVELAI_429_COOLDOWN_MAX = 120.0
+_PROCESS_INSTANCE_ID = uuid4().hex
+_NOVELAI_SHARED_STATE_DIR: Path | None = None
 _novelai_request_lock = threading.Lock()
 _last_novelai_request_completed_at = 0.0
 _novelai_cooldown_until = 0.0
 _consecutive_novelai_429 = 0
+
+
+def _resolve_novelai_shared_state_dir() -> Path:
+    if _NOVELAI_SHARED_STATE_DIR is not None:
+        state_dir = Path(_NOVELAI_SHARED_STATE_DIR)
+        state_dir.mkdir(parents=True, exist_ok=True)
+        return state_dir
+    project_runtime = Path(__file__).resolve().parents[3] / ".batch_runtime"
+    if project_runtime.parent.is_dir():
+        project_runtime.mkdir(parents=True, exist_ok=True)
+        return project_runtime
+    fallback = Path(tempfile.gettempdir()) / "tags_machine_novelai_slots"
+    fallback.mkdir(parents=True, exist_ok=True)
+    return fallback
+
+
+def _novelai_token_slot_key(client: Any) -> str:
+    token = getattr(client, "access_token", None)
+    if isinstance(token, str) and token.strip():
+        return hashlib.sha256(token.strip().encode("utf-8")).hexdigest()[:12]
+    return "default"
+
+
+def _novelai_slot_paths(slot_key: str) -> tuple[Path, Path]:
+    state_dir = _resolve_novelai_shared_state_dir()
+    return (
+        state_dir / f"novelai_slot_{slot_key}.lock",
+        state_dir / f"novelai_slot_{slot_key}.json",
+    )
+
+
+@contextmanager
+def _cross_process_novelai_slot_lock(slot_key: str):
+    if not ENABLE_CROSS_PROCESS_NOVELAI_LOCK or sys.platform == "win32":
+        yield None
+        return
+    import fcntl
+
+    lock_path, state_path = _novelai_slot_paths(slot_key)
+    lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o666)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        yield state_path
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
+
+
+def _read_shared_novelai_state(state_path: Path | None) -> dict[str, Any]:
+    if state_path is None or not state_path.is_file():
+        return {}
+    try:
+        data = json.loads(state_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _write_shared_novelai_state(state_path: Path | None, payload: dict[str, Any]) -> None:
+    if state_path is None:
+        return
+    try:
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{state_path.name}.", dir=str(state_path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle)
+            os.replace(tmp_name, state_path)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+    except Exception as exc:
+        logger.warning("Failed to persist shared NovelAI slot state %s: %s", state_path, exc)
 
 
 def reset_novelai_throttle_state() -> None:
@@ -808,6 +896,12 @@ def reset_novelai_throttle_state() -> None:
         _last_novelai_request_completed_at = 0.0
         _novelai_cooldown_until = 0.0
         _consecutive_novelai_429 = 0
+        if _NOVELAI_SHARED_STATE_DIR is not None:
+            for p in Path(_NOVELAI_SHARED_STATE_DIR).glob("novelai_slot_*.json"):
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
 
 
 def _generate_novelai_images(
@@ -818,8 +912,10 @@ def _generate_novelai_images(
 ):
     """返回图片和耗时；耗时从发出请求算起，严格在单张完成后执行人类反应级别的安全防风控冷却。"""
     global _last_novelai_request_completed_at, _novelai_cooldown_until, _consecutive_novelai_429
-    with _novelai_request_lock:
-        _wait_for_novelai_request_slot(request_interval)
+    slot_key = _novelai_token_slot_key(client)
+    with _novelai_request_lock, _cross_process_novelai_slot_lock(slot_key) as state_path:
+        shared = _read_shared_novelai_state(state_path)
+        _wait_for_novelai_request_slot(request_interval, shared_state=shared)
         started_at = time.monotonic()
         raised_exc: Exception | None = None
         try:
@@ -830,12 +926,26 @@ def _generate_novelai_images(
         finally:
             # 无论成功还是报错，都必须记录请求结束时间，避免异常分支跳过冷却造成 0 秒连击。
             completed_at = time.monotonic()
+            completed_wall = time.time()
             _last_novelai_request_completed_at = completed_at
+
+            from_other_process = bool(
+                shared and shared.get("writer_instance") != _PROCESS_INSTANCE_ID
+            )
+            shared_consec_429 = int(shared.get("consecutive_429") or 0) if from_other_process else 0
+            shared_cooldown_wall = float(shared.get("cooldown_until_wall") or 0.0) if from_other_process else 0.0
+            if shared_cooldown_wall > completed_wall + NOVELAI_429_COOLDOWN_MAX + 30.0:
+                shared_cooldown_wall = 0.0
+
+            effective_consec_429 = max(_consecutive_novelai_429, shared_consec_429)
+            next_cooldown_wall = shared_cooldown_wall
+
             if raised_exc is None:
                 _consecutive_novelai_429 = 0
                 _novelai_cooldown_until = 0.0
+                next_cooldown_wall = 0.0
             elif is_rate_limit_error(raised_exc):
-                _consecutive_novelai_429 += 1
+                _consecutive_novelai_429 = effective_consec_429 + 1
                 base_penalty = NOVELAI_429_COOLDOWN_STEPS[
                     min(_consecutive_novelai_429 - 1, len(NOVELAI_429_COOLDOWN_STEPS) - 1)
                 ]
@@ -845,11 +955,23 @@ def _generate_novelai_images(
                     max(base_penalty, hint or 0.0) + random.uniform(*NOVELAI_JITTER_RANGE),
                 )
                 _novelai_cooldown_until = max(_novelai_cooldown_until, completed_at + penalty)
+                next_cooldown_wall = max(shared_cooldown_wall, completed_wall + penalty)
                 logger.warning(
                     "NovelAI 429 cooldown applied consecutive=%s penalty=%.2fs",
                     _consecutive_novelai_429,
                     penalty,
                 )
+
+            _write_shared_novelai_state(
+                state_path,
+                {
+                    "writer_instance": _PROCESS_INSTANCE_ID,
+                    "writer_pid": os.getpid(),
+                    "last_completed_at_wall": completed_wall,
+                    "cooldown_until_wall": next_cooldown_wall,
+                    "consecutive_429": _consecutive_novelai_429,
+                },
+            )
         return images, {"elapsed_seconds": _seconds_since(started_at)}
 
 
@@ -886,20 +1008,51 @@ def _comfyui_timing(started_at: float, generated: ComfyUIGenerationResult) -> di
     return timing
 
 
-def _wait_for_novelai_request_slot(request_interval: float) -> None:
-    """严格基于【上一张图完成返回的时间戳】进行冷却限速，绝不因网络耗时吞噬间隔导致毫秒级连击！"""
-    ready_at = 0.0
-    if _last_novelai_request_completed_at > 0.0:
-        # 基础冷却至少 4.0 秒，外加 1.0~3.5 秒随机人类反应抖动，彻底粉碎 0 秒机器连击特征
-        base_interval = max(NOVELAI_MIN_REQUEST_INTERVAL, float(request_interval or 0.0))
-        jitter = random.uniform(*NOVELAI_JITTER_RANGE)
-        ready_at = _last_novelai_request_completed_at + base_interval + jitter
+def _wait_for_novelai_request_slot(
+    request_interval: float,
+    *,
+    shared_state: dict[str, Any] | None = None,
+) -> None:
+    """严格基于【上一张图完成返回的时间戳】进行冷却限速（同时覆盖跨进程共享状态），绝不因网络耗时吞噬间隔导致毫秒级连击！"""
+    from_other_process = bool(
+        shared_state and shared_state.get("writer_instance") != _PROCESS_INSTANCE_ID
+    )
+    shared_last_wall = float((shared_state or {}).get("last_completed_at_wall") or 0.0) if from_other_process else 0.0
+    shared_cooldown_wall = float((shared_state or {}).get("cooldown_until_wall") or 0.0) if from_other_process else 0.0
 
-    ready_at = max(ready_at, _novelai_cooldown_until)
-    if ready_at <= 0.0:
-        return
+    need_interval_jitter = _last_novelai_request_completed_at > 0.0 or shared_last_wall > 0.0
+    jitter = random.uniform(*NOVELAI_JITTER_RANGE) if need_interval_jitter else 0.0
+    base_interval = max(NOVELAI_MIN_REQUEST_INTERVAL, float(request_interval or 0.0))
 
-    remaining_wait = ready_at - time.monotonic()
+    in_proc_wait = 0.0
+    if _last_novelai_request_completed_at > 0.0 or _novelai_cooldown_until > 0.0:
+        in_proc_ready = (
+            _last_novelai_request_completed_at + base_interval + jitter
+            if _last_novelai_request_completed_at > 0.0
+            else 0.0
+        )
+        in_proc_ready = max(in_proc_ready, _novelai_cooldown_until)
+        if in_proc_ready > 0.0:
+            in_proc_wait = max(0.0, in_proc_ready - time.monotonic())
+
+    shared_wait = 0.0
+    if shared_last_wall > 0.0 or shared_cooldown_wall > 0.0:
+        now_wall = time.time()
+        # 防止极端时钟跳变导致超长睡眠
+        if shared_last_wall > now_wall + 5.0:
+            shared_last_wall = now_wall
+        if shared_cooldown_wall > now_wall + NOVELAI_429_COOLDOWN_MAX + 30.0:
+            shared_cooldown_wall = 0.0
+        shared_ready = (
+            shared_last_wall + base_interval + jitter
+            if shared_last_wall > 0.0
+            else 0.0
+        )
+        shared_ready = max(shared_ready, shared_cooldown_wall)
+        if shared_ready > 0.0:
+            shared_wait = max(0.0, shared_ready - now_wall)
+
+    remaining_wait = max(in_proc_wait, shared_wait)
     if remaining_wait > 0:
         logger.info(
             "NovelAI safe throttle: cooling down for %.2fs after previous generation completed...",

@@ -21,7 +21,7 @@ web:
 
 novelai:
   base_url: "https://image.novelai.net"
-  access_token: "pst-1TFsw2xF2b3c7Gv4zfICMrwaodjEqOTSlsA1OCZTznVqq_CMRLY7mo3xuZX8jtCF"
+  access_token: "pst-xH7Rex1rCnXk8vwTCJrO5oEgk15pifjv3aJaLUGKvMq8fDSzlC_F_tL-CuRVsxgD"
   access_token_env: "NAI_ACCESS_TOKEN"
   timeout: 120
   retry: 3
