@@ -16,7 +16,7 @@ from PIL import Image
 from tags_machine_core.cli import main
 from tags_machine_core.compose_contracts import ContractService
 from tags_machine_core.compose_contracts.review import results_report, review_contract, short_error
-from tags_machine_core.compose_contracts.selection import select_frames, select_indexes
+from tags_machine_core.compose_contracts.selection import select_frames, select_frames_with_context, select_indexes
 from tags_machine_core.execution import write_png_text_chunks
 from tests.test_compose_contracts import make_design_root
 
@@ -41,6 +41,28 @@ class SelectionTest(unittest.TestCase):
         self.assertEqual([f["id"] for f in select_frames(frames, "f03-")], ["f03", "f04"])
         with self.assertRaisesRegex(ValueError, "f09"):
             select_frames(frames, "f01-f09")
+
+    def test_select_frames_with_context(self):
+        frames = _frames("f01", "f02", "f02b", "f03", "f04")
+        all_f, targets, ctx = select_frames_with_context(frames, None, context=1)
+        self.assertEqual([f["id"] for f in all_f], ["f01", "f02", "f02b", "f03", "f04"])
+        self.assertEqual(targets, ["f01", "f02", "f02b", "f03", "f04"])
+        self.assertEqual(ctx, [])
+
+        inc, targets, ctx = select_frames_with_context(frames, "f02b", context=1)
+        self.assertEqual([f["id"] for f in inc], ["f02", "f02b", "f03"])
+        self.assertEqual(targets, ["f02b"])
+        self.assertEqual(ctx, ["f02", "f03"])
+
+        inc, targets, ctx = select_frames_with_context(frames, "f01,f04", context=1)
+        self.assertEqual([f["id"] for f in inc], ["f01", "f02", "f03", "f04"])
+        self.assertEqual(targets, ["f01", "f04"])
+        self.assertEqual(ctx, ["f02", "f03"])
+
+        inc, targets, ctx = select_frames_with_context(frames, "f02", context=0)
+        self.assertEqual([f["id"] for f in inc], ["f02"])
+        self.assertEqual(targets, ["f02"])
+        self.assertEqual(ctx, [])
 
 
 class ContractToolingTest(unittest.TestCase):
@@ -237,6 +259,309 @@ class ContractToolingTest(unittest.TestCase):
         self.assertEqual(short_error("ConnectError"), "ConnectError")
         self.assertIsNone(short_error(None))
         self.assertIn("HTML", short_error("HTTP 500: <html><body>" + "x" * 500))
+
+    def test_cli_pack_review_prompt_and_report_increment(self):
+        body = (
+            "### 用户自定义要求\n> 夜晚教室\n\n### 阶段安排\n1. 进门到坐下\n\n"
+            "## f01 进门\nsource: #1\ncharacters: c1\n\n```positive\nchar_a, 1girl, standing\n```\n\n"
+            "## f02 坐下\nsource: #2\ncharacters: c1\n\n```positive\nchar_a, 1girl, sitting\n```\n\n"
+            "## f03 回头\nsource: custom\ncharacters: c1\n\n```positive\nchar_a, 1girl, looking back\n```\n"
+        )
+        detail = self._create(body=body)
+        cid = detail["id"]
+
+        reports_dir = self.output / ".contract_review" / cid / "reports"
+        reports_dir.mkdir(parents=True, exist_ok=True)
+        r1 = reports_dir / "prompt_r1.md"
+        r1.write_text("# 第一轮审词报告\n", encoding="utf-8")
+
+        code, packed = self._cli(
+            "contract", "pack-review", cid, "--kind", "prompt", "--frames", "f02",
+            "--context-frames", "1", "--prev-report", str(r1),
+        )
+        self.assertEqual(code, 0, packed)
+        self.assertEqual(packed["kind"], "prompt")
+        self.assertEqual(packed["target_frames"], ["f02"])
+        self.assertEqual(packed["context_frames"], ["f01", "f03"])
+        self.assertEqual(packed["included_frames"], ["f01", "f02", "f03"])
+        self.assertTrue(packed["suggested_report_path"].endswith("prompt_r2.md"))
+        self.assertIn(str(r1), packed["existing_reports"])
+
+        md = Path(packed["pack_path"]).read_text(encoding="utf-8")
+        self.assertIn("# 契约复核材料包（提示词复核）", md)
+        self.assertIn("## 复核执行指令", md)
+        self.assertIn("缺陷审计器", md)
+        self.assertIn("零评价", md)
+        self.assertIn("红线质检清单（词块视角）", md)
+        self.assertNotIn("## 提示词修订与重出流程", md)
+        self.assertNotIn("止损规则", md)
+        self.assertNotIn("逐张候选", md)
+        self.assertNotIn("红线质检清单（画面视角）", md)
+        self.assertIn("夜晚教室", md)
+        self.assertIn("1. 进门到坐下", md)
+        self.assertIn("### f02 坐下 [本次复核目标]", md)
+        self.assertIn("### f01 进门 [衔接上下文]", md)
+        self.assertIn("### f03 回头 [衔接上下文]", md)
+        self.assertIn("char_a, 1girl, sitting", md)
+        self.assertIn("## 校验摘要（contract check）", md)
+        self.assertIn("prompt_r2.md", md)
+
+    def test_cli_pack_review_image_with_sheets(self):
+        body = (
+            "## f01 站立\nsource: #1\ncharacters: c1\nsize: portrait\n\n```positive\nchar_a, 1girl, standing\n```\n\n"
+            "## f02 坐下\nsource: #2\ncharacters: c1\nsize: portrait\n\n```positive\nchar_a, 1girl, sitting\n```\n"
+        )
+        detail = self._create(body=body)
+        cid = detail["id"]
+        f01, f02 = detail["frames"]
+        self._image("contract_20260101_0001", f01, cid, "a.png")
+        self._image("contract_20260101_0001", f02, cid, "b.png")
+
+        code, packed = self._cli(
+            "contract", "pack-review", cid, "--kind", "image", "--sheets", "--frames", "f01",
+        )
+        self.assertEqual(code, 0, packed)
+        self.assertEqual(packed["kind"], "image")
+        self.assertEqual(packed["included_frames"], ["f01", "f02"])
+        self.assertTrue(packed.get("sheets"))
+        self.assertTrue(all(Path(p).is_file() for p in packed["sheets"]))
+        self.assertTrue(packed["suggested_report_path"].endswith("image_r1.md"))
+
+        md = Path(packed["pack_path"]).read_text(encoding="utf-8")
+        self.assertIn("# 契约复核材料包（图片复核）", md)
+        self.assertIn("## 复核执行指令", md)
+        self.assertIn("缺陷审计器", md)
+        self.assertIn("逐张候选", md)
+        self.assertIn("红线质检清单（画面视角）", md)
+        self.assertNotIn("## 提示词修订与重出流程", md)
+        self.assertNotIn("止损规则", md)
+        self.assertNotIn("红线质检清单（词块视角）", md)
+        self.assertIn("## 出图总览与审计", md)
+        self.assertIn("overview_01.jpg", md)
+        self.assertIn("a.png", md)
+
+    def test_show_frames_only_omits_contract_header(self):
+        body = (
+            "### 全局要求\n保持夜晚\n\n"
+            "## f01 站立\nsource: #1\ncharacters: c1\n\n```positive\nchar_a, 1girl, standing\n```\n\n"
+            "## f02 坐下\nsource: #2\ncharacters: c1\n\n```positive\nchar_a, 1girl, sitting\n```\n"
+        )
+        detail = self._create(body=body)
+        code, payload = self._cli("contract", "show", detail["id"], "--frames", "f02", "--frames-only")
+        self.assertEqual(code, 0, payload)
+        self.assertEqual(set(payload.keys()), {"id", "frame_count", "frames"})
+        self.assertEqual(payload["frame_count"], 2)
+        self.assertEqual([frame["id"] for frame in payload["frames"]], ["f02"])
+
+    def test_cli_set_frame_updates_only_target_frame_and_supports_blocks_and_json(self):
+        body = (
+            "### 阶段安排\n1. 进门\n\n"
+            "## f01 进门\nsource: #1\ncharacters: c1\n\n```positive\nchar_a, 1girl, standing\n```\n\n"
+            "f01 备注保留\n\n"
+            "## f02 坐下\nsource: #2\ncharacters: c1\n\n```positive\nchar_a, 1girl, sitting\n```\n\n```negative\nglasses\n```\n\nf02 备注保留\n"
+        )
+        detail = self._create(body=body)
+        cid = detail["id"]
+
+        code, updated = self._cli(
+            "contract", "set-frame", cid, "f02",
+            "--positive", "char_a, 1girl, sitting, smile",
+            "--block", "positive c1=girl, char_a, smile",
+            "--negative", "hat",
+        )
+        self.assertEqual(code, 0, updated)
+        self.assertEqual(updated["frame_id"], "f02")
+        self.assertEqual(updated["frame"]["prompts"]["positive"], "char_a, 1girl, sitting, smile")
+        self.assertEqual(updated["frame"]["prompts"]["positive c1"], "girl, char_a, smile")
+        self.assertEqual(updated["frame"]["prompts"]["negative"], "hat")
+        self.assertIn("token_usage", updated["frame"])
+        self.assertIsInstance(updated["frame_issues"], list)
+
+        # 不破坏计划区、备注与其他帧
+        after = self.service.detail(cid)
+        self.assertIn("1. 进门", after["preamble"])
+        self.assertEqual(after["frames"][0]["prompts"]["positive"], "char_a, 1girl, standing")
+        self.assertEqual(after["frames"][0]["notes"], "f01 备注保留")
+        self.assertEqual(after["frames"][1]["notes"], "f02 备注保留")
+
+        # 空字符串删除 negative 块
+        code, cleared = self._cli("contract", "set-frame", cid, "f02", "--block", "negative=")
+        self.assertEqual(code, 0, cleared)
+        self.assertNotIn("negative", cleared["frame"]["prompts"])
+
+        # JSON 文件写入多行内容
+        json_file = Path(self.temp.name) / "frame_patch.json"
+        json_file.write_text(json.dumps({"positive": "char_a, 1girl,\nlooking back", "positive c1": ""}), encoding="utf-8")
+        code, from_json = self._cli("contract", "set-frame", cid, "f02", "--json-file", str(json_file))
+        self.assertEqual(code, 0, from_json)
+        self.assertEqual(from_json["frame"]["prompts"]["positive"], "char_a, 1girl,\nlooking back")
+        self.assertNotIn("positive c1", from_json["frame"]["prompts"])
+
+        # hash 冲突返回退出码 2 且不修改原文件
+        before_text = Path(after["file"]["path"]).read_text(encoding="utf-8")
+        code, _ = self._cli(
+            "contract", "set-frame", cid, "f02", "--positive", "should_not_write", "--expected-hash", "sha256:wrong",
+        )
+        self.assertEqual(code, 2)
+        self.assertEqual(Path(after["file"]["path"]).read_text(encoding="utf-8"), before_text)
+
+    def test_reuse_manifest_same_contract_deduplicates_candidate_paths(self):
+        body = "## f01 站立\nsource: #1\ncharacters: c1\n\n```positive\nchar_a, 1girl, standing\n```\n"
+        detail = self._create(body=body)
+        cid = detail["id"]
+        f01 = detail["frames"][0]
+        img = self._image("contract_20260101_0001", f01, cid, "a.png")
+        reuse_dir = self.output / "compares" / "contract_20260101_0002" / "f01"
+        reuse_dir.mkdir(parents=True, exist_ok=True)
+        (reuse_dir / "generation.reuse.json").write_text(
+            json.dumps({
+                "created_at": time.time(),
+                "contract": {"id": cid, "frame_id": "f01", "prompt_hash": f01["prompt_hash"], "artist": "style_a"},
+                "images": [{"path": str(img)}],
+            }),
+            encoding="utf-8",
+        )
+        reviewed = review_contract(self.service, cid)
+        self.assertEqual(len(reviewed["frames"][0]["candidates"]), 1)
+        self.assertEqual(reviewed["frames"][0]["images"], 1)
+
+    def test_cli_pack_review_image_defaults_to_current_only_and_include_stale(self):
+        body = "## f01 站立\nsource: #1\ncharacters: c1\n\n```positive\nchar_a, 1girl, standing\n```\n"
+        detail = self._create(body=body)
+        cid = detail["id"]
+        f01 = detail["frames"][0]
+        cur = self._image("contract_20260101_0002", f01, cid, "cur.png")
+        stale = self._image("contract_20260101_0001", f01, cid, "old.png", phash="sha256:old")
+
+        code, packed = self._cli("contract", "pack-review", cid, "--kind", "image")
+        self.assertEqual(code, 0, packed)
+        md = Path(packed["pack_path"]).read_text(encoding="utf-8")
+        self.assertIn(cur.name, md)
+        self.assertNotIn(stale.name, md)
+        self.assertIn("当前词版", md)
+
+        code, packed_all = self._cli("contract", "pack-review", cid, "--kind", "image", "--include-stale")
+        self.assertEqual(code, 0, packed_all)
+        md_all = Path(packed_all["pack_path"]).read_text(encoding="utf-8")
+        self.assertIn(cur.name, md_all)
+        self.assertIn(stale.name, md_all)
+        self.assertIn("旧词版", md_all)
+
+    def test_cli_pack_review_image_explicit_images_and_job_json(self):
+        body = (
+            "## f01 进门\nsource: #1\ncharacters: c1\n\n```positive\nchar_a, 1girl, standing\n```\n\n"
+            "## f02 坐下\nsource: #2\ncharacters: c1\n\n```positive\nchar_a, 1girl, sitting\n```\n\n"
+            "## f03 回头\nsource: custom\ncharacters: c1\n\n```positive\nchar_a, 1girl, looking back\n```\n"
+        )
+        detail = self._create(body=body)
+        cid = detail["id"]
+        f01, f02, f03 = detail["frames"]
+        ctx1_rep = self._image("contract_20260101_0002", f01, cid, "f01_rep.png")
+        ctx1_old = self._image("contract_20260101_0001", f01, cid, "f01_old.png", phash="sha256:old")
+        target_a = self._image("contract_20260101_0002", f02, cid, "f02_pick_a.png")
+        target_b = self._image("contract_20260101_0001", f02, cid, "f02_pick_b.png", phash="sha256:old")
+        ignored_c = self._image("contract_20260101_0002", f02, cid, "f02_skip.png")
+        ctx3_rep = self._image("contract_20260101_0002", f03, cid, "f03_rep.png")
+        self.service.update_picks(cid, "f01", add=[str(ctx1_rep.resolve())])
+
+        # 1) --image 自动推断目标帧 f02：f01 已采用所以带 1 张衔接代表图，f03 未采用所以不带图片，不带 f01_old 与 f02_skip
+        code, packed = self._cli(
+            "contract", "pack-review", cid, "--kind", "image", "--sheets",
+            "--image", str(target_a), "--image", str(target_b),
+        )
+        self.assertEqual(code, 0, packed)
+        self.assertTrue(packed["explicit_images"])
+        self.assertEqual(packed["specified_image_count"], 2)
+        self.assertEqual(packed["target_frames"], ["f02"])
+        self.assertEqual(packed["context_frames"], ["f01", "f03"])
+        self.assertTrue(all(Path(p).is_file() for p in packed["sheets"]))
+        self.assertTrue(all("image_f02_sheets" in p for p in packed["sheets"]))
+
+        md = Path(packed["pack_path"]).read_text(encoding="utf-8")
+        self.assertIn(target_a.name, md)
+        self.assertIn(target_b.name, md)
+        self.assertIn(ctx1_rep.name, md)
+        self.assertNotIn(ctx3_rep.name, md)
+        self.assertIn("指定审片", md)
+        self.assertIn("衔接代表图", md)
+        self.assertNotIn(ignored_c.name, md)
+        self.assertNotIn(ctx1_old.name, md)
+
+        # 2) --images-file 支持 contract job 输出 JSON、{frame_id: [...]} 映射与纯文本行
+        job_json = Path(self.temp.name) / "job.json"
+        job_json.write_text(
+            json.dumps({"id": "job_1", "status": "succeeded", "result": {"items": [{"images": [{"path": str(target_a)}]}]}}),
+            encoding="utf-8",
+        )
+        code, from_job = self._cli("contract", "pack-review", cid, "--kind", "image", "--images-file", str(job_json))
+        self.assertEqual(code, 0, from_job)
+        self.assertEqual(from_job["target_frames"], ["f02"])
+        self.assertEqual(from_job["specified_image_count"], 1)
+
+        map_json = Path(self.temp.name) / "map.json"
+        map_json.write_text(json.dumps({"f02": [str(target_b)]}), encoding="utf-8")
+        code, from_map = self._cli("contract", "pack-review", cid, "--kind", "image", "--images-file", str(map_json))
+        self.assertEqual(code, 0, from_map)
+        self.assertEqual(from_map["target_frames"], ["f02"])
+
+        txt_file = Path(self.temp.name) / "images.txt"
+        txt_file.write_text(f"# comment\n{target_a}\n\n{target_b}\n", encoding="utf-8")
+        code, from_txt = self._cli("contract", "pack-review", cid, "--kind", "image", "--images-file", str(txt_file))
+        self.assertEqual(code, 0, from_txt)
+        self.assertEqual(from_txt["specified_image_count"], 2)
+
+    def test_cli_pack_review_image_segmented_sheets_do_not_overwrite(self):
+        body = (
+            "## f01 站立\nsource: #1\ncharacters: c1\n\n```positive\nchar_a, 1girl, standing\n```\n\n"
+            "## f02 坐下\nsource: #2\ncharacters: c1\n\n```positive\nchar_a, 1girl, sitting\n```\n"
+        )
+        detail = self._create(body=body)
+        cid = detail["id"]
+        f01, f02 = detail["frames"]
+        self._image("contract_20260101_0001", f01, cid, "a.png")
+        self._image("contract_20260101_0001", f02, cid, "b.png")
+
+        code1, p1 = self._cli("contract", "pack-review", cid, "--kind", "image", "--sheets", "--frames", "f01")
+        code2, p2 = self._cli("contract", "pack-review", cid, "--kind", "image", "--sheets", "--frames", "f02")
+        self.assertEqual(code1, 0, p1)
+        self.assertEqual(code2, 0, p2)
+        self.assertNotEqual(set(p1["sheets"]), set(p2["sheets"]))
+        self.assertTrue(all(Path(p).is_file() for p in p1["sheets"] + p2["sheets"]))
+
+    def test_cli_pack_review_image_filters_to_latest_run_by_default(self):
+        import os
+
+        detail = self._create(
+            body="## f01 站立\nsource: #1\ncharacters: c1\n\n```positive\nchar_a, 1girl, standing\n```\n"
+        )
+        cid = detail["id"]
+        f01 = detail["frames"][0]
+        old_img = self._image("contract_20260101_0001", f01, cid, "old_same_hash.png")
+        new_img = self._image("contract_20260101_0002", f01, cid, "new_same_hash.png")
+        os.utime(old_img, (1000, 1000))
+        os.utime(new_img, (2000, 2000))
+
+        # 默认只看最新 run（不把同 prompt_hash 的旧 run 混进来）
+        code, packed = self._cli("contract", "pack-review", cid, "--kind", "image", "--frames", "f01")
+        self.assertEqual(code, 0, packed)
+        md = Path(packed["pack_path"]).read_text(encoding="utf-8")
+        self.assertIn(new_img.name, md)
+        self.assertNotIn(old_img.name, md)
+        self.assertIn("latest_run", md)
+
+        # --run 指定看旧 run
+        code_run, packed_run = self._cli("contract", "pack-review", cid, "--kind", "image", "--frames", "f01", "--run", "contract_20260101_0001")
+        self.assertEqual(code_run, 0, packed_run)
+        md_run = Path(packed_run["pack_path"]).read_text(encoding="utf-8")
+        self.assertIn(old_img.name, md_run)
+        self.assertNotIn(new_img.name, md_run)
+
+        # --all-rounds 合并同词版全部历史轮次
+        code_all, packed_all = self._cli("contract", "pack-review", cid, "--kind", "image", "--frames", "f01", "--all-rounds")
+        self.assertEqual(code_all, 0, packed_all)
+        md_all = Path(packed_all["pack_path"]).read_text(encoding="utf-8")
+        self.assertIn(old_img.name, md_all)
+        self.assertIn(new_img.name, md_all)
 
 
 if __name__ == "__main__":

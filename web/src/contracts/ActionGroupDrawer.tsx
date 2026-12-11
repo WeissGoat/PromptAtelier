@@ -54,29 +54,44 @@ export function ActionGroupDrawer({ detail, onClose, onLocate }: { detail: Contr
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose]);
-  if (!group) return null;
-  const used = detail.coverage?.used ?? {};
-  const members = group.members.filter((member) => filter === "all" || !used[member.ref]);
-  const missing = group.members.filter((member) => !used[member.ref]).length;
   const references = Object.entries(detail.sources.references);
+  if (!group && !references.length) return null;
+  const used = detail.coverage?.used ?? {};
+  const members = group ? group.members.filter((member) => filter === "all" || !used[member.ref]) : [];
+  const missing = group ? group.members.filter((member) => !used[member.ref]).length : 0;
+  const framesForRef = (ref: string) =>
+    detail.frames
+      .filter((frame) => (!frame.is_custom && frame.member_index == null && frame.source === ref) || frame.inspired_by.includes(ref))
+      .map((frame) => frame.id);
+  const externalRefs = references.filter(([ref]) =>
+    detail.frames.some((frame) => !frame.is_custom && frame.member_index == null && frame.source === ref),
+  );
+  const inspiredOnlyRefs = references.filter(
+    ([ref]) => !externalRefs.some(([extRef]) => extRef === ref),
+  );
   return (
     <aside aria-label="动作组参考" className="ct-drawer">
       <header className="ct-drawer-head">
         <div>
-          <h2>动作组参考</h2>
-          <small className="mono">{group.name} · {group.member_count} 个动作</small>
+          <h2>{group ? "动作组参考" : "引用动作参考"}</h2>
+          <small className="mono">
+            {group ? `${group.name} · ${group.member_count} 个动作` : `自由 / 跨组编排 · ${references.length} 个动作`}
+          </small>
         </div>
         <button aria-label="关闭动作组参考" className="icon-button" onClick={onClose} type="button"><X size={16} /></button>
       </header>
-      <div className="ct-row ct-drawer-filter">
-        <div className="ct-seg" role="group" aria-label="筛选">
-          <button aria-pressed={filter === "all"} className={filter === "all" ? "on" : ""} onClick={() => setFilter("all")} type="button">全部 {group.member_count}</button>
-          <button aria-pressed={filter === "missing"} className={filter === "missing" ? "on" : ""} onClick={() => setFilter("missing")} type="button">未使用 {missing}</button>
+      {group ? (
+        <div className="ct-row ct-drawer-filter">
+          <div className="ct-seg" role="group" aria-label="筛选">
+            <button aria-pressed={filter === "all"} className={filter === "all" ? "on" : ""} onClick={() => setFilter("all")} type="button">全部 {group.member_count}</button>
+            <button aria-pressed={filter === "missing"} className={filter === "missing" ? "on" : ""} onClick={() => setFilter("missing")} type="button">未使用 {missing}</button>
+          </div>
+          <span className="ct-pill ct-pill-ok">已覆盖 {group.member_count - missing}</span>
+          {missing ? <span className="ct-pill ct-pill-warn">缺少 {missing}</span> : null}
+          {detail.coverage?.external_frames?.length ? <span className="ct-pill ct-pill-acc">跨组 {detail.coverage.external_frames.length} 帧</span> : null}
+          {detail.coverage?.custom_frames.length ? <span className="ct-pill ct-pill-acc">新增 {detail.coverage.custom_frames.length} 帧</span> : null}
         </div>
-        <span className="ct-pill ct-pill-ok">已覆盖 {group.member_count - missing}</span>
-        {missing ? <span className="ct-pill ct-pill-warn">缺少 {missing}</span> : null}
-        {detail.coverage?.custom_frames.length ? <span className="ct-pill ct-pill-acc">新增 {detail.coverage.custom_frames.length} 帧</span> : null}
-      </div>
+      ) : null}
       <div className="ct-drawer-body">
         {members.map((member) => (
           <MemberCard
@@ -89,10 +104,22 @@ export function ActionGroupDrawer({ detail, onClose, onLocate }: { detail: Contr
             }}
           />
         ))}
-        {references.length ? <h3 className="ct-subhead">自定义帧引用的参考动作</h3> : null}
-        {references.map(([ref, member]) => (
+        {externalRefs.length ? <h3 className="ct-subhead">{group ? "跨组借用的动作" : "本契约引用的动作"}</h3> : null}
+        {externalRefs.map(([ref, member]) => (
           <MemberCard
-            frames={detail.frames.filter((frame) => frame.inspired_by.includes(ref)).map((frame) => frame.id)}
+            frames={framesForRef(ref)}
+            key={ref}
+            member={member}
+            onLocate={(frameId) => {
+              onLocate(frameId);
+              onClose();
+            }}
+          />
+        ))}
+        {inspiredOnlyRefs.length ? <h3 className="ct-subhead">辅助参考动作（inspired_by）</h3> : null}
+        {inspiredOnlyRefs.map(([ref, member]) => (
+          <MemberCard
+            frames={framesForRef(ref)}
             key={ref}
             member={member}
             onLocate={(frameId) => {

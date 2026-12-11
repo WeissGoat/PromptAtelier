@@ -24,30 +24,28 @@ _LSB_TABLE = bytes(ord("0") + (value & 1) for value in range(256))
 
 def read_png_text_chunks(path: str | Path) -> dict[str, str]:
     """读取 PNG 文本块，不依赖旧项目运行时代码。"""
-    data = Path(path).read_bytes()
-    if not data.startswith(PNG_SIGNATURE):
-        raise ValueError(f"Not a PNG file: {path}")
-
     chunks: dict[str, str] = {}
-    offset = len(PNG_SIGNATURE)
-    while offset + 12 <= len(data):
-        length = struct.unpack(">I", data[offset : offset + 4])[0]
-        chunk_type = data[offset + 4 : offset + 8]
-        chunk_data = data[offset + 8 : offset + 8 + length]
-        offset += 12 + length
-
-        if chunk_type == b"tEXt":
-            key, value = _split_keyword_text(chunk_data)
-            chunks[key] = value
-        elif chunk_type == b"zTXt":
-            key, value = _decode_ztxt(chunk_data)
-            chunks[key] = value
-        elif chunk_type == b"iTXt":
-            key, value = _decode_itxt(chunk_data)
-            chunks[key] = value
-        elif chunk_type == b"IEND":
-            break
-
+    with Path(path).open("rb") as stream:
+        if stream.read(len(PNG_SIGNATURE)) != PNG_SIGNATURE:
+            raise ValueError(f"Not a PNG file: {path}")
+        while len(header := stream.read(8)) == 8:
+            length, chunk_type = struct.unpack(">I4s", header)
+            if chunk_type == b"IEND":
+                break
+            if chunk_type not in (b"tEXt", b"zTXt", b"iTXt"):
+                stream.seek(length + 4, 1)
+                continue
+            chunk_data = stream.read(length)
+            stream.seek(4, 1)
+            if chunk_type == b"tEXt":
+                key, value = _split_keyword_text(chunk_data)
+                chunks[key] = value
+            elif chunk_type == b"zTXt":
+                key, value = _decode_ztxt(chunk_data)
+                chunks[key] = value
+            elif chunk_type == b"iTXt":
+                key, value = _decode_itxt(chunk_data)
+                chunks[key] = value
     return chunks
 
 

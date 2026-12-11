@@ -8,6 +8,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
+from tags_machine_core.contracts import FixedRetryPolicy
 from tags_machine_core.nodes.models import NodeDocument
 from tags_machine_core.renderers.sizes import size_presets
 
@@ -15,6 +16,7 @@ from .selection import select_frames
 
 
 class ContractGenerationOptions(BaseModel):
+    retry_policy: FixedRetryPolicy | None = None
     artist: str = Field(min_length=1)
     frames: str | None = None
     nt: int = Field(default=1, ge=1)
@@ -29,6 +31,29 @@ class ContractGenerationOptions(BaseModel):
     skip_duplicates: bool = True
     dry_run: bool = False
     allow_over_limit: bool = False
+    frame_interval: float | None = Field(default=None, ge=0.0)
+    frame_interval_jitter: float | None = Field(default=None, ge=0.0)
+
+
+def resolve_frame_pacing(
+    nt: int,
+    frame_interval: float | None = None,
+    frame_interval_jitter: float | None = None,
+) -> tuple[float, float]:
+    """解析帧间平滑间隔：(基础间隔秒数, 随机抖动上限秒数)。"""
+    if frame_interval is None:
+        if nt > 1:
+            base = 1.0
+            jitter = 1.0 if frame_interval_jitter is None else float(frame_interval_jitter)
+        else:
+            base = 0.0
+            jitter = 0.0 if frame_interval_jitter is None else float(frame_interval_jitter)
+    else:
+        base = float(frame_interval)
+        jitter = 0.0 if frame_interval_jitter is None else float(frame_interval_jitter)
+    if base < 0 or jitter < 0:
+        raise ValueError("frame_interval 与 frame_interval_jitter 不能为负数")
+    return base, jitter
 
 
 def _join(parts: list[str]) -> str:
@@ -62,11 +87,17 @@ def build_generation_batch(
         if "comfyui" in artist.renderers and "novelai" not in artist.renderers
         else "novelai"
     )
+    policy = settings.get("retry_policy")
+    if policy is not None:
+        FixedRetryPolicy.model_validate(policy).check_backend(backend)
     presets = size_presets(artist.renderers.get(backend) or {})
     count = int(settings.get("nt", 1))
     width, height = int(settings.get("width", 832)), int(settings.get("height", 1216))
     if count < 1:
         raise ValueError("nt 必须至少为 1")
+    base_interval, jitter = resolve_frame_pacing(
+        count, settings.get("frame_interval"), settings.get("frame_interval_jitter")
+    )
     if min(width, height) < 64 or width % 8 or height % 8:
         raise ValueError("宽高必须至少为 64，且是 8 的倍数")
     mode = settings.get("size", "contract")
@@ -107,6 +138,10 @@ def build_generation_batch(
                 for m in members
                 if m["index"] == frame.get("member_index")
             ]
+        if not nodes and frame.get("source"):
+            external = (detail["sources"].get("references") or {}).get(frame["source"])
+            if external and external.get("path"):
+                nodes = [{"role": "action", "ref": external["path"]}]
         if not nodes:
             raise ValueError(f"{frame['id']} 没有可读取的角色或来源动作")
         size = (frame.get("size") or "random") if mode == "contract" else mode
@@ -143,6 +178,7 @@ def build_generation_batch(
                             "id": detail["id"],
                             "frame_id": frame["id"],
                             "prompt_hash": frame["prompt_hash"],
+                            "prompts": frame["prompts"],
                             "artist": artist_name,
                         },
                     },
@@ -170,5 +206,8 @@ def build_generation_batch(
         "label": f"契约 · {detail['request'].get('title') or detail['id']} · {len(items)} 帧",
         "kind": "primary",
         "output_dir": output,
+        "frame_interval": base_interval,
+        **({"retry_policy": policy} if policy is not None else {}),
+        "frame_interval_jitter": jitter,
         "items": items,
     }

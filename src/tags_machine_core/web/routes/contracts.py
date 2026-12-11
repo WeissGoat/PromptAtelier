@@ -13,9 +13,11 @@ from tags_machine_core.compose_contracts.generation import (
     ContractGenerationOptions,
     build_generation_batch,
 )
+from tags_machine_core.compose_contracts.storyboard import storyboard_url
 from tags_machine_core.compose_contracts.parser import ContractParseError
 from tags_machine_core.prompt_tokens import render_request_token_usage
 from tags_machine_core.web.errors import ApiError
+from tags_machine_core.web.services.contract_prompt_recovery import recover_submission
 from tags_machine_core.web.services.generate_batch import (
     GENERATE_BATCH_JOB,
     run_generate_batch,
@@ -69,7 +71,14 @@ def generate_contract(contract_id: str, payload: dict[str, Any], request: Reques
             "output_dir": batch["output_dir"],
             "frames": previews,
             "skip_duplicates": settings["skip_duplicates"],
+            "frame_interval": batch["frame_interval"],
+            "frame_interval_jitter": batch["frame_interval_jitter"],
+            **({"retry_policy": batch["retry_policy"]} if "retry_policy" in batch else {}),
         }
+
+    for item in batch["items"]:
+        frame = item["display"]["labels"]["frame"]
+        item["display"]["storyboard_url"] = storyboard_url(str(request.base_url), contract_id, frame)
 
     def worker(ctx):
         return run_generate_batch(
@@ -164,6 +173,21 @@ def import_contract_frames(contract_id: str, payload: dict[str, Any], request: R
     return _call(lambda: _service(request).import_frames(contract_id, text, expected_hash=payload.get("hash")))
 
 
+@router.post("/contracts/{contract_id}/import/preview")
+def preview_contract_import(contract_id: str, payload: dict[str, Any], request: Request) -> dict[str, Any]:
+    return _call(lambda: _service(request).preview_import(contract_id, str(payload.get("text") or ""),
+                                                          str(payload.get("hash") or "")))
+
+
+@router.put("/contracts/{contract_id}/requirements")
+def save_contract_requirements(contract_id: str, payload: dict[str, Any], request: Request) -> dict[str, Any]:
+    requirements = payload.get("requirements")
+    expected = payload.get("hash")
+    if not isinstance(requirements, str) or not isinstance(expected, str):
+        raise ApiError(code="contract_invalid", message="需要定制要求和契约文件 hash", status_code=400)
+    return _call(lambda: _service(request).save_requirements(contract_id, requirements, expected_hash=expected))
+
+
 @router.put("/contracts/{contract_id}/frames/{frame_id}")
 def save_contract_frame(contract_id: str, frame_id: str, payload: dict[str, Any], request: Request) -> dict[str, Any]:
     prompts = payload.get("prompts")
@@ -189,6 +213,20 @@ def set_contract_fields(contract_id: str, payload: dict[str, Any], request: Requ
 @router.get("/contracts/{contract_id}/results")
 def contract_results(contract_id: str, request: Request) -> dict[str, Any]:
     return _call(lambda: _service(request).results(contract_id))
+
+
+@router.get("/contracts/{contract_id}/frames/{frame_id}/image-prompts")
+def image_prompts(contract_id: str, frame_id: str, run: str, path: str, prompt_hash: str, request: Request):
+    prompts = _call(lambda: _service(request).image_prompt_snapshot(contract_id, frame_id, run, path, prompt_hash))
+    if prompts is not None:
+        return {"source": "contract", "prompts": prompts}
+
+    recovered = _call(lambda: recover_submission(request.app.state.job_manager, _service(request).store.history,
+                                                 contract_id, frame_id, prompt_hash, run, path))
+    if recovered:
+        return recovered
+    raise ApiError(code="contract_prompts_unavailable", status_code=404,
+                   message="这张图片没有可恢复的契约原文或完整提交词。")
 
 
 @router.put("/contracts/{contract_id}/picks")

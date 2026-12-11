@@ -103,7 +103,7 @@ function ActionGroupPicker({ value, onChange }: { value: NodeChoice | null; onCh
   }, [groups, query]);
   return (
     <div className="field ct-group-picker">
-      <span>动作组（st_ / stn_）</span>
+      <span>动作组（st_ / stn_，可选）</span>
       {value ? (
         <div className="ct-chosen">
           <span className="mono">{value.name}</span>
@@ -114,7 +114,7 @@ function ActionGroupPicker({ value, onChange }: { value: NodeChoice | null; onCh
           aria-label="搜索动作组"
           onChange={(event) => setQuery(event.target.value)}
           onFocus={() => setOpen(true)}
-          placeholder="搜索 st_* / stn_*"
+          placeholder="留空为自由 / 跨组编排，或搜索 st_* / stn_*"
           value={query}
         />
       )}
@@ -152,7 +152,8 @@ export function ContractRequestPanel(props: Props) {
   const history = props.contracts
     .map((contract) => ({ contract, level: filterByNodes ? matchLevel(contract, draft) : "partial" as const }))
     .filter((item) => item.level !== null);
-  const canCreate = Boolean(draft.actionGroup) && draft.characters.length > 0 && !props.creating;
+  const canCreate = draft.characters.length > 0 && !props.creating;
+  const hasGroup = Boolean(draft.actionGroup);
 
   return (
     <section aria-label="请求与历史" className="panel ct-left">
@@ -220,12 +221,16 @@ export function ContractRequestPanel(props: Props) {
             {props.formats.map((format) => <option key={format.id} value={format.id}>{format.label || format.id}</option>)}
           </select>
         </label>
-        <label className="ct-check"><input checked={draft.keepOrder} onChange={(event) => update({ keepOrder: event.target.checked })} type="checkbox" /> 保持顺序</label>
-        <label className="ct-check"><input checked={draft.allowNewFrames} onChange={(event) => update({ allowNewFrames: event.target.checked })} type="checkbox" /> 允许新增帧</label>
-        <label className="field ct-narrow">
+        <label className="ct-check" title={hasGroup ? "" : "选择主动作组后生效"}>
+          <input checked={draft.keepOrder} disabled={!hasGroup} onChange={(event) => update({ keepOrder: event.target.checked })} type="checkbox" /> 保持顺序
+        </label>
+        <label className="ct-check" title={hasGroup ? "" : "选择主动作组后生效"}>
+          <input checked={draft.allowNewFrames} disabled={!hasGroup} onChange={(event) => update({ allowNewFrames: event.target.checked })} type="checkbox" /> 允许新增帧
+        </label>
+        <label className="field ct-narrow" title={hasGroup ? "" : "选择主动作组后生效"}>
           <span>最多新增</span>
           <input
-            disabled={!draft.allowNewFrames}
+            disabled={!hasGroup || !draft.allowNewFrames}
             min={0}
             onChange={(event) => update({ maxNewFrames: Math.max(0, Number(event.target.value) || 0) })}
             type="number"
@@ -234,7 +239,7 @@ export function ContractRequestPanel(props: Props) {
         </label>
       </div>
       <div className="ct-row">
-        <button className="primary" disabled={!canCreate} onClick={props.onCreate} title={canCreate ? "" : "至少选一个角色和一个动作组"} type="button">
+        <button className="primary" disabled={!canCreate} onClick={props.onCreate} title={canCreate ? "" : "至少选一个角色"} type="button">
           <Plus size={14} /> 新建并生成要求
         </button>
       </div>

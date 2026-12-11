@@ -283,6 +283,33 @@ def set_front_matter_fields(text: str, fields: dict[str, str]) -> str:
     return result + "\n" if text.endswith("\n") or not result.endswith("\n") else result
 
 
+def replace_requirements(text: str, requirements: str) -> str:
+    """Replace the user requirements without reserializing the rest of the contract."""
+    _, lines, body_start = split_front_matter(text)
+    front = "\n".join(lines[1 : body_start - 1])
+    node = yaml.compose(front, Loader=yaml.SafeLoader)
+    rendered = json.dumps(requirements.replace("\r\n", "\n").strip(), ensure_ascii=False)
+    rendered = re.sub(r"[\x85\u2028\u2029]", lambda match: f"\\u{ord(match[0]):04x}", rendered)
+    entries = node.value if isinstance(node, yaml.MappingNode) else []
+    for key, value in reversed(entries):
+        if not isinstance(key, yaml.ScalarNode) or key.value != "requirements":
+            continue
+        start, end = value.start_mark.index, value.end_mark.index
+        if start < key.end_mark.index:
+            raise ContractParseError("无法单独修改此 YAML 引用，请先将定制要求改为独立字段")
+        separator = " " if front[start - 1] == ":" else ""
+        newline = "\n" if front[start:end].endswith("\n") else ""
+        front = front[:start] + separator + rendered + newline + front[end:]
+        break
+    else:
+        if isinstance(node, yaml.MappingNode) and node.flow_style:
+            start = node.start_mark.index + 1
+            front = front[:start] + f"requirements: {rendered}" + (", " if entries else "") + front[start:]
+        else:
+            front += ("\n" if front else "") + f"requirements: {rendered}"
+    return "\n".join([lines[0], front, *lines[body_start - 1 :]]) + ("\n" if text.endswith("\n") else "")
+
+
 def replace_body(text: str, body: str) -> str:
     """保留 front matter，替换其后的全部正文（导入帧内容时用）。"""
     _, lines, body_start = split_front_matter(text)

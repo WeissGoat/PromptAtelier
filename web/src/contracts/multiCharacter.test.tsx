@@ -180,6 +180,7 @@ describe("multi-character blocks", () => {
       selected: false,
       results: [],
       saving: false,
+      fileHash: "original",
       onToggleSelect: noop,
       onGenerate: noop,
       onSave: async () => true,

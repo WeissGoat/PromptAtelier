@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import re
+import tempfile
 import threading
 from datetime import datetime
 from pathlib import Path
@@ -13,11 +16,13 @@ from tags_machine_core.verification.image_params import read_png_text_chunks
 from tags_machine_core.services.generation_reuse import REUSE_MANIFEST
 
 from .models import CONTRACT_SCHEMA, ContractIssue, ParsedContract, ParsedFrame
+from .history import ContractHistory
 from .parser import (
     ContractParseError,
     extract_import_frames,
     parse_contract,
     replace_body,
+    replace_requirements,
     replace_frame_prompts,
     set_front_matter_fields,
     split_front_matter,
@@ -45,14 +50,22 @@ SKILL_PATH = ".agents/skills/compose-contract-author/SKILL.md"
 PNG_INFO_KEY = "tags_machine_core"
 
 
-def prompt_hash(positive: str, negative: str, characters: list[dict[str, str]] | None = None) -> str:
-    """生成时该帧 positive + negative（+ 各角色提示词）的 hash，用来判断图是否用当前版本的提示词出的。
+def prompt_hash(
+    positive: str,
+    negative: str,
+    characters: list[dict[str, str]] | None = None,
+    size: str | None = None,
+) -> str:
+    """生成时该帧 positive + negative（+ 各角色提示词 + 非默认画幅）的 hash，用来判断图是否用当前版本的提示词出的。
 
-    没有角色块时和只按 positive + negative 算的结果相同，已有的图不会被误标成「提示词已改」。
+    没有角色块且为默认竖图（portrait/空）时和只按 positive + negative 算的结果相同，已有的图不会被误标成「提示词已改」。
     """
     payload: list[Any] = [positive.strip(), negative.strip()]
     if characters:
         payload.append([[item["id"], item["positive"].strip(), item["negative"].strip()] for item in characters])
+    norm_size = (size or "").strip()
+    if norm_size and norm_size != "portrait":
+        payload.append(["size", norm_size])
     text = json.dumps(payload, ensure_ascii=False)
     return "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
 
@@ -72,6 +85,10 @@ def frame_character_prompts(frame: ParsedFrame, character_order: list[str], prof
             "negative": convert(negative.text if negative else ""),
         })
     return result
+
+
+def _frame_hash(frame: ParsedFrame, character_order: list[str]) -> str:
+    return prompt_hash(frame.positive, frame.negative, frame_character_prompts(frame, character_order), size=frame.size)
 
 
 class ContractService:
@@ -99,6 +116,10 @@ class ContractService:
         self.conflict_rules = load_conflict_rules(design_root)
         self._png_cache: dict[tuple[str, int, int], dict | None] = {}
         self._png_lock = threading.Lock()
+        self._scan_lock = threading.Lock()
+        self._result_history = (ContractHistory(self.store, self.output_dir / ".web" / "contract_history.sqlite3")
+                                if self.output_dir else None)
+        self._disk_index: dict | None = None
 
     # ---- 列表 ----
 
@@ -130,15 +151,27 @@ class ContractService:
     def action_group(self, ref: str) -> dict[str, Any]:
         return self.sources.load_action_group(ref).summary()
 
+    def action_group_context(
+        self,
+        ref: str,
+        *,
+        member: int | None = None,
+        members: str | None = None,
+        summary: bool = False,
+    ) -> dict[str, Any]:
+        """跨组借用素材时按段读取任意动作组（st_* / stn_*），与 contract context 同样的摘要与分段接口。"""
+        group = self.sources.load_action_group(ref).summary()
+        return _shape_action_group(group, member=member, members=members, summary=summary)
+
     # ---- 创建 ----
 
     def create(self, payload: dict[str, Any]) -> dict[str, Any]:
         group_ref = str(payload.get("action_group") or "").strip()
-        if not group_ref:
-            raise ValueError("新建契约需要选择一个动作组（st_* / stn_*）")
-        group = self.sources.load_action_group(group_ref)
-        if not group.members:
-            raise ValueError(f"动作组 {group.name} 里没有动作节点（子目录里要有 meta.yaml / node.yaml / tags.txt）")
+        group: ActionGroup | None = None
+        if group_ref:
+            group = self.sources.load_action_group(group_ref)
+            if not group.members:
+                raise ValueError(f"动作组 {group.name} 里没有动作节点（子目录里要有 meta.yaml / node.yaml / tags.txt）")
         character_refs = [str(ref).strip() for ref in payload.get("characters") or [] if str(ref).strip()]
         if not character_refs:
             raise ValueError("新建契约至少需要一个角色")
@@ -166,13 +199,15 @@ class ContractService:
                 optional[role] = None
         options = payload.get("options") or {}
         now = datetime.now().astimezone()
-        contract_id = self.store.unique_id(f"{now:%Y%m%d-%H%M}_{group.name}")
+        slug = _sanitize_slug(payload.get("slug"))
+        suffix = slug or (group.name if group is not None else "custom")
+        contract_id = self.store.unique_id(f"{now:%Y%m%d-%H%M}_{suffix}")
         text = render_new_contract(
             contract_id=contract_id,
             created_at=now.isoformat(timespec="seconds"),
             target_format=target_format,
             characters=characters,
-            action_group={"ref": group.ref, "content_hash": group.content_hash()},
+            action_group={"ref": group.ref, "content_hash": group.content_hash()} if group is not None else None,
             clothing=optional["clothing"],
             background=optional["background"],
             requirements=str(payload.get("requirements") or ""),
@@ -245,6 +280,7 @@ class ContractService:
             action_group=loaded["group"],
             character_ids=list(contract.request.nodes.characters),
             references=loaded["reference_members"],
+            external_members=loaded["external_members"],
             conflict_rules=self.conflict_rules,
             character_tags=character_tag_keys(loaded["payload"]["characters"]),
             identity_tags=character_identity_keys(loaded["payload"]["characters"]),
@@ -253,12 +289,13 @@ class ContractService:
         group: ActionGroup | None = loaded["group"]
         coverage = None
         if group is not None:
-            report = coverage_report(contract, group)
+            report = coverage_report(contract, group, loaded["external_members"])
             coverage = {
                 "total": report["total"],
                 "used": report["used"],
                 "missing": report["missing"],
                 "custom_frames": report["custom_frames"],
+                "external_frames": report["external_frames"],
             }
         return {
             "schema": "tags-machine-core.web.compose-contract/v1",
@@ -268,7 +305,13 @@ class ContractService:
             "request": contract.request.model_dump(mode="json", by_alias=True),
             "preamble": contract.preamble,
             "frames": [
-                self._frame_payload(frame, group, profile, list(contract.request.nodes.characters))
+                self._frame_payload(
+                    frame,
+                    group,
+                    loaded["external_members"],
+                    profile,
+                    list(contract.request.nodes.characters),
+                )
                 for frame in contract.frames
             ],
             "sources": loaded["payload"],
@@ -283,10 +326,22 @@ class ContractService:
         self,
         frame: ParsedFrame,
         group: ActionGroup | None,
+        external_members: dict[str, ActionMember | None],
         profile: FormatProfile,
         character_order: list[str],
     ) -> dict[str, Any]:
-        member = group.find_member(frame.source) if group is not None and not frame.is_custom else None
+        group_member = group.find_member(frame.source) if group is not None and not frame.is_custom else None
+        external_member = (
+            external_members.get(frame.source)
+            if group_member is None and frame.source and not frame.is_custom
+            else None
+        )
+        member = group_member or external_member
+        source_kind = (
+            "custom"
+            if frame.is_custom
+            else ("group" if group_member is not None else ("external" if external_member is not None else "missing"))
+        )
         prompts = frame.prompts()
         submit = {key: profile.prompt_for_submit(value) for key, value in prompts.items()}
         character_prompts = frame_character_prompts(frame, character_order, profile)
@@ -294,6 +349,7 @@ class ContractService:
             "id": frame.id,
             "title": frame.title,
             "source": frame.source,
+            "source_kind": source_kind,
             "is_custom": frame.is_custom,
             "inspired_by": frame.inspired_by,
             "characters": frame.characters,
@@ -305,12 +361,8 @@ class ContractService:
             # 提交生图用的分角色提示词（已按 profile 处理换行），按 c1、c2… 排列。
             "character_prompts": character_prompts,
             "member_ref": member.ref if member else None,
-            "member_index": member.index if member else None,
-            "prompt_hash": prompt_hash(
-                frame.positive,
-                frame.negative,
-                frame_character_prompts(frame, character_order),
-            ),
+            "member_index": group_member.index if group_member else None,
+            "prompt_hash": _frame_hash(frame, character_order),
             "token_usage": frame_token_usage(frame, profile),
         }
 
@@ -351,19 +403,38 @@ class ContractService:
             if entry.content_hash and entry.content_hash != summary["content_hash"]:
                 stale.append({"node": role, "ref": entry.ref})
 
+        external_members: dict[str, ActionMember | None] = {}
         reference_members: dict[str, ActionMember | None] = {}
+
+        def _load_ref(ref: str) -> ActionMember | None:
+            if ref in external_members:
+                return external_members[ref]
+            if ref in reference_members:
+                return reference_members[ref]
+            try:
+                member = self.sources.load_action_node(ref)
+            except (FileNotFoundError, ValueError):
+                member = None
+            if member is not None:
+                payload["references"][ref] = member.summary()
+            return member
+
         for frame in contract.frames:
+            if frame.source and not frame.is_custom:
+                if group is None or group.find_member(frame.source) is None:
+                    if frame.source not in external_members:
+                        external_members[frame.source] = _load_ref(frame.source)
             for ref in frame.inspired_by:
-                if ref in reference_members:
-                    continue
-                try:
-                    member = self.sources.load_action_node(ref)
-                except (FileNotFoundError, ValueError):
-                    member = None
-                reference_members[ref] = member
-                if member is not None:
-                    payload["references"][ref] = member.summary()
-        return {"payload": payload, "group": group, "issues": issues, "stale": stale, "reference_members": reference_members}
+                if ref not in reference_members:
+                    reference_members[ref] = _load_ref(ref)
+        return {
+            "payload": payload,
+            "group": group,
+            "issues": issues,
+            "stale": stale,
+            "reference_members": reference_members,
+            "external_members": external_members,
+        }
 
     def check(self, contract_id: str) -> dict[str, Any]:
         detail = self.detail(contract_id)
@@ -381,8 +452,15 @@ class ContractService:
             "issues": detail["issues"],
         }
 
-    def show(self, contract_id: str, *, frames: str | None = None, summary: bool = False) -> dict[str, Any]:
-        """frames：只列这些帧（`f01-f30`、`f01,f05`）；summary：每帧只给标题、来源、角色和 token 数，不给提示词。"""
+    def show(
+        self,
+        contract_id: str,
+        *,
+        frames: str | None = None,
+        summary: bool = False,
+        frames_only: bool = False,
+    ) -> dict[str, Any]:
+        """frames：只列这些帧（`f01-f30`、`f01,f05`）；summary：每帧只给标题、来源、角色和 token 数，不给提示词；frames_only：只返回帧列表。"""
         detail = self.detail(contract_id)
         if "parse_error" in detail:
             return detail
@@ -394,6 +472,12 @@ class ContractService:
                 {key: frame[key] for key in ("id", "title", "source", "inspired_by", "characters", "size", "prompts", "notes")}
                 for frame in selected
             ]
+        if frames_only:
+            return {
+                "id": contract_id,
+                "frame_count": len(detail["frames"]),
+                "frames": items,
+            }
         return {
             "id": contract_id,
             "path": detail["file"]["path"],
@@ -419,15 +503,8 @@ class ContractService:
             raise ValueError(detail["parse_error"])
         sources = detail["sources"]
         group = sources.get("action_group")
-        if group and (member is not None or members):
-            wanted = {member} if member is not None else select_indexes(members, group["member_count"])
-            picked = [item for item in group["members"] if item["index"] in wanted]
-            if not picked:
-                raise ValueError(f"动作组没有第 {members or member} 个成员（共 {group['member_count']} 个）")
-            group = {**group, "members": picked}
         if group:
-            shape = _member_summary if summary else _member_for_agent
-            group = {**group, "members": [shape(item) for item in group["members"]]}
+            group = _shape_action_group(group, member=member, members=members, summary=summary)
         return {
             "id": contract_id,
             "target_format": detail["request"]["target_format"],
@@ -465,19 +542,54 @@ class ContractService:
 
     def import_frames(self, contract_id: str, raw: str, *, expected_hash: str | None = None) -> dict[str, Any]:
         file = self.store.read(contract_id)
+        text = self._import_text(file.text, raw)
+        self.store.write(contract_id, text, expected_hash=expected_hash or file.hash)
+        return self.detail(contract_id)
+
+    @staticmethod
+    def _import_text(original: str, raw: str) -> str:
         body, extra = extract_import_frames(raw)
         incoming = parse_contract(f"---\nid: probe\n---\n\n{body}\n")
-        contract = parse_contract(file.text)
+        contract = parse_contract(original)
         # 旧式仅帧导入更新帧正文，保留已有计划；携带计划时一并替换。
         if not incoming.preamble and contract.preamble:
             body = f"{contract.preamble}\n\n{body}"
-        text = replace_body(file.text, body)
+        text = replace_body(original, body)
         fields: dict[str, str] = {"status": "done"}
         for key in ("title", "author"):
             if extra.get(key) and not getattr(contract.request, key):
                 fields[key] = extra[key]
         text = set_front_matter_fields(text, fields)
-        self.store.write(contract_id, text, expected_hash=expected_hash or file.hash)
+        return text
+
+    def preview_import(self, contract_id: str, raw: str, expected_hash: str):
+        file = self.store.read(contract_id)
+        if file.hash != expected_hash:
+            raise ContractConflictError(contract_id, file.hash)
+        updated = self._import_text(file.text, raw)
+
+        def sections(text):
+            frames = parse_contract(text).frames
+            lines = text.splitlines(keepends=True)
+            parts = {"契约信息与计划": "".join(lines[:frames[0].start_line]) if frames else text}
+            parts.update((frame.id, "".join(lines[frame.start_line:frame.end_line])) for frame in frames)
+            return parts
+
+        before, after = sections(file.text), sections(updated)
+        changes = [{"label": key, "before": before.get(key, ""), "after": after.get(key, "")}
+                   for key in dict.fromkeys([*before, *after]) if before.get(key) != after.get(key)]
+        if list(before) != list(after):
+            changes.append({"label": "帧顺序", "before": " → ".join(list(before)[1:]),
+                            "after": " → ".join(list(after)[1:])})
+        return {"changes": changes}
+
+    def save_requirements(self, contract_id: str, requirements: str, *, expected_hash: str) -> dict[str, Any]:
+        file = self.store.read(contract_id)
+        if file.hash != expected_hash:
+            raise ContractConflictError(contract_id, file.hash)
+        text = replace_requirements(file.text, requirements)
+        parse_contract(text)
+        self.store.write(contract_id, text, expected_hash=expected_hash)
         return self.detail(contract_id)
 
     def save_frame(self, contract_id: str, frame_id: str, prompts: dict[str, str], *, expected_hash: str) -> dict[str, Any]:
@@ -487,6 +599,42 @@ class ContractService:
         text = replace_frame_prompts(file.text, frame_id, prompts)
         self.store.write(contract_id, text, expected_hash=expected_hash)
         return self.detail(contract_id)
+
+    def set_frame(
+        self,
+        contract_id: str,
+        frame_id: str,
+        prompts: dict[str, str],
+        *,
+        expected_hash: str | None = None,
+    ) -> dict[str, Any]:
+        if not prompts:
+            raise ValueError("至少需要提供一个要修改的代码块")
+        for key, value in prompts.items():
+            if not isinstance(key, str) or not key.strip():
+                raise ValueError("代码块名称必须是非空字符串")
+            if not isinstance(value, str):
+                raise ValueError(f"代码块 {key} 的内容必须是字符串")
+        file = self.store.read(contract_id)
+        if expected_hash and file.hash != expected_hash:
+            raise ContractConflictError(contract_id, file.hash)
+        text = replace_frame_prompts(file.text, frame_id, prompts)
+        self.store.write(contract_id, text, expected_hash=expected_hash or file.hash)
+        detail = self.detail(contract_id)
+        frame = next(item for item in detail["frames"] if item["id"] == frame_id)
+        frame_issues = [issue for issue in detail["issues"] if issue.get("frame_id") == frame_id]
+        return {
+            "id": contract_id,
+            "frame_id": frame_id,
+            "updated_blocks": list(prompts),
+            "file_hash": detail["file"]["hash"],
+            "frame": {
+                key: frame[key]
+                for key in ("id", "title", "source", "inspired_by", "characters", "size", "prompts", "notes", "prompt_hash", "token_usage")
+            },
+            "frame_issues": frame_issues,
+            "issue_counts": detail["issue_counts"],
+        }
 
     def set_fields(self, contract_id: str, fields: dict[str, str], *, expected_hash: str | None = None) -> dict[str, Any]:
         allowed = {"status", "title", "author"}
@@ -503,18 +651,59 @@ class ContractService:
     # ---- 出图结果与采用 ----
 
     def results(self, contract_id: str, detail: dict[str, Any] | None = None) -> dict[str, Any]:
-        detail = detail or self.detail(contract_id)
-        current = {frame["id"]: frame["prompt_hash"] for frame in detail.get("frames", [])}
+        history = self.store.history or self._result_history
+        recovered = history.restored_versions(contract_id) if history else {}
+        def matching_hashes(frame_id, digest, prompts, size):
+            hashes = {digest}
+            if prompts.keys() <= {"positive", "negative"}:
+                key = (frame_id, prompts.get("positive", ""), prompts.get("negative", ""), size or "portrait")
+                hashes.update(recovered.get(key, ()))
+            return hashes
+
+        if detail is None:
+            file = self.store.read(contract_id)
+            try:
+                contract = parse_contract(file.text)
+            except (ContractParseError, ValueError):
+                versions = {}
+            else:
+                order = list(contract.request.nodes.characters)
+                versions = {f.id: matching_hashes(f.id, _frame_hash(f, order), f.prompts(), f.size)
+                            for f in contract.frames}
+        else:
+            versions = {f["id"]: matching_hashes(f["id"], f["prompt_hash"], f.get("prompts", {}), f.get("size"))
+                        for f in detail.get("frames", [])}
         picks = self.picks(contract_id)
         frames: dict[str, list[dict[str, Any]]] = {}
         for image in self._contract_images(contract_id):
+            image.pop("prompts", None)
             frame_id = image["frame_id"]
-            image["current"] = current.get(frame_id) == image.get("prompt_hash")
+            image["current"] = image.get("prompt_hash") in versions.get(frame_id, ())
             image["picked"] = image["path"] in picks.get(frame_id, [])
             frames.setdefault(frame_id, []).append(image)
         for images in frames.values():
             images.sort(key=lambda item: item["created_at"], reverse=True)
         return {"id": contract_id, "frames": frames, "picks": picks}
+
+    def image_prompt_snapshot(self, contract_id: str, frame_id: str, run: str, path: str, digest: str):
+        self.store.path_for(contract_id)
+        image = next((item for item in self._contract_images(contract_id)
+                      if item["frame_id"] == frame_id and item["path"] == path
+                      and item["run"] == run and item.get("prompt_hash") == digest), None)
+        if image is None:
+            raise KeyError("找不到所选图片的帧版本，请刷新结果")
+        if image.get("prompts"):
+            return image["prompts"]
+        if self.store.history:
+            for text in self.store.history.revisions(contract_id):
+                try:
+                    contract = parse_contract(text)
+                except ValueError:
+                    continue
+                frame = contract.frame(frame_id)
+                if frame and _frame_hash(frame, list(contract.request.nodes.characters)) == digest:
+                    return frame.prompts()
+        return None
 
     def _result_roots(self) -> list[Path]:
         if self.output_dir is None:
@@ -522,42 +711,88 @@ class ContractService:
         return [self.output_dir, self.output_dir / "compares"]
 
     def _contract_images(self, contract_id: str) -> list[dict[str, Any]]:
+        if self.output_dir is None or not self.output_dir.is_dir():
+            return []
+        cache_path = self.output_dir / ".web" / "contract-images-v1.json"
+        with self._scan_lock:
+            if self._disk_index is None:
+                try:
+                    cached = json.loads(cache_path.read_text(encoding="utf-8"))
+                    self._disk_index = cached if isinstance(cached, dict) else {}
+                except (OSError, ValueError):
+                    self._disk_index = {}
+            updated: dict = {}
+            images = self._scan_images(contract_id, self._disk_index, updated)
+            if updated != self._disk_index:
+                self._write_image_index(cache_path, updated)
+                self._disk_index = updated
+            return images
+
+    @staticmethod
+    def _write_image_index(path: Path, index: dict) -> None:
+        temporary = None
+        try:
+            path.parent.mkdir(exist_ok=True)
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as stream:
+                temporary = Path(stream.name)
+                json.dump(index, stream, ensure_ascii=False, separators=(",", ":"))
+            temporary.replace(path)
+        except OSError:
+            # Read-only output directories can still serve results.
+            pass
+        finally:
+            if temporary:
+                temporary.unlink(missing_ok=True)
+
+    def _scan_images(self, contract_id: str, cached: dict, updated: dict) -> list[dict[str, Any]]:
         images: list[dict[str, Any]] = []
         for root in self._result_roots():
             if not root.is_dir():
                 continue
             for run in root.iterdir():
-                if not run.is_dir() or not run.name.startswith(RESULT_DIR_PREFIX):
+                if not run.name.startswith(RESULT_DIR_PREFIX) or not run.is_dir():
                     continue
-                for manifest in run.rglob(REUSE_MANIFEST):
-                    try:
-                        reused = json.loads(manifest.read_text(encoding="utf-8"))
-                        trace = reused.get("contract") or {}
-                        if trace.get("id") != contract_id or not trace.get("frame_id"):
+                for path, stat in self._result_files(run):
+                    if path.name.lower() == REUSE_MANIFEST.lower():
+                        try:
+                            reused = json.loads(path.read_text(encoding="utf-8"))
+                            trace = reused.get("contract") or {}
+                            if trace.get("id") != contract_id or not trace.get("frame_id"):
+                                continue
+                            for image in reused.get("images") or []:
+                                path = Path(image["path"])
+                                if path.is_file():
+                                    original = self._png_contract_info(path) or {}
+                                    images.append({
+                                        "path": str(path.resolve()), "run": run.name,
+                                        "frame_id": str(trace["frame_id"]), "prompt_hash": trace.get("prompt_hash"),
+                                        "prompts": trace.get("prompts"),
+                                        "artist": trace.get("artist"), "seed": original.get("seed"),
+                                        "created_at": reused["created_at"], "reused": True,
+                                    })
+                        except (OSError, ValueError, KeyError, TypeError, AttributeError):
                             continue
-                        for image in reused.get("images") or []:
-                            path = Path(image["path"])
-                            if path.is_file():
-                                original = self._png_contract_info(path) or {}
-                                images.append({
-                                    "path": str(path.resolve()), "run": run.name,
-                                    "frame_id": str(trace["frame_id"]), "prompt_hash": trace.get("prompt_hash"),
-                                    "artist": trace.get("artist"), "seed": original.get("seed"),
-                                    "created_at": reused["created_at"], "reused": True,
-                                })
-                    except (OSError, ValueError, KeyError, TypeError, AttributeError):
                         continue
-                for path in sorted(run.rglob("*.png")):
-                    info = self._png_contract_info(path)
-                    if not info or info.get("id") != contract_id or not info.get("frame_id"):
+                    key = str(path)
+                    row = cached.get(key)
+                    if (isinstance(row, list) and len(row) == 3 and row[0] == stat.st_mtime_ns
+                            and row[1] == stat.st_size and isinstance(row[2], dict)):
+                        info = row[2]
+                    else:
+                        info = self._png_contract_info(path, stat)
+                        if not info:
+                            continue
+                        row = [stat.st_mtime_ns, stat.st_size, info]
+                    updated[key] = row
+                    if info.get("id") != contract_id or not info.get("frame_id"):
                         continue
-                    stat = path.stat()
                     images.append(
                         {
                             "path": str(path.resolve()),
                             "run": run.name,
                             "frame_id": str(info["frame_id"]),
                             "prompt_hash": info.get("prompt_hash"),
+                            "prompts": info.get("prompts"),
                             "artist": info.get("artist"),
                             "seed": info.get("seed"),
                             "created_at": stat.st_mtime,
@@ -565,9 +800,24 @@ class ContractService:
                     )
         return images
 
-    def _png_contract_info(self, path: Path) -> dict | None:
+    @staticmethod
+    def _result_files(directory: Path):
         try:
-            stat = path.stat()
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    if entry.is_dir(follow_symlinks=False):
+                        yield from ContractService._result_files(Path(entry.path))
+                    elif entry.name.lower().endswith(".png") or entry.name.lower() == REUSE_MANIFEST.lower():
+                        try:
+                            yield Path(entry.path), entry.stat()
+                        except FileNotFoundError:
+                            continue
+        except FileNotFoundError:
+            return
+
+    def _png_contract_info(self, path: Path, stat: os.stat_result | None = None) -> dict | None:
+        try:
+            stat = stat or path.stat()
         except OSError:
             return None
         key = (str(path), stat.st_mtime_ns, stat.st_size)
@@ -634,7 +884,7 @@ def render_new_contract(
     created_at: str,
     target_format: str,
     characters: dict[str, dict[str, str]],
-    action_group: dict[str, str],
+    action_group: dict[str, str] | None,
     clothing: dict[str, str] | None,
     background: dict[str, str] | None,
     requirements: str,
@@ -716,12 +966,41 @@ def _issue_counts(issues: list[ContractIssue]) -> dict[str, int]:
 def _compact_coverage(coverage: dict | None) -> dict | None:
     if not coverage:
         return None
-    return {
+    result = {
         "total": coverage["total"],
         "used": len(coverage["used"]),
         "missing": [f"#{m['index']} {m['title']}" for m in coverage["missing"]],
         "custom_frames": coverage["custom_frames"],
     }
+    if coverage.get("external_frames"):
+        result["external_frames"] = coverage["external_frames"]
+    return result
+
+
+def _sanitize_slug(raw: object) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", text)
+    cleaned = re.sub(r"\s+", "_", cleaned).strip("._")
+    return cleaned
+
+
+def _shape_action_group(
+    group: dict[str, Any],
+    *,
+    member: int | None = None,
+    members: str | None = None,
+    summary: bool = False,
+) -> dict[str, Any]:
+    if member is not None or members:
+        wanted = {member} if member is not None else select_indexes(members, group["member_count"])
+        picked = [item for item in group["members"] if item["index"] in wanted]
+        if not picked:
+            raise ValueError(f"动作组没有第 {members or member} 个成员（共 {group['member_count']} 个）")
+        group = {**group, "members": picked}
+    shape = _member_summary if summary else _member_for_agent
+    return {**group, "members": [shape(item) for item in group["members"]]}
 
 
 def _frame_summary(frame: dict[str, Any]) -> dict[str, Any]:

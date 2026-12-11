@@ -153,13 +153,13 @@ export function blockCharacters(prompts: Record<string, string>, characterOrder:
 // 多个角色常常共用的分区（同一部作品），不用来判断词属于哪个角色；与后端 character_blocks 校验器一致。
 const SHARED_CHARACTER_SECTIONS = new Set(["copyright", "role"]);
 
-const INLINE_CHARACTER_OPEN_RE = /::character\s*[A-Za-z0-9_]+\s*:/gi;
+const INLINE_CHARACTER_OPEN_RE = /(?<![\d.])::\s*character\s*[A-Za-z0-9_]+\s*:/gi;
 // 行内角色块的闭合 `::`：前面是空白或逗号、后面是逗号或串尾；`1.2::tag::` 的结尾紧贴 tag，不受影响。
 const INLINE_CHARACTER_CLOSE_RE = /(^|[\s,])::(?=\s*(,|$))/gm;
 
 /** 去掉动作库行内分角色写法 `::character A: … ::` 的外壳，只留里面的词（用于标记和 diff）。 */
 export function flattenInlineCharacters(text: string): string {
-  if (!/::character/i.test(text)) return text;
+  if (!/::\s*character/i.test(text)) return text;
   return text.replace(INLINE_CHARACTER_OPEN_RE, ", ").replace(INLINE_CHARACTER_CLOSE_RE, "$1");
 }
 
@@ -187,10 +187,17 @@ function addNode(index: OriginIndex, node: SourceNode | null | undefined, kind: 
   }
 }
 
-/** 本帧可见的来源（§5.2）：角色、来源动作、服装、背景、参考动作。 */
+/** 本帧可见的来源（§5.2）：角色、来源动作（主组成员或跨组节点）、服装、背景、参考动作。 */
 export function frameMember(frame: ContractFrame, sources: ContractSources): ActionMember | null {
-  if (frame.is_custom || frame.member_index == null) return null;
-  return sources.action_group?.members.find((member) => member.index === frame.member_index) ?? null;
+  if (frame.is_custom) return null;
+  if (frame.member_index != null) {
+    const member = sources.action_group?.members.find((item) => item.index === frame.member_index);
+    if (member) return member;
+  }
+  if (frame.source && sources.references[frame.source]) {
+    return sources.references[frame.source];
+  }
+  return null;
 }
 
 export function buildOriginIndex(frame: ContractFrame, sources: ContractSources, kind: "positive" | "negative" = "positive"): OriginIndex {

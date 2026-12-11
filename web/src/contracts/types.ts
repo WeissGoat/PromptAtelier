@@ -40,6 +40,7 @@ export type ContractFrame = {
   id: string;
   title: string;
   source: string | null;
+  source_kind?: "group" | "external" | "custom" | "missing";
   is_custom: boolean;
   inspired_by: string[];
   characters: string[];
@@ -166,6 +167,7 @@ export type ContractDetail = {
     used: Record<string, string[]>;
     missing: Array<{ index: number; ref: string; title: string }>;
     custom_frames: string[];
+    external_frames?: string[];
   } | null;
   issues: ContractIssue[];
   issue_counts: Record<IssueSeverity, number>;

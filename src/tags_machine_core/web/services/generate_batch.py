@@ -5,8 +5,10 @@ from __future__ import annotations
 import random
 import time
 from collections.abc import Callable
+from concurrent.futures import CancelledError
 from typing import Any
 
+from tags_machine_core.contracts import FixedRetryPolicy
 from tags_machine_core.error_classification import fatal_generation_error_reason
 from tags_machine_core.web.services.job_manager import JobContext, JobRecord
 
@@ -21,10 +23,13 @@ _GENERATE_OPTION_KEYS = ("output_dir", "comfyui_target", "random_selections", "s
 Emit = Callable[[str, dict[str, Any]], None]
 
 
-def run_generate(api: Any, prepared: dict[str, Any], emit: Emit) -> dict[str, Any]:
+def run_generate(api: Any, prepared: dict[str, Any], emit: Emit, *, ctx: JobContext | None = None) -> dict[str, Any]:
     emit("generation_started", {})
     # on_progress 只在进程内传给执行器（ComfyUI 的启动/排队/下载进度），不会序列化进结果。
-    result = api.generate({**prepared, "on_progress": emit})
+    options = {**prepared, "on_progress": emit}
+    if prepared.get("retry_policy") is not None and ctx is not None:
+        options["cancel_event"] = ctx.cancel_event
+    result = api.generate(options)
     if prepared.get("random_selections"):
         result["random_selections"] = prepared["random_selections"]
     emit("generation_finished", {"image_count": len(result.get("images") or [])})
@@ -56,12 +61,20 @@ def validate_generate_batch(payload: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("generate batch requires a non-empty items list")
     if len(items) > MAX_BATCH_ITEMS:
         raise ValueError(f"generate batch accepts at most {MAX_BATCH_ITEMS} items")
+    raw_policy = payload.get("retry_policy")
+    policy = FixedRetryPolicy.model_validate(raw_policy) if raw_policy is not None else None
     checked: list[dict[str, Any]] = []
     for index, item in enumerate(items):
         if not isinstance(item, dict):
             raise ValueError(f"items[{index}] must be an object")
         if not isinstance(item.get("compose_request"), dict):
             raise ValueError(f"items[{index}].compose_request must be an object")
+        if policy is not None:
+            render = item["compose_request"].get("render", {})
+            if not isinstance(render, dict):
+                raise ValueError(f"items[{index}].compose_request.render must be an object")
+            if render.get("backend"):
+                policy.check_backend(render["backend"])
         generate = item.get("generate") or {}
         if not isinstance(generate, dict):
             raise ValueError(f"items[{index}].generate must be an object")
@@ -85,6 +98,7 @@ def validate_generate_batch(payload: dict[str, Any]) -> dict[str, Any]:
         "frame_interval": frame_interval,
         "frame_interval_jitter": frame_interval_jitter,
         "items": checked,
+        **({"retry_policy": policy.model_dump()} if policy is not None else {}),
     }
 
 
@@ -138,6 +152,7 @@ def recover_interrupted_batch(job: JobRecord) -> None:
     for item in result["items"]:
         if item.get("status") == "running":
             item["status"] = "queued"
+            item.pop("retry", None)
     result["counts"] = _count_items(result["items"])
 
 
@@ -184,6 +199,9 @@ def run_generate_batch(
         ctx.emit("batch_item_started", {"item_index": index})
 
         def emit(event_type: str, payload: dict[str, Any], index: int = index) -> None:
+            if event_type in {"retry_wait", "retry_attempt"}:
+                item["retry"] = dict(payload)
+                ctx.set_result(snapshot())
             ctx.emit(event_type, {**payload, "item_index": index})
 
         try:
@@ -191,16 +209,24 @@ def run_generate_batch(
             if plan.get("status") != "ready" or not plan.get("render_request"):
                 raise ValueError("该组合需要外部 Agent 先完成提示词拼接。")
             prepared = attach_random_selections({"render_request": plan["render_request"], **entry["generate"]})
+            if batch.get("retry_policy") is not None:
+                prepared["retry_policy"] = batch["retry_policy"]
             trace = (entry["compose_request"].get("compose") or {}).get("contract")
             skip = entry["generate"].get("skip_duplicates", bool(trace))
             def generate(prepared=prepared, emit=emit):
-                return run_generate(api, prepared, emit)
+                return run_generate(api, prepared, emit, ctx=ctx)
 
-            result = reuse.run(api, entry["compose_request"], prepared, generate, force=not skip) if reuse and (trace or skip) else generate()
+            if reuse and (trace or skip):
+                options = {"cancel_event": ctx.cancel_event} if batch.get("retry_policy") else {}
+                result = reuse.run(api, entry["compose_request"], prepared, generate, force=not skip, **options)
+            else:
+                result = generate()
             item.update(status="succeeded", images=result.get("images") or [], error=None, cache_hit=bool(result.get("cache_hit")))
             consecutive_failures = 0
             if item["cache_hit"]:
                 emit("generation_reused", {"image_count": len(item["images"])})
+        except CancelledError:
+            item.update(status="cancelled")
         except Exception as exc:  # noqa: BLE001  单项失败记在该项上；致命错误或连续失败则触发熔断
             item.update(status="failed", error=str(exc) or type(exc).__name__)
             consecutive_failures += 1
@@ -209,6 +235,7 @@ def run_generate_batch(
                 aborted_reason = f"触发熔断（致命错误）：{fatal_reason}"
             elif consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
                 aborted_reason = f"触发熔断：连续 {consecutive_failures} 项失败（最近错误：{item['error']}）"
+        item.pop("retry", None)
         item["finished_at"] = time.time()
         ctx.emit("batch_item_finished", {"item_index": index, "status": item["status"]})
         if aborted_reason is not None:

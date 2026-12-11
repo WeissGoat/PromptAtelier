@@ -4,6 +4,7 @@ from typing import Any
 
 from fastapi import APIRouter, Request
 
+from tags_machine_core.contracts import FixedRetryPolicy
 from tags_machine_core.web.errors import ApiError
 from tags_machine_core.web.routes.compose import _validate_prompt_policy_override
 from tags_machine_core.web.services.generate_batch import (
@@ -35,6 +36,14 @@ def generate(payload: dict[str, Any], request: Request) -> dict[str, Any]:
             message=str(exc),
             status_code=400,
         ) from exc
+    if prepared.get("retry_policy") is not None:
+        try:
+            policy = FixedRetryPolicy.model_validate(prepared["retry_policy"])
+            render = prepared.get("render_request") or prepared.get("request")
+            policy.check_backend(render.get("backend") if isinstance(render, dict) else None)
+            prepared = {**prepared, "retry_policy": policy.model_dump()}
+        except ValueError as exc:
+            raise ApiError(code="invalid_retry_policy", message=str(exc), status_code=400) from exc
     try:
         output_dir = resolve_output_dir(_output_root(request), prepared.get("output_dir"))
     except ValueError as exc:
@@ -43,7 +52,7 @@ def generate(payload: dict[str, Any], request: Request) -> dict[str, Any]:
         prepared = {**prepared, "output_dir": output_dir}
 
     def worker(ctx):
-        return run_generate(api, prepared, ctx.emit)
+        return run_generate(api, prepared, ctx.emit, ctx=ctx)
 
     try:
         job = manager.submit("generate", worker)

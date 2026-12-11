@@ -12,6 +12,8 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from tags_machine_core.cancellation import cancellable_lock
+
 REUSE_MANIFEST = "generation.reuse.json"
 
 
@@ -53,11 +55,12 @@ class GenerationReuse:
         return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
     def run(
-        self, api: Any, compose: dict, prepared: dict, generate, *, force: bool = False
+        self, api: Any, compose: dict, prepared: dict, generate, *, force: bool = False,
+        cancel_event: threading.Event | None = None,
     ) -> dict:
         key = self.signature(api, compose, prepared["render_request"], prepared)
         path = self.directory / f"{key}.json"
-        with self.locks[int(key[:4], 16) % len(self.locks)]:
+        with cancellable_lock(self.locks[int(key[:4], 16) % len(self.locks)], cancel_event):
             cached = self._read(path) if not force else None
             if cached and self._valid(cached.get("images")):
                 images = cached["images"]

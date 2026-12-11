@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { buildOriginIndex, diffAgainstSource, markPrompt, segmentText, tokenizePrompt } from "./analysis";
+import { buildOriginIndex, diffAgainstSource, frameMember, markPrompt, segmentText, tokenizePrompt } from "./analysis";
 import type { ContractFrame, ContractSources } from "./types";
 
 const sources: ContractSources = {
@@ -91,6 +91,42 @@ describe("markPrompt", () => {
     const segments = segmentText(text, markPrompt(text, new Map()));
     expect(segments.map((segment) => segment.text).join("")).toBe(text);
     expect(segments.filter((segment) => segment.tag).length).toBe(2);
+  });
+
+  it("resolves cross-group external source from sources.references without action_group", () => {
+    const extSources: ContractSources = {
+      ...sources,
+      action_group: null,
+      references: {
+        "st_other/01_hug": {
+          index: 0,
+          name: "01_hug",
+          title: "拥抱",
+          ref: "st_other/01_hug",
+          group_ref: null,
+          path: "/d/动作改2/st_other/01_hug",
+          positive: "1girl, hug, blush, bedroom",
+          negative: "",
+          source_file: "tags.txt",
+          classify: {},
+          character_scope: null,
+          clothing_state: null,
+        },
+      },
+    };
+    const extFrame: ContractFrame = {
+      ...frame,
+      source: "st_other/01_hug",
+      source_kind: "external",
+      member_ref: "st_other/01_hug",
+      member_index: null,
+    };
+    expect(frameMember(extFrame, extSources)?.title).toBe("拥抱");
+    const index = buildOriginIndex(extFrame, extSources);
+    const marked = markPrompt("akemi_homura, 1girl, hug, moonlight", index);
+    const byKey = Object.fromEntries(marked.map((tag) => [tag.key, tag]));
+    expect(byKey.hug.origins[0]).toMatchObject({ kind: "action" });
+    expect(byKey.moonlight.added).toBe(true);
   });
 });
 

@@ -1,0 +1,229 @@
+/* The directory occupies the panel's edge; only the trigger and open panel receive clicks. */
+.ct-middle:has(> .ct-frame-nav),
+.ct-board:has(> .ct-frame-nav) {
+  position: relative;
+}
+
+.ct-frame-nav {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  container: frame-nav / inline-size;
+  pointer-events: none;
+  --nav-top: calc(var(--ct-shell-top, 0px) + var(--ct-board-toolbar-height, 0px));
+  --nav-space: max(120px, calc(100dvh - var(--nav-top) - 16px));
+}
+
+.ct-frame-nav-dock {
+  --trigger-width: 46px;
+  position: sticky;
+  top: calc((100dvh + var(--nav-top)) / 2);
+  width: var(--trigger-width);
+  height: 0;
+  margin-left: -4px;
+}
+
+.ct-frame-nav-trigger,
+.ct-frame-nav-panel {
+  pointer-events: auto;
+  position: absolute;
+  top: 0;
+  transform: translateY(-50%);
+}
+
+.ct-frame-nav-trigger {
+  display: grid;
+  place-items: center;
+  width: var(--trigger-width);
+  min-height: 40px;
+  padding: 3px;
+  color: var(--text-2);
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 0 var(--radius) var(--radius) 0;
+  box-shadow: var(--shadow-sm);
+}
+
+.ct-frame-nav-compact {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1px;
+  max-width: 100%;
+  font: 600 11px/1.25 var(--font-mono);
+  overflow-wrap: anywhere;
+}
+
+.ct-frame-nav-ticks { display: none; }
+
+@container frame-nav (min-width: 600px) {
+  @media (hover: hover) and (pointer: fine) {
+    .ct-frame-nav-dock {
+      --trigger-width: 22px;
+      margin-left: -9px;
+    }
+    .ct-frame-nav-trigger {
+      min-height: 32px;
+      padding: 5px 2px;
+      border: 0;
+      border-radius: var(--radius-sm);
+      background: transparent;
+      box-shadow: none;
+    }
+    .ct-frame-nav-trigger:hover,
+    .ct-frame-nav-trigger[aria-expanded="true"] {
+      background: var(--surface-2);
+    }
+    .ct-frame-nav-trigger:focus-visible { box-shadow: var(--focus-ring); }
+    .ct-frame-nav-compact { display: none; }
+    .ct-frame-nav-ticks {
+      display: flex;
+      flex-direction: column;
+      justify-content: space-evenly;
+      align-items: flex-start;
+      width: 100%;
+      gap: 5px;
+      max-height: min(280px, var(--nav-space));
+    }
+    .ct-frame-nav-ticks i {
+      display: block;
+      flex: none;
+      width: 7px;
+      height: 2px;
+      border-radius: 2px;
+      background: var(--text-4);
+    }
+    .ct-frame-nav-ticks i:nth-child(5n + 1) { width: 11px; }
+    .ct-frame-nav-ticks i.is-current {
+      width: 100%;
+      background: var(--accent);
+    }
+  }
+}
+
+.ct-frame-nav-panel {
+  left: 100%;
+  width: min(300px, calc(100cqw - var(--trigger-width) - 8px));
+  max-height: min(470px, var(--nav-space));
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-lg);
+}
+
+.ct-frame-nav-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  padding: 8px;
+  border-bottom: 1px solid var(--border);
+}
+
+.ct-frame-nav-head input { flex: 1; min-width: 0; width: 100%; }
+.ct-frame-nav-head button { flex: none; }
+
+.ct-frame-nav-list {
+  min-height: 0;
+  padding: 4px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+
+.ct-frame-nav-option {
+  display: flex;
+  align-items: baseline;
+  justify-content: flex-start;
+  gap: 8px;
+  width: 100%;
+  min-height: 32px;
+  padding: 5px 8px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-2);
+  font-size: var(--text-sm);
+  text-align: left;
+}
+
+.ct-frame-nav-option code {
+  flex: none;
+  font: 500 var(--text-sm)/1.4 var(--font-mono);
+}
+.ct-frame-nav-option span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ct-frame-nav-option[aria-current="location"] {
+  color: var(--accent-text);
+  box-shadow: inset 2px 0 var(--accent);
+}
+.ct-frame-nav-option.is-preview {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+}
+.ct-frame-nav-option:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.ct-frame-nav-preview {
+  flex: none;
+  display: flow-root;
+  min-height: 42px;
+  padding: 8px 12px;
+  border-top: 1px solid var(--border);
+  background: var(--surface-2);
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+.ct-frame-nav-preview img {
+  float: right;
+  margin-inline-start: 10px;
+  width: 60px;
+  height: min(74px, 11dvh);
+  object-fit: contain;
+  border-radius: var(--radius-sm);
+  background: var(--surface-3);
+}
+.ct-frame-nav-preview strong,
+.ct-frame-nav-preview p {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  -webkit-line-clamp: 2;
+}
+.ct-frame-nav-preview p {
+  color: var(--text-3);
+  margin: 3px 0 0;
+}
+
+@media (pointer: coarse) {
+  .ct-frame-nav-trigger,
+  .ct-frame-nav-option,
+  .ct-frame-nav-head button { min-height: 44px; }
+}
+
+/* Keep the artist filter inside the toolbar even with long model names. */
+.ct-board-toolbar .ct-check:has(select) {
+  min-width: 0;
+  max-width: min(260px, 100%);
+}
+.ct-board-toolbar .ct-check select { min-width: 0; }
+
+/* At these widths the workspace shell already places its global nav above the page. */
+@media (min-width: 821px) and (max-width: 980px) {
+  .app-shell:has(.agent-studio) { grid-template-columns: minmax(0, 1fr); }
+  .app-shell:has(.agent-studio) > .sidebar { height: auto; }
+}
+
+@media (max-height: 480px) and (pointer: coarse) {
+  .ct-frame-nav-head { padding-block: 2px; }
+  .ct-frame-nav-preview { display: none; }
+}

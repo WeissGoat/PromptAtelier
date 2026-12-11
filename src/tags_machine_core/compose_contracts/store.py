@@ -8,7 +8,9 @@ import re
 import threading
 from dataclasses import dataclass
 from pathlib import Path
+from uuid import uuid4
 
+from .history import ContractHistory
 from .models import ParsedContract
 from .parser import ContractParseError, parse_contract
 
@@ -52,7 +54,8 @@ class _IndexEntry:
 class ContractStore:
     def __init__(self, root: str | Path):
         self.root = Path(root)
-        self._lock = threading.RLock()
+        self.write_lock = threading.RLock()
+        self.history: ContractHistory | None = None
         self._index: dict[str, _IndexEntry] = {}
 
     def path_for(self, contract_id: str) -> Path:
@@ -72,18 +75,29 @@ class ContractStore:
 
     def write(self, contract_id: str, text: str, *, expected_hash: str | None = None, create: bool = False) -> ContractFile:
         path = self.path_for(contract_id)
-        with self._lock:
-            if create:
-                if path.exists():
-                    raise FileExistsError(f"契约已存在：{contract_id}")
-            elif expected_hash is not None:
-                current = path.read_text(encoding="utf-8") if path.is_file() else ""
-                if text_hash(current) != expected_hash:
-                    raise ContractConflictError(contract_id, text_hash(current))
+        with self.write_lock:
+            if create and path.exists():
+                raise FileExistsError(f"契约已存在：{contract_id}")
+            current = path.read_text(encoding="utf-8") if path.is_file() else None
+            if expected_hash is not None and text_hash(current or "") != expected_hash:
+                raise ContractConflictError(contract_id, text_hash(current or ""))
+            if self.history and current is not None:
+                self.history.record(contract_id, current, "external")
             path.parent.mkdir(parents=True, exist_ok=True)
-            temp = path.with_name(f".{path.name}.tmp")
-            temp.write_text(text, encoding="utf-8", newline="\n")
-            os.replace(temp, path)
+            temp_path = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
+            try:
+                temp_path.write_text(text, encoding="utf-8", newline="\n")
+                if create and path.exists():
+                    raise FileExistsError(f"契约已存在：{contract_id}")
+                if expected_hash is not None:
+                    latest = path.read_text(encoding="utf-8") if path.is_file() else ""
+                    if text_hash(latest) != expected_hash:
+                        raise ContractConflictError(contract_id, text_hash(latest))
+                os.replace(temp_path, path)
+            finally:
+                temp_path.unlink(missing_ok=True)
+            if self.history:
+                self.history.record(contract_id, text, "web")
         return self.read(contract_id)
 
     def unique_id(self, base: str) -> str:
@@ -113,7 +127,7 @@ class ContractStore:
             summary = self._summary(contract_id)
             if summary is not None:
                 result.append(summary)
-        with self._lock:
+        with self.write_lock:
             for stale in set(self._index) - seen:
                 self._index.pop(stale, None)
         return result
@@ -127,7 +141,7 @@ class ContractStore:
             stat = path.stat()
         except OSError:
             return None
-        with self._lock:
+        with self.write_lock:
             cached = self._index.get(contract_id)
             if cached and cached.mtime_ns == stat.st_mtime_ns and cached.size == stat.st_size:
                 return cached.summary
@@ -144,7 +158,7 @@ class ContractStore:
                 "frame_count": 0,
                 "nodes": {},
             }
-        with self._lock:
+        with self.write_lock:
             self._index[contract_id] = _IndexEntry(stat.st_mtime_ns, stat.st_size, summary)
         return summary
 

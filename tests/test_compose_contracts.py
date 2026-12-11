@@ -339,6 +339,116 @@ inspired_by: new/missing
         self.assertEqual(detail["frames"][0]["member_index"], 1)
         self.assertTrue(detail["frames"][1]["is_custom"])
 
+    def test_create_without_action_group_and_cross_group_sources(self):
+        default_detail = self.service.create(
+            {"characters": [str(self.design / "角色" / "series" / "char_a")], "requirements": "自由编排"}
+        )
+        self.assertTrue(default_detail["id"].endswith("_custom"))
+        self.assertIsNone(default_detail["request"]["nodes"]["action_group"])
+        self.assertIsNone(default_detail["coverage"])
+
+        detail = self.service.create(
+            {
+                "slug": "free_story",
+                "characters": [str(self.design / "角色" / "series" / "char_a")],
+                "requirements": "无主动作组自由编排",
+            }
+        )
+        self.assertTrue(detail["id"].endswith("_free_story"))
+        tools_prompt = self.service.prompt(detail["id"], "tools")["text"]
+        self.assertIn("无主动作组", tools_prompt)
+        self.assertIn("contract action-group", tools_prompt)
+
+        body = """## f01 跨组借用带辅助参考
+source: new/20260101_0001_01_站立
+inspired_by: st_demo/2_second
+characters: c1
+
+```positive
+char_a, 1girl, solo, standing, moonlight
+```
+
+## f02 跨组动作组节点
+source: st_demo/2_second
+characters: c1
+
+```positive
+char_a, 2girls, kiss, classroom
+```
+
+## f03 纯原创
+source: custom
+characters: c1
+
+```positive
+char_a, 1girl, solo, looking at viewer, night
+```
+"""
+        imported = self.service.import_frames(detail["id"], body)
+        self.assertEqual(imported["issue_counts"]["error"], 0, imported["issues"])
+        self.assertIsNone(imported["coverage"])
+        self.assertEqual(imported["frames"][0]["source_kind"], "external")
+        self.assertIsNone(imported["frames"][0]["member_index"])
+        self.assertEqual(imported["frames"][0]["member_ref"], "new/20260101_0001_01_站立")
+        self.assertEqual(imported["frames"][1]["source_kind"], "external")
+        self.assertEqual(imported["frames"][2]["source_kind"], "custom")
+        self.assertIn("new/20260101_0001_01_站立", imported["sources"]["references"])
+        self.assertIn("st_demo/2_second", imported["sources"]["references"])
+        # 非 custom 帧带 inspired_by 不再报无意义 info
+        self.assertFalse(any("只对 source: custom" in i["message"] for i in imported["issues"]))
+
+        # 不存在的外部 source 仍报 error
+        bad = self.service.import_frames(detail["id"], "## f01 坏引用\nsource: new/not_exists\n\n```positive\nchar_a, 1girl\n```\n")
+        self.assertTrue(any(i["validator"] == "source_exists" and i["severity"] == "error" for i in bad["issues"]))
+
+    def test_cross_group_source_in_grouped_contract_isolated_from_custom_and_checked_for_cast(self):
+        # 给 st_demo/2_second 补一个 classify.yaml (cast: 1boy1girl) 用于验证外部源也会跑 character_count 校验
+        _write(self.design / "动作改2" / "st_demo" / "2_second" / "classify.yaml", "cast: 1boy1girl\nphase: pre\n")
+        detail = self._create(options={"keep_order": True, "allow_new_frames": False, "max_new_frames": 0})
+        body = """## f01 主组1
+source: #1
+characters: c1
+
+```positive
+char_a, 1girl, solo, standing
+```
+
+## f02 跨组借用
+source: st_demo/2_second
+characters: c1
+
+```positive
+char_a, 2girls, kiss
+```
+
+## f03 主组2
+source: #2
+characters: c1
+
+```positive
+char_a, 1girl, solo, sitting
+```
+"""
+        imported = self.service.import_frames(detail["id"], body)
+        self.assertEqual(imported["issue_counts"]["error"], 0, imported["issues"])
+        self.assertEqual(imported["coverage"]["custom_frames"], [])
+        self.assertEqual(imported["coverage"]["external_frames"], ["f02"])
+        self.assertEqual(imported["frames"][1]["source_kind"], "external")
+        self.assertIsNone(imported["frames"][1]["member_index"])
+        # 不触发 allow_new_frames / max_new_frames / keep_order 告警
+        self.assertFalse(any(i["validator"] == "coverage" for i in imported["issues"]), imported["issues"])
+        # 外部动作节点的 classify.cast 也会触发 character_count 校验
+        self.assertTrue(
+            any(i["validator"] == "character_count" and i.get("frame_id") == "f02" for i in imported["issues"]),
+            imported["issues"],
+        )
+        checked = self.service.check(detail["id"])
+        self.assertEqual(checked["coverage"]["external_frames"], ["f02"])
+        # clone 传空 action_group 可脱离主动作组
+        cloned = self.service.clone(detail["id"], {"action_group": "", "slug": "detached"})
+        self.assertTrue(cloned["id"].endswith("_detached"))
+        self.assertIsNone(cloned["request"]["nodes"]["action_group"])
+
     def test_unknown_source_and_missing_positive_are_errors(self):
         detail = self._create()
         detail = self.service.import_frames(detail["id"], "## f01 x\nsource: new/nope\n\n")
@@ -399,9 +509,23 @@ inspired_by: new/missing
         self.assertIn(detail["file"]["path"], tools)
         self.assertIn("contract check", tools)
         self.assertIn("夜晚教室", tools)
+        self.assertIn("compose-contract-author", tools)
+        self.assertIn("SKILL.md", tools)
+        self.assertIn("authoring_guide.md", tools)
+        self.assertIn("review_guide.md", tools)
+        self.assertIn("## 目标格式要点", tools)
+        self.assertNotIn("## 红线质检清单", tools)
+        self.assertNotIn("缺陷审计器", tools)
         standalone = self.service.prompt(detail["id"], "standalone")["text"]
         self.assertIn("1girl, solo, standing, white background", standalone)
         self.assertIn("hair: black_hair", standalone)
+        self.assertIn("### 红线质检清单（词块视角）", standalone)
+        self.assertIn("### 红线质检清单（画面视角）", standalone)
+        self.assertIn("## 主 Agent 派单方式", standalone)
+        self.assertIn("核验轨迹", standalone)
+        self.assertIn("分级评审", standalone)
+        self.assertIn("零评价", standalone)
+        self.assertIn("缺陷审计器", standalone)
 
     def test_results_group_images_by_frame_and_track_picks(self):
         from PIL import Image
@@ -496,6 +620,11 @@ class MultiCharacterContractTest(unittest.TestCase):
         self.assertEqual(frame["character_prompts"], [])
         self.assertEqual(frame["prompt_hash"], prompt_hash("1girl", ""))
 
+        portrait = self._import("## f01 x\nsource: custom\ncharacters: c1\nsize: portrait\n\n```positive\n1girl\n```\n")
+        self.assertEqual(portrait["frames"][0]["prompt_hash"], frame["prompt_hash"])
+        landscape = self._import("## f01 x\nsource: custom\ncharacters: c1\nsize: landscape\n\n```positive\n1girl\n```\n")
+        self.assertNotEqual(landscape["frames"][0]["prompt_hash"], frame["prompt_hash"])
+
     def test_inline_character_blocks_mixed_with_code_blocks_is_an_error(self):
         body = TWO_CHARACTER_FRAME.replace("night\n", "night, ::character A: girl, smile ::\n", 1)
         issues = self._issues(self._import(body))
@@ -543,7 +672,34 @@ class ContractCliAndRouteTest(unittest.TestCase):
         self.client = TestClient(create_app_for(self.config, base))
 
     def tearDown(self):
+        self.client.app.state.output_history.close()
         self.temp.cleanup()
+
+    def test_edit_requirements_preserves_plan_and_frames_and_checks_hash(self):
+        created = self.client.post(
+            "/api/contracts",
+            json={"action_group": "stn_20260101_0001", "characters": ["series/char_a"], "requirements": "旧要求\n第二行"},
+        ).json()
+        url = f"/api/contracts/{created['id']}"
+        body = "### 全局要求\n已有计划\n\n## f01 a\nsource: #1\n\n```positive\n1girl\n```\n"
+        original = self.client.post(f"{url}/import", json={"text": body}).json()
+        requirements = "新要求：保持连续 🎬\n---\n# 保留这行"
+        response = self.client.put(
+            f"{url}/requirements", json={"requirements": requirements, "hash": original["file"]["hash"]},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        saved = response.json()
+        self.assertEqual(saved["request"], {**original["request"], "requirements": requirements})
+        self.assertEqual(saved["preamble"], original["preamble"])
+        self.assertEqual(saved["frames"], original["frames"])
+        stale = self.client.put(
+            f"{url}/requirements", json={"requirements": "", "hash": original["file"]["hash"]},
+        )
+        self.assertEqual(stale.status_code, 409)
+        cleared = self.client.put(
+            f"{url}/requirements", json={"requirements": "", "hash": saved["file"]["hash"]},
+        )
+        self.assertEqual(cleared.json()["request"]["requirements"], "")
 
     def test_routes_and_cli_round_trip(self):
         formats = self.client.get("/api/formats").json()["formats"]
@@ -585,6 +741,45 @@ class ContractCliAndRouteTest(unittest.TestCase):
         self.assertEqual(code, 0)
         context = json.loads(out.getvalue())
         self.assertEqual([m["index"] for m in context["action_group"]["members"]], [2])
+
+        # 无主动作组创建（API & CLI）+ 跨组 action-group 分段读取 + clone --no-action-group
+        api_free = self.client.post(
+            "/api/contracts",
+            json={"action_group": None, "characters": ["series/char_a"], "requirements": "自由编排"},
+        )
+        self.assertEqual(api_free.status_code, 200, api_free.text)
+        self.assertIsNone(api_free.json()["request"]["nodes"]["action_group"])
+
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = main(["contract", "create", "--character", "series/char_a", "--slug", "solo_arc", "--config", str(self.config)])
+        self.assertEqual(code, 0, out.getvalue())
+        created_cli = json.loads(out.getvalue())
+        self.assertTrue(created_cli["id"].endswith("_solo_arc"))
+
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = main(["contract", "action-group", "st_demo", "--summary", "--config", str(self.config)])
+        self.assertEqual(code, 0, out.getvalue())
+        group_summary = json.loads(out.getvalue())
+        self.assertEqual(group_summary["ref"], "st_demo")
+        self.assertEqual(len(group_summary["members"]), 2)
+        self.assertNotIn("positive", group_summary["members"][0])
+
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = main(["contract", "action-group", "st_demo", "--members", "2", "--config", str(self.config)])
+        self.assertEqual(code, 0, out.getvalue())
+        group_member = json.loads(out.getvalue())
+        self.assertEqual([m["index"] for m in group_member["members"]], [2])
+        self.assertIn("positive", group_member["members"][0])
+
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = main(["contract", "clone", contract_id, "--no-action-group", "--slug", "unlinked", "--config", str(self.config)])
+        self.assertEqual(code, 0, out.getvalue())
+        cloned_cli = json.loads(out.getvalue())
+        self.assertTrue(cloned_cli["id"].endswith("_unlinked"))
 
 
 def create_app_for(config: Path, base: Path):

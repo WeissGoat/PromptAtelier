@@ -184,6 +184,7 @@ looking back, standing, by window, night, classroom
 | ```` ```negative cN ```` | 可选，只对 cN 生效的负面词 |
 
 - 帧的 `characters:` 中每个角色都应有 ```` ```positive cN ````；单人帧可以只写主提示词。
+- 对支持分角色提示词的格式，临时配角可以用本帧非空的 `positive c2` 定义，再用 `negative c2` 写对应负面词，无需在契约头添加角色节点。将 `c2` 列入本帧的 `characters:` 即可通过角色列表检查；若只列主角，校验会提醒，配角提示词仍会提交。
 - 动作库里的行内写法 `::character A: … ::` 由 Agent 转写成 cN 块（默认 A→c1、B→c2，定制要求优先），不与 cN 块混用。只有行内块、没有 cN 块的帧仍可出图（走 Character Prompts 的 Auto 拆分），校验器给 info 提示改写。
 - 出图：
   - NovelAI 画风、Character Prompts 开着：cN 块按 c1、c2… 的顺序作为角色提示词提交（`character_prompts: {mode: explicit}`），主提示词不拆分；没有 cN 块的帧仍用 Auto。
@@ -343,7 +344,7 @@ Agent 直接编辑契约文件，不需要额外的写入命令。命令输出�
 
 ### 8.2 计划、编写与子 Agent 复核
 
-执行规范统一维护在 `src/tags_machine_core/compose_contracts/writing_guide.md`：`compose-contract-author` Skill 要求先读该文件，Web 的工具版和自包含版 prompt 直接嵌入同一份内容。
+执行规范拆分为四份单一职责文件：`src/tags_machine_core/compose_contracts/authoring_guide.md`（主 Agent 编写与外部 Skill 适配）、`review_guide.md`（主 Agent 复核调度、分级评审、2 轮止损与验收退回标准）、`prompt_reviewer_guide.md`（审词子 Agent 专用）、`image_reviewer_guide.md`（审图子 Agent 专用）；`writing_guide.md` 保留为简短索引。`contract pack-review` 会自动把对应子 Agent 规范全文嵌入材料包，子 Agent 单文件阅读即可；Web 工具版要求 prompt 不再全文内联规范，自包含版仍嵌入完整规范。
 
 - 正式写提示词前按名称查找已有 Skill：V4.5 使用 `nai45-prompt`，V5 / V5 Curated 使用 `nai5-prompting`。先查当前可用技能列表，未列出再搜索项目及环境提供的技能位置，不写死安装路径；找不到或无法读取时再向用户反馈。完整阅读入口及其要求的参考资料后再写词，已读且适用的内容可沿用，不把简介当作已阅读。契约仍保留本项目帧格式及画风 / renderer 的参数职责。
 - 主 Agent 读用户要求与素材，先在对话中讨论创作方案：理解、整体走向、编号阶段、重要状态与素材使用；有实质分歧再提供选项及推荐。用户确认后开始正式写作，已有明确确认且适用的方案直接沿用。
@@ -541,6 +542,7 @@ CLIP（`openai/clip-vit-large-patch14`）、T5（`google-t5/t5-base`）完全一
 
 - `contract artists [--query …]` 列出后台可用画风；Agent 生图前先询问用户指定画风，已有指定则沿用。画风不写进契约请求。
 - `contract generate <id> --artist <ref> [--frames f01,f05] [--nt 1] [--seed 42] [--dry-run] [--wait]`：新接口 `POST /api/contracts/{id}/generate`，解析契约、检查所选帧、按画风拼最终请求并检查 token；实际生成复用 Web 的持久后台任务。`pending` 草稿也能指定少量帧出需求例图。
+- NovelAI 契约、单图 `POST /api/generate` 和批量 `POST /api/generate/batch` 支持顶层 `"retry_policy": {"mode":"fixed","interval_seconds":15,"max_attempts":5}`。契约 CLI 等价参数为 `--retry-every 15 --max-attempts 5`。间隔为有限正数，从当前张请求失败时起算；到期时其他在途请求可能推迟发送。次数按单张计算，含首发，省略或传 `null` 时持续到成功或取消。省略整个策略沿用默认退避。任务事件 `retry_wait` 给出已尝试次数、错误与下次尝试时间（Unix 秒）。等待期间可用 `POST /api/jobs/{id}/cancel` 取消。
 - `--dry-run` 返回最终提示词、参数和 token，不调用生图后端。随机值在预检时只作示意，实际生成时重新抽取。超限需精简，或明确 `--allow-over-limit`。
 - `contract job <任务id> [--wait] [--timeout 600]`：返回状态与图片路径；超时返回非零退出码，任务继续在后台运行，不重复提交。部分失败也返回非零退出码。
 - 以上远程命令自动读 `runtime/dev_web.json` 的后台端口；可用 `--server` 或环境变量 `PROMPTATELIER_URL` 指定。使用该后台的应用配置和契约目录，不使用本地命令的 `--config / --root`。

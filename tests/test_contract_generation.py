@@ -22,7 +22,7 @@ from tags_machine_core.execution import save_generated_images
 from tags_machine_core.nodes.models import NodeDocument
 from tags_machine_core.services.generation_reuse import GenerationReuse
 from tags_machine_core.web import create_app
-from tests.test_compose_contracts import make_design_root
+from tests.test_compose_contracts import TWO_CHARACTER_FRAME, make_design_root
 
 
 @pytest.fixture
@@ -134,11 +134,131 @@ def test_requires_artist_and_preflight_does_not_generate(setup):
     assert setup.app.state.job_manager.list(name="generate-batch") == []
 
 
+@pytest.mark.parametrize("cast", ["c1", "c1, c2"])
+def test_frame_local_character_reaches_generation_with_paired_captions(setup, cast):
+    body = TWO_CHARACTER_FRAME.replace("characters: c1, c2", f"characters: {cast}")
+    detail = setup.service.import_frames(setup.detail["id"], body)
+    batch = build_generation_batch(detail, setup.artist, {"artist": "test-style"})
+    request = batch["items"][0]["compose_request"]
+    assert request["compose"]["nodes"] == [
+        {"role": "character", "ref": detail["sources"]["characters"]["c1"]["path"]}
+    ]
+    prompts = request["render"]["params"]["character_prompts"]
+    assert prompts["mode"] == "explicit"
+    assert prompts["captions"] == [
+        {"positive": "girl, char_a, black_hair", "negative": ""},
+        {"positive": "girl, char_b, pink_hair", "negative": "glasses"},
+    ]
+
+
+def test_frame_local_character_requires_positive_block_in_same_frame(setup):
+    second_frame = """## f02 Solo
+source: custom
+characters: c1, c2
+
+```positive
+1girl, standing
+```
+
+```negative c2
+glasses
+```
+"""
+    detail = setup.service.import_frames(setup.detail["id"], TWO_CHARACTER_FRAME + "\n" + second_frame)
+    errors = [issue for issue in detail["issues"] if issue["severity"] == "error"]
+    assert {issue["frame_id"] for issue in errors} == {"f02"}
+    assert any("characters 中的 c2" in issue["message"] for issue in errors)
+    assert any(issue.get("block") == "negative c2" for issue in errors)
+
+
+def test_invalid_retry_policy_fails_before_job_submission(setup):
+    for url, payload in [
+        ("/api/generate", {"render_request": {"backend": "novelai", "prompt": "test"}}),
+        ("/api/generate/batch", {"items": [{"compose_request": {}}]}),
+        (f"/api/contracts/{setup.detail['id']}/generate", {"artist": "test-style"}),
+    ]:
+        for invalid in [
+            {"mode": "fixed", "interval_seconds": 0},
+            {"mode": "fixed", "interval_seconds": True},
+            {"mode": "fixed", "interval_seconds": 2, "max_attempts": 0},
+        ]:
+            assert setup.client.post(url, json={**payload, "retry_policy": invalid}).status_code == 400
+    assert setup.app.state.job_manager.list() == []
+
+
+@pytest.mark.parametrize("route", ["single", "batch", "contract"])
+def test_cancel_fixed_retry_wait_via_http(setup, monkeypatch, route):
+    from tags_machine_core import execution
+    from tags_machine_core.web.app import _default_generation_executor
+
+    execution.reset_novelai_throttle_state()
+    policy = {"mode": "fixed", "interval_seconds": 600, "max_attempts": None}
+    contract_url = f"/api/contracts/{setup.detail['id']}/generate"
+    contract = {"artist": "test-style", "retry_policy": policy}
+    config = setup.app.state.config
+    config.novelai.access_token = "test"
+    config.generation.executor = "core_novelai_client"
+    setup.app.state.generation_api.generation_executor = _default_generation_executor(config)
+    failed_requests = []
+    waiting = threading.Event()
+    wait_delay = execution._wait_novelai_delay
+
+    def fail(self, request):
+        failed_requests.append(request.prompt)
+        raise RuntimeError("HTTP 429 retry after 34s")
+
+    def wait(seconds, cancel_event):
+        waiting.set()
+        wait_delay(seconds, cancel_event)
+
+    monkeypatch.setattr(execution.NovelAIClient, "generate_images", fail)
+    monkeypatch.setattr(execution, "_wait_novelai_delay", wait)
+    if route == "single":
+        url = "/api/generate"
+        payload = {"render_request": {"backend": "novelai", "prompt": "test"}, "retry_policy": policy}
+    elif route == "batch":
+        url = "/api/generate/batch"
+        payload = build_generation_batch(setup.detail, setup.artist, contract)
+    else:
+        url, payload = contract_url, contract
+    response = setup.client.post(url, json=payload)
+    assert response.status_code == 200, response.text
+    job_id = response.json()["id"]
+    job_url = f"/api/jobs/{job_id}"
+    manager = setup.app.state.job_manager
+    try:
+        assert waiting.wait(3)
+        record = setup.client.get(job_url).json()
+        assert record["status"] == "running"
+        event = record["events"][-1]
+        assert event["phase"] == "retry_wait" and event["attempt"] == 1
+        assert "429" in event["last_error"]
+        if route != "single":
+            assert record["result"]["items"][0]["retry"]["next_retry_at"] == event["next_retry_at"]
+            assert manager.request_of(job_id)["retry_policy"] == policy
+    finally:
+        assert setup.client.post(f"{job_url}/cancel").status_code == 200
+        manager.wait(job_id, timeout=2)
+        execution.reset_novelai_throttle_state()
+    record = setup.client.get(job_url).json()
+    assert record["status"] == "cancelled"
+    assert len(failed_requests) == 1
+    if route != "single":
+        assert [item["status"] for item in record["result"]["items"]] == ["cancelled", "cancelled"]
+
+
 def test_cross_contract_reuse_is_visible_in_results_and_keeps_original_png(setup):
     first = submit(setup)
     clone = setup.service.clone(setup.detail["id"], with_frames=True)
-    second = submit(setup, clone["id"])
+    second = submit(setup, clone["id"], retry_policy={"mode": "fixed", "interval_seconds": 15})
     assert len(setup.generated) == 1
+    from urllib.parse import parse_qs, urlsplit
+
+    link = urlsplit(second["storyboard_url"])
+    assert link.netloc == "testserver"
+    route, query = link.fragment.split("?")
+    assert route == "/agent"
+    assert parse_qs(query) == {"contract": [clone["id"]], "view": ["board"], "frame": ["f01"]}
     assert second["cache_hit"] is True
     assert second["images"] == first["images"]
     results = setup.service.results(clone["id"])["frames"]["f01"]
@@ -150,12 +270,167 @@ def test_cross_contract_reuse_is_visible_in_results_and_keeps_original_png(setup
     assert report.json()["frames"]["f01"][0]["current"]
 
 
+def test_contract_image_index_survives_restart_and_tracks_file_changes(setup, monkeypatch):
+    from tags_machine_core.compose_contracts import service as service_module
+
+    submit(setup)
+    contract_id = setup.detail["id"]
+    before = setup.service.results(contract_id)
+    path = Path(before["frames"]["f01"][0]["path"])
+    restarted = service_module.ContractService(
+        root=setup.service.store.root, design_root=setup.service.design_root, output_dir=setup.output,
+    )
+    reads = []
+    read = service_module.read_png_text_chunks
+
+    def counted_read(image):
+        reads.append(image)
+        return read(image)
+
+    monkeypatch.setattr(service_module, "read_png_text_chunks", counted_read)
+    assert restarted.results(contract_id) == before
+    assert reads == []
+    new_path = path.with_name("new.png")
+    new_path.write_bytes(path.read_bytes())
+    path.write_bytes(b"replaced")
+    images = restarted.results(contract_id)["frames"]["f01"]
+    assert [item["path"] for item in images] == [str(new_path)]
+    assert set(reads) == {path, new_path}
+    new_path.unlink()
+    assert restarted.results(contract_id)["frames"] == {}
+
+
+@pytest.mark.parametrize("source", ["embedded", "history", "submitted"])
+def test_restore_selected_image_prompts(setup, monkeypatch, source):
+    from tags_machine_core.web.routes import contracts as routes
+
+    cid = setup.detail["id"]
+    original = {"positive": "char_a, black_hair,\n1girl, standing", "negative": "fog"}
+    if source == "embedded":
+        original["positive c1"] = "char_a, standing"
+    detail = setup.service.save_frame(cid, "f01", original, expected_hash=setup.detail["file"]["hash"])
+    if source != "embedded":
+        def legacy(*args):
+            batch = build_generation_batch(*args)
+            for item in batch["items"]:
+                del item["compose_request"]["compose"]["contract"]["prompts"]
+            return batch
+        monkeypatch.setattr(routes, "build_generation_batch", legacy)
+    submit(setup, negative="extra")
+    if source != "history":
+        setup.service.store.history = None
+    edited = setup.service.save_frame(cid, "f01", {"positive": "new"}, expected_hash=detail["file"]["hash"])
+    image = setup.service.results(cid)["frames"]["f01"][0]
+    assert not image["current"]
+    url = f"/api/contracts/{cid}/frames/f01/image-prompts"
+    params = {key: image[key] for key in ("path", "run", "prompt_hash")}
+    response = setup.client.get(url, params=params)
+    assert response.status_code == 200, response.text
+    expected = ({"positive": "char_a, black_hair, 1girl, standing", "negative": "fog, extra"}
+                if source == "submitted" else original)
+    assert response.json() == {"source": "submitted" if source == "submitted" else "contract", "prompts": expected}
+    assert setup.service.store.read(cid).hash == edited["file"]["hash"]
+    assert setup.client.get(url, params={**params, "run": "wrong"}).status_code == 404
+    if source == "submitted":
+        monkeypatch.setattr(setup.app.state.job_manager, "list", lambda **kwargs: [])
+        assert setup.client.get(url, params=params).status_code == 404
+
+
 def test_cache_survives_restart_and_force_generates_again(setup):
     submit(setup)
     setup.app.state.generation_reuse = GenerationReuse(setup.output)
     assert submit(setup)["cache_hit"]
     assert not submit(setup, skip_duplicates=False)["cache_hit"]
     assert len(setup.generated) == 2
+
+
+def test_restored_submission_syncs_all_version_images_after_save_and_restart(setup, monkeypatch):
+    from tags_machine_core.compose_contracts.service import ContractService
+    from tags_machine_core.web.routes import contracts as routes
+
+    cid = setup.detail["id"]
+    url = f"/api/contracts/{cid}"
+    frame_url = url + "/frames/f01"
+
+    def legacy(*args):
+        batch = build_generation_batch(*args)
+        for item in batch["items"]:
+            del item["compose_request"]["compose"]["contract"]["prompts"]
+        return batch
+
+    monkeypatch.setattr(routes, "build_generation_batch", legacy)
+    monkeypatch.setattr(setup.service.store.history, "revisions", lambda *_: ())
+    def save(prompts):
+        response = setup.client.put(frame_url, json={"prompts": prompts, "hash": setup.service.store.read(cid).hash})
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    original = save({"positive": "char_a, black_hair,\n1girl, standing"})
+    submit(setup, nt=2)
+    newer = save({"positive": "char_a, black_hair, 1girl, sitting"})
+    submit(setup)
+    images = setup.client.get(url + "/results").json()["frames"]["f01"]
+    old = [image for image in images if not image["current"]]
+    assert len(old) == 2
+    preview = setup.client.get(frame_url + "/image-prompts", params={
+        key: old[0][key] for key in ("run", "path", "prompt_hash")
+    }).json()
+    assert preview["source"] == "submitted"
+    restored = save(preview["prompts"])
+    assert restored["frames"][0]["prompt_hash"] != original["frames"][0]["prompt_hash"]
+
+    def current(results):
+        return {image["path"] for image in results["frames"]["f01"] if image["current"]}
+
+    expected = {image["path"] for image in old}
+    assert current(setup.client.get(url + "/results").json()) == expected
+    reopened = ContractService(root=setup.service.store.root, output_dir=setup.output, design_root=setup.service.design_root)
+    assert current(reopened.results(cid, restored)) == expected
+    file = setup.service.store.read(cid)
+    setup.service.store.write(cid, file.text.replace("size: portrait", "size: landscape"), expected_hash=file.hash)
+    assert not current(reopened.results(cid))
+    setup.service.store.write(cid, file.text)
+    save({"negative": "different"})
+    assert not current(setup.client.get(url + "/results").json())
+    save({"negative": "", **newer["frames"][0]["prompts"]})
+    assert current(reopened.results(cid)) == {image["path"] for image in images if image["current"]}
+
+
+def test_old_image_without_job_matches_sibling_png_including_negative_and_characters(setup, monkeypatch):
+    from PIL.PngImagePlugin import PngInfo
+    from tags_machine_core.verification.image_params import read_png_text_chunks
+
+    cid = setup.detail["id"]
+    submit(setup)
+    image = setup.service.results(cid)["frames"]["f01"][0]
+    path = Path(image["path"])
+    old_path = setup.output / "contract_old" / "f01" / "old.png"
+    old_path.parent.mkdir(parents=True)
+    trace = json.loads(read_png_text_chunks(path)["tags_machine_core"])
+    trace["contract"].pop("prompts")
+
+    def write(target, caption):
+        info = PngInfo()
+        info.add_text("tags_machine_core", json.dumps(trace))
+        info.add_text("Comment", json.dumps({"prompt": "final styled prompt", "uc": "style negative",
+                      "v4_negative_prompt": {"caption": {"char_captions": [caption]}}}))
+        Image.new("RGB", (16, 16)).save(target, pnginfo=info)
+
+    write(path, "first")
+    write(old_path, "different")
+    # Simulate pre-archive contracts, retaining the history database for recovered submissions.
+    monkeypatch.setattr(setup.service.store.history, "revisions", lambda *_: ())
+    url = f"/api/contracts/{cid}/frames/f01/image-prompts"
+    params = {"run": "contract_old", "path": str(old_path), "prompt_hash": image["prompt_hash"]}
+    assert setup.client.get(url, params=params).status_code == 404
+    write(old_path, "first")
+    response = setup.client.get(url, params=params)
+    assert response.status_code == 200, response.text
+    assert response.json() == {"source": "matched_submission", "prompts": {
+        "positive": setup.detail["frames"][0]["submit"]["positive"], "negative": "",
+    }}
+    monkeypatch.setattr(setup.app.state.job_manager, "list", lambda **kwargs: [])
+    assert setup.client.get(url, params=params).json() == response.json()
 
 
 @pytest.mark.parametrize(
@@ -349,3 +624,133 @@ def test_cli_timeout_and_partial_failure_have_nonzero_exit_codes(monkeypatch):
     )
     with redirect_stdout(io.StringIO()):
         assert main(["contract", "job", "demo", "--wait", "--timeout", "0"]) == 1
+
+
+def test_frame_pacing_defaults_and_overrides(setup):
+    from tags_machine_core.compose_contracts.generation import resolve_frame_pacing
+
+    assert resolve_frame_pacing(1) == (0.0, 0.0)
+    assert resolve_frame_pacing(2) == (1.0, 1.0)
+    assert resolve_frame_pacing(2, frame_interval=0) == (0.0, 0.0)
+    assert resolve_frame_pacing(2, frame_interval=1.5, frame_interval_jitter=0.5) == (1.5, 0.5)
+
+    res_single = setup.client.post(
+        f"/api/contracts/{setup.detail['id']}/generate",
+        json={"artist": "test-style", "frames": "f01,f02", "nt": 1, "dry_run": True},
+    ).json()
+    assert res_single["frame_interval"] == 0.0
+    assert res_single["frame_interval_jitter"] == 0.0
+
+    res_multi = setup.client.post(
+        f"/api/contracts/{setup.detail['id']}/generate",
+        json={"artist": "test-style", "frames": "f01,f02", "nt": 2, "dry_run": True},
+    ).json()
+    assert res_multi["frame_interval"] == 1.0
+    assert res_multi["frame_interval_jitter"] == 1.0
+
+
+def test_run_generate_batch_paces_between_generated_frames_only(setup):
+    from tags_machine_core.web.services.generate_batch import run_generate_batch, validate_generate_batch
+    from tags_machine_core.web.services.output_paths import resolve_batch_output_dirs
+
+    raw = build_generation_batch(
+        setup.detail,
+        setup.artist,
+        {"artist": "test-style", "frames": "f01,f02", "nt": 2, "seed": 42},
+    )
+    batch = resolve_batch_output_dirs(setup.output, validate_generate_batch(raw))
+
+    sleeps: list[float] = []
+    events: list[tuple[str, dict]] = []
+
+    class DummyCtx:
+        cancel_requested = False
+
+        def set_result(self, result):
+            self.result = result
+
+        def emit(self, event_type, payload):
+            events.append((event_type, payload))
+
+    final = run_generate_batch(
+        setup.app.state.generation_api,
+        batch,
+        DummyCtx(),
+        reuse=setup.app.state.generation_reuse,
+        sleep=sleeps.append,
+        jitter_fn=lambda lo, hi: 0.4,
+    )
+    assert final["counts"]["succeeded"] == 2
+    assert sleeps == [1.4]
+    assert any(et == "batch_pacing_wait" and pl["wait_seconds"] == 1.4 for et, pl in events)
+
+    # 第二次完全命中复用缓存，不应再等待
+    sleeps.clear()
+    final_cached = run_generate_batch(
+        setup.app.state.generation_api,
+        batch,
+        DummyCtx(),
+        reuse=setup.app.state.generation_reuse,
+        sleep=sleeps.append,
+        jitter_fn=lambda lo, hi: 0.4,
+    )
+    assert final_cached["counts"]["succeeded"] == 2
+    assert sleeps == []
+
+
+def test_cli_generate_forwards_frame_interval_options(setup, monkeypatch):
+    def request(self, method, path, **kwargs):
+        resp = setup.client.request(method, f"/api{path}", **kwargs)
+        assert resp.status_code == 200, resp.text
+        return resp.json()
+
+    monkeypatch.setattr(GenerationClient, "request", request)
+    out = io.StringIO()
+    with redirect_stdout(out):
+        code = main(
+            [
+                "contract",
+                "generate",
+                setup.detail["id"],
+                "--artist",
+                "test-style",
+                "--frames",
+                "f01,f02",
+                "--nt",
+                "2",
+                "--dry-run",
+            ]
+        )
+    assert code == 0
+    payload = json.loads(out.getvalue())
+    assert payload["frame_interval"] == 1.0
+    assert payload["frame_interval_jitter"] == 1.0
+    assert "retry_policy" not in payload
+
+    out = io.StringIO()
+    with redirect_stdout(out):
+        code = main(
+            [
+                "contract",
+                "generate",
+                setup.detail["id"],
+                "--artist",
+                "test-style",
+                "--frames",
+                "f01,f02",
+                "--nt",
+                "2",
+                "--frame-interval",
+                "0",
+                "--retry-every",
+                "15",
+                "--max-attempts",
+                "5",
+                "--dry-run",
+            ]
+        )
+    assert code == 0
+    payload = json.loads(out.getvalue())
+    assert payload["frame_interval"] == 0.0
+    assert payload["retry_policy"] == {"mode": "fixed", "interval_seconds": 15, "max_attempts": 5}
+    assert payload["frame_interval_jitter"] == 0.0

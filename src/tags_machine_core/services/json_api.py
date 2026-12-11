@@ -351,15 +351,25 @@ class GenerationJsonApi:
                 render_request[key] = compose_request[key]
 
 
-def _contract_trace(value: Mapping[str, Any]) -> dict[str, str]:
-    """契约追溯字段只保留已知的短字符串，避免把任意内容写进 PNG 元数据。"""
-    trace: dict[str, str] = {}
+def _contract_trace(value: Mapping[str, Any]) -> dict[str, Any]:
+    """保存契约来源和生成时的原始提示词块，供结果图回退。"""
+    trace: dict[str, Any] = {}
     for key in ("id", "frame_id", "prompt_hash", "artist"):
         item = value.get(key)
         if item is not None and str(item).strip():
             trace[key] = str(item).strip()[:300]
     if "id" not in trace or "frame_id" not in trace:
         raise ValueError("contract trace requires id and frame_id")
+    if "prompts" in value:
+        from tags_machine_core.compose_contracts.parser import PROMPT_INFO_RE
+
+        prompts = value["prompts"]
+        if not isinstance(prompts, dict) or not all(
+            isinstance(key, str) and PROMPT_INFO_RE.fullmatch(key) and isinstance(text, str)
+            for key, text in prompts.items()
+        ):
+            raise ValueError("invalid contract prompt blocks")
+        trace["prompts"] = prompts
     return trace
 
 

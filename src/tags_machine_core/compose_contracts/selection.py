@@ -49,3 +49,29 @@ def select_frames(frames: list[dict[str, Any]], spec: str | None) -> list[dict[s
             low, high = high, low
         wanted.update(range(low, high + 1))
     return [frame for index, frame in enumerate(frames) if index in wanted]
+
+
+def select_frames_with_context(
+    frames: list[dict[str, Any]],
+    spec: str | None,
+    context: int = 1,
+) -> tuple[list[dict[str, Any]], list[str], list[str]]:
+    """按帧 id 选帧并自动附带前后各 context 帧衔接上下文，均按契约原顺序返回。"""
+    if not spec:
+        all_frames = list(frames)
+        return all_frames, [frame["id"] for frame in all_frames], []
+    selected = select_frames(frames, spec)
+    target_set = {frame["id"] for frame in selected}
+    target_ids = [frame["id"] for frame in frames if frame["id"] in target_set]
+    if context <= 0:
+        return selected, target_ids, []
+    included_indexes: set[int] = set()
+    total = len(frames)
+    for index, frame in enumerate(frames):
+        if frame["id"] in target_set:
+            low = max(0, index - context)
+            high = min(total - 1, index + context)
+            included_indexes.update(range(low, high + 1))
+    included_frames = [frame for index, frame in enumerate(frames) if index in included_indexes]
+    context_ids = [frame["id"] for frame in included_frames if frame["id"] not in target_set]
+    return included_frames, target_ids, context_ids

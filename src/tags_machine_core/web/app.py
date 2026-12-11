@@ -9,8 +9,9 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
+from tags_machine_core.compose_contracts.history import ContractHistory
 from tags_machine_core.clients import sanitize_proxy_env
-from tags_machine_core.contracts import GenerationResult, RenderRequest
+from tags_machine_core.contracts import FixedRetryPolicy, GenerationResult, RenderRequest
 from tags_machine_core.compose_contracts import ContractService
 from tags_machine_core.config import build_prompt_policy_provider, contract_root, load_config
 from tags_machine_core.execution import execute_render_request
@@ -177,6 +178,10 @@ def create_app(
         formats_dir=config.contract.formats_dir,
         config_path=resolved_config_path,
     )
+    store = app.state.contract_service.store
+    store.history = ContractHistory(store, web_data_dir / "contract_history.sqlite3")
+    app.router.on_startup.append(store.history.start)
+    app.router.on_shutdown.append(store.history.stop)
     app.state.llm_client = llm_client or LLMClient(config.llm)
     app.state.style_lab_store = WorkspaceStore(style_lab_dir)
     app.state.style_lab_service = StyleLabService(
@@ -251,6 +256,7 @@ def _default_generation_executor(
         is_comfyui = request.backend == "comfyui"
         target = (options.get("comfyui_target") or None) if is_comfyui else None
         tracking = comfyui_targets.track(target) if is_comfyui and comfyui_targets else nullcontext()
+        retry = options.get("retry_policy")
         with tracking:
             return execute_render_request(
                 _with_active_novelai_token(config, novelai_tokens) if not is_comfyui else config,
@@ -259,6 +265,8 @@ def _default_generation_executor(
                 image_format=str(options.get("image_format") or config.defaults.image_format),
                 comfyui_target=target,
                 on_progress=options.get("on_progress"),
+                retry_policy=FixedRetryPolicy.model_validate(retry) if retry is not None else None,
+                cancel_event=options.get("cancel_event") if retry is not None else None,
             )
 
     return executor

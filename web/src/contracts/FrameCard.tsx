@@ -18,6 +18,8 @@ import {
   segmentText,
   type MarkedTag,
 } from "./analysis";
+import { ContractSaveButton } from "./ContractSaveButton";
+import { EditDiff } from "./EditDiff";
 import { roundCount } from "./ContractStoryboard";
 import type { ContractFrame, ContractIssue, ContractResultImage, ContractSources, TokenUsage } from "./types";
 
@@ -33,11 +35,13 @@ type Props = {
   showDiff: boolean;
   translate: boolean;
   selected: boolean;
+  resultMessage?: string;
   results: ContractResultImage[];
+  fileHash: string;
   saving: boolean;
   onToggleSelect(): void;
   onGenerate(): void;
-  onSave(prompts: Record<string, string>): Promise<boolean>;
+  onSave(prompts: Record<string, string>, hash: string): Promise<boolean>;
   onOpenImage(images: ContractResultImage[], index: number): void;
   onTogglePick(image: ContractResultImage): void;
   /** 打开结果故事板并定位到本帧。 */
@@ -126,6 +130,7 @@ export function FrameCard(props: Props) {
   const reference = frame.inspired_by.map((ref) => sources.references[ref]).find(Boolean) ?? null;
   const [diffBase, setDiffBase] = useState<"member" | "reference">("member");
   const [editing, setEditing] = useState(false);
+  const [baseline, setBaseline] = useState({ prompts: frame.prompts, hash: props.fileHash });
   const [draft, setDraft] = useState<Record<string, string>>({});
   const characterOrder = Object.keys(sources.characters);
   const blockKeys = orderBlockKeys(Object.keys(frame.prompts), characterOrder);
@@ -162,12 +167,14 @@ export function FrameCard(props: Props) {
   const sourceLabel = frame.is_custom
     ? `自定义${reference ? ` · 参考 ${reference.ref}` : ""}`
     : member
-      ? `#${member.index} ${member.title}`
+      ? `${member.index ? `#${member.index} ${member.title}` : `外部 · ${member.title}`}${reference ? ` · 参考 ${reference.ref}` : ""}`
       : `未找到来源 ${frame.source ?? ""}`;
   const currentImages = results.filter((image) => image.current);
+  const previewImages = [...currentImages, ...results.filter((image) => !image.current)];
   const picked = results.filter((image) => image.picked).length;
 
   function startEdit() {
+    setBaseline({ prompts: frame.prompts, hash: props.fileHash });
     setDraft({ positive: "", negative: "", ...frame.prompts });
     setEditing(true);
   }
@@ -180,8 +187,10 @@ export function FrameCard(props: Props) {
     setDraft((current) => ({ ...current, [`positive ${id}`]: "", [`negative ${id}`]: current[`negative ${id}`] ?? "" }));
   }
 
+  const changes = Object.entries(draft).map(([key, after]) => ({ label: blockLabel(key, sources), before: baseline.prompts[key] ?? "", after }));
+
   async function save() {
-    if (await props.onSave(draft)) setEditing(false);
+    if (await props.onSave(draft, baseline.hash)) setEditing(false);
   }
 
   return (
@@ -207,7 +216,8 @@ export function FrameCard(props: Props) {
           </small>
         </div>
         <div className="ct-frame-actions">
-          <button className="btn-sm" onClick={startEdit} title="编辑本帧提示词，保存写回契约文件" type="button"><Pencil size={13} /> 编辑</button>
+          <button className="btn-sm" onClick={props.onViewAll} type="button">查看此帧故事板</button>
+          <button className="btn-sm" disabled={editing} onClick={startEdit} title="编辑本帧提示词，保存写回契约文件" type="button"><Pencil size={13} /> 编辑</button>
           <button className="btn-sm primary" onClick={props.onGenerate} type="button"><Play size={13} /> 生成此帧</button>
         </div>
       </header>
@@ -248,8 +258,14 @@ export function FrameCard(props: Props) {
               <small className="muted">角色块写这个角色自己的身份、服装和动作部分；主提示词写画面共用的内容。留空的块保存时会被删掉。</small>
             </div>
           ) : null}
+          {changes.map(change => <EditDiff key={change.label} {...change} label={`本次修改 · ${change.label}`} prompt />)}
+          {props.fileHash !== baseline.hash && <button type="button" onClick={() => {
+            const edits = Object.fromEntries(Object.entries(draft).filter(([key, value]) => value !== (baseline.prompts[key] ?? "")));
+            setBaseline({ prompts: frame.prompts, hash: props.fileHash });
+            setDraft({ positive: "", negative: "", ...frame.prompts, ...edits });
+          }}>保留草稿，与磁盘最新版对照</button>}
           <div className="ct-row">
-            <button className="btn-sm primary" disabled={props.saving} onClick={() => void save()} type="button"><Check size={13} /> 保存到契约</button>
+            <ContractSaveButton className="btn-sm primary" title={`确认保存 · ${frame.id}`} changes={changes} disabled={props.saving || props.fileHash !== baseline.hash} onSave={save}><Check size={13} /> 保存到契约</ContractSaveButton>
             <button className="btn-sm" onClick={() => setEditing(false)} type="button">取消</button>
             <small className="muted">只替换本帧的代码块；文件在此期间被修改时会提示冲突。</small>
           </div>
@@ -331,7 +347,7 @@ export function FrameCard(props: Props) {
           <span className="ct-results-summary">
             {results.length
               ? `${results.length} 张 · ${roundCount(results)} 轮 · 当前提示词 ${currentImages.length} 张${picked ? ` · 已采用 ${picked}` : ""}`
-              : "还没有出图"}
+              : props.resultMessage ?? "还没有出图"}
           </span>
           {results.length ? (
             <button className="btn-sm btn-ghost" onClick={props.onViewAll} title="在结果故事板里看这一帧的全部结果" type="button">
@@ -340,12 +356,12 @@ export function FrameCard(props: Props) {
           ) : null}
         </div>
         <div className="ct-results-strip">
-          {results.slice(0, 12).map((image, index) => (
+          {previewImages.slice(0, 12).map((image, index) => (
             <figure className={`ct-result${image.current ? "" : " is-old"}${image.picked ? " is-picked" : ""}`} key={image.path}>
               <button
                 aria-label={`查看 ${frame.id} 第 ${index + 1} 张`}
                 className="ct-result-image"
-                onClick={() => props.onOpenImage(results, index)}
+                onClick={() => props.onOpenImage(previewImages, index)}
                 title={`${image.artist ?? ""}${image.current ? "" : " · 提示词已改"}`}
                 type="button"
               >

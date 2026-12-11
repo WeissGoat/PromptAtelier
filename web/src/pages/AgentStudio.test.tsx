@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { ApiClientError } from "../api/client";
 import { contractsApi } from "../contracts/api";
 import { draftFromContract, EMPTY_DRAFT } from "../contracts/ContractRequestPanel";
 import { STORAGE_KEYS } from "../contracts/persist";
@@ -84,6 +85,117 @@ describe("AgentStudio history request reuse", () => {
     const summary = await screen.findByText("计划区", { selector: "summary" });
     expect(summary.closest("details")?.querySelector("pre")?.textContent).toBe(detail.preamble);
     expect(screen.getByText("要求 a", { selector: "blockquote" })).toBeTruthy();
+  });
+
+  it.each(["contract", "submitted", "matched_submission"] as const)("previews and restores a %s image only on confirmation", async source => {
+    const detail = contract();
+    detail.sources = { characters: {}, clothing: null, background: null, references: {}, action_group: null };
+    detail.frames = [{
+      id: "f01", title: "第一帧", is_custom: true, inspired_by: [], characters: [], size: null,
+      meta: {}, notes: "", source: null, member_ref: null, member_index: null, token_usage: null,
+      prompts: { positive: "solo,\nstanding,", negative: "standing, fog", "positive c2": "new character" },
+      submit: { positive: "solo, standing" }, prompt_hash: "new",
+    }];
+    const images = ["new", "old"].map((hash, i) => ({
+      frame_id: "f01", path: hash + ".png", run: hash, prompt_hash: hash, current: !i, created_at: 2-i, picked: false,
+    }));
+    vi.mocked(contractsApi.get).mockResolvedValue(detail);
+    vi.mocked(contractsApi.results).mockResolvedValue({id: detail.id, frames: { f01: images }, picks: {}});
+    const preview = vi.spyOn(contractsApi, "imagePrompts").mockImplementation(async (_id, image) => ({
+      source, prompts: image.prompt_hash === "new" ? detail.frames[0].prompts
+        : { positive: "solo, standing", negative: source === "contract" ? "fog" : "fog, panel extra" },
+    }));
+    const save = vi.spyOn(contractsApi, "saveFrame").mockResolvedValue(detail);
+    render(<AgentStudio />);
+    await screen.findByText("历史 a", { selector: "strong" });
+    selectHistory("a");
+    fireEvent.click(await screen.findByRole("button", { name: "查看 f01 第 1 张" }));
+    const versionDiff = within(screen.getByRole("region", { name: "与上一版的提示词差异" }));
+    expect(await versionDiff.findByText("new character")).toBeTruthy();
+    expect(versionDiff.getByText("new character").closest("mark")?.title).toBe("加入的词");
+    expect(screen.queryByRole("button", { name: "回退到此图提示词" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "下一张图片" }));
+    expect(screen.getByText("这一帧没有更早的出图版本可对照。")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "回退到此图提示词" }));
+    if (source === "contract") {
+      expect(await screen.findByText("已找到出图时的契约提示词。")).toBeTruthy();
+    } else {
+      const edit = await screen.findByText("手动调整负面词");
+      expect(edit.closest("details")?.open).toBe(false);
+      fireEvent.click(edit);
+      const field = await screen.findByRole("textbox", { name: /写回契约的负面词/ });
+      expect((field as HTMLTextAreaElement).value).toBe("fog, panel extra");
+      fireEvent.change(field, { target: { value: "fog" } });
+    }
+    const dialog = within(screen.getByRole("dialog", { name: "回退此帧提示词" }));
+    expect(dialog.getByText("词和顺序相同，仅分隔或换行格式有变化。")).toBeTruthy();
+    const negative = within(dialog.getByRole("region", { name: "主提示词 · 负面" }));
+    expect(negative.getByText("standing").closest("mark")?.getAttribute("title")).toBe("移除的词");
+    const fullText = negative.getByRole("button", { name: /查看全文对照/ });
+    expect(fullText.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(fullText);
+    expect(negative.getByText("standing").closest("pre")?.textContent).toContain("standing, fog");
+    expect(negative.getByText("fog", { selector: "pre" }).textContent).toBe("fog");
+    expect(preview).toHaveBeenCalledWith(detail.id, images[1]);
+    expect(save).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "确认回退此帧" }));
+    await waitFor(() => expect(save).toHaveBeenCalledWith(detail.id, "f01",
+      { positive: "solo, standing", negative: "fog", "positive c2": "" }, detail.file.hash));
+  });
+
+  it("edits the current contract requirements separately from its plan", async () => {
+    const detail = contract();
+    detail.preamble = "已有计划";
+    vi.mocked(contractsApi.get).mockResolvedValue(detail);
+    const save = vi.spyOn(contractsApi, "saveRequirements").mockResolvedValue({
+      ...detail, request: { ...detail.request, requirements: "修改后的要求" },
+    });
+    render(<AgentStudio />);
+    await screen.findByText("历史 a", { selector: "strong" });
+    selectHistory("a");
+    fireEvent.click(await screen.findByRole("button", { name: "编辑定制要求" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "当前契约的定制要求" }),
+      { target: { value: "修改后的要求" } });
+    const preview = screen.getByRole("region", { name: "本次修改 · 定制要求" });
+    expect(preview.textContent).toContain("− 要求 a");
+    expect(preview.textContent).toContain("+ 修改后的要求");
+    fireEvent.click(screen.getByRole("button", { name: "保存定制要求" }));
+    const dialog = screen.getByRole("dialog", { name: "确认保存定制要求" });
+    expect(dialog.querySelector(".source-diff-view")?.textContent).toContain("-要求 a");
+    expect(dialog.querySelector(".source-diff-view")?.textContent).toContain("+修改后的要求");
+    expect(save).not.toHaveBeenCalled();
+    fireEvent.click(within(dialog).getByRole("button", { name: "取消" }));
+    expect(save).not.toHaveBeenCalled();
+    expect((screen.getByRole("textbox", { name: "当前契约的定制要求" }) as HTMLTextAreaElement).value).toBe("修改后的要求");
+    fireEvent.click(screen.getByRole("button", { name: "保存定制要求" }));
+    fireEvent.click(screen.getByRole("button", { name: "确认保存" }));
+    expect(await screen.findByText("修改后的要求", { selector: "blockquote" })).toBeTruthy();
+    expect(save).toHaveBeenCalledWith(detail.id, "修改后的要求", detail.file.hash);
+    expect(screen.getByText("已有计划")).toBeTruthy();
+  });
+
+  it("keeps the draft on conflict and lets the user compare against the new disk version", async () => {
+    const original = contract();
+    const updated = { ...original, file: { ...original.file, hash: "new" },
+      request: { ...original.request, requirements: "外部修改" } };
+    vi.mocked(contractsApi.get).mockResolvedValueOnce(original).mockResolvedValue(updated);
+    const save = vi.spyOn(contractsApi, "saveRequirements")
+      .mockRejectedValueOnce(new ApiClientError("契约已变更", { status: 409 }))
+      .mockResolvedValue(updated);
+    render(<AgentStudio />);
+    await screen.findByText("历史 a", { selector: "strong" });
+    selectHistory("a");
+    fireEvent.click(await screen.findByRole("button", { name: "编辑定制要求" }));
+    const editor = screen.getByRole("textbox", { name: "当前契约的定制要求" }) as HTMLTextAreaElement;
+    fireEvent.change(editor, { target: { value: "我的草稿" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存定制要求" }));
+    fireEvent.click(screen.getByRole("button", { name: "确认保存" }));
+    fireEvent.click(await screen.findByRole("button", { name: "保留草稿，与磁盘最新版对照" }));
+    expect(editor.value).toBe("我的草稿");
+    expect(screen.getByRole("region", { name: "本次修改 · 定制要求" }).textContent).toContain("− 外部修改");
+    fireEvent.click(screen.getByRole("button", { name: "保存定制要求" }));
+    fireEvent.click(screen.getByRole("button", { name: "确认保存" }));
+    expect(save).toHaveBeenLastCalledWith(original.id, "我的草稿", "new");
   });
 
   it("fills the full request, restores it on reselect, and creates with the edited request", async () => {
@@ -174,5 +286,58 @@ describe("AgentStudio history request reuse", () => {
     const recovered = draftFromContract(missing);
     expect(recovered.characters).toEqual([{ ref: "series/one", name: "one" }, { ref: "series/two", name: "two" }]);
     expect(recovered.actionGroup).toEqual({ ref: "st_1", name: "st_1" });
+  });
+
+  it("allows creating a groupless contract and opening referenced action drawer", async () => {
+    const groupless = contract("free");
+    groupless.request.nodes.action_group = null;
+    groupless.summary.nodes.action_group = null;
+    groupless.sources = {
+      characters: {
+        c1: {
+          ref: "series/one", path: "F:/角色/series/one", id: "one", name: "角色一",
+          sections: { character: ["char_one"] }, negative: [], content_hash: "h",
+        },
+      },
+      action_group: null,
+      clothing: null,
+      background: null,
+      references: {
+        "st_other/01_hug": {
+          index: 0, name: "01_hug", title: "拥抱", ref: "st_other/01_hug", group_ref: null,
+          path: "F:/动作改2/st_other/01_hug", positive: "1girl, hug", negative: "",
+          source_file: "tags.txt", classify: {}, character_scope: null, clothing_state: null,
+        },
+      },
+    };
+    groupless.frames = [{
+      id: "f01", title: "跨组拥抱", source: "st_other/01_hug", source_kind: "external",
+      is_custom: false, inspired_by: [], characters: ["c1"], size: null, meta: {}, notes: "",
+      prompts: { positive: "1girl, hug" }, submit: { positive: "1girl, hug" },
+      member_ref: "st_other/01_hug", member_index: null, prompt_hash: "h1", token_usage: null,
+    }];
+    localStorage.setItem(
+      STORAGE_KEYS.draft,
+      JSON.stringify({ ...EMPTY_DRAFT, characters: [{ ref: "F:/角色/series/one", name: "角色一" }], actionGroup: null, requirements: "纯原创" }),
+    );
+    const createSpy = vi.spyOn(contractsApi, "create").mockResolvedValue(groupless);
+    vi.mocked(contractsApi.get).mockResolvedValue(groupless);
+    vi.spyOn(contractsApi, "prompt").mockResolvedValue("tools prompt");
+    render(<AgentStudio />);
+    const panel = requestPanel();
+    const createBtn = await panel.findByRole("button", { name: "新建并生成要求" });
+    expect((createBtn as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(createBtn);
+    await waitFor(() => expect(createSpy).toHaveBeenCalledWith(expect.objectContaining({
+      action_group: null,
+      characters: ["F:/角色/series/one"],
+      requirements: "纯原创",
+    })));
+    const refButton = await screen.findByRole("button", { name: "引用动作 1" });
+    fireEvent.click(refButton);
+    const drawer = await screen.findByRole("complementary", { name: "动作组参考" });
+    expect(within(drawer).getByText("引用动作参考")).toBeTruthy();
+    expect(within(drawer).getByText("拥抱")).toBeTruthy();
+    expect(within(drawer).getByText("用于 f01")).toBeTruthy();
   });
 });

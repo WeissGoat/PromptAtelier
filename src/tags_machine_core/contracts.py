@@ -73,6 +73,18 @@ class RenderSize(BaseModel):
     height: int = 1024
 
 
+class FixedRetryPolicy(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    mode: Literal["fixed"]
+    interval_seconds: float = Field(gt=0, allow_inf_nan=False)
+    max_attempts: int | None = Field(default=None, ge=1)
+
+    def check_backend(self, backend: str | None) -> None:
+        if backend != "novelai":
+            raise ValueError("retry_policy 仅支持 NovelAI 生图")
+
+
 class RenderRequest(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 

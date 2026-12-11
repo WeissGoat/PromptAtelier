@@ -2,19 +2,21 @@
  * 结果故事板（设计文档 §9「生图结果」第 2 点）：一份契约的全部出图，每帧一行按帧顺序排，
  * 右侧按「画风 · 时间」分轮列出结果；可按画风筛选、只看当前提示词、只看已采用。
  */
-import { ArrowLeft, Play, Star } from "lucide-react";
-import { useEffect, useMemo } from "react";
+import { ArrowLeft, Link2, Maximize2, Minimize2, Play, Star } from "lucide-react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { thumbUrl } from "../api/client";
 import { NodePreviewImage } from "../components/NodePreviewImage";
 import { TileSizeToggle } from "../components/TileSizeToggle";
 import { tileSizes, type TileSize } from "../generation/tileSize";
+import { FrameNavigator } from "./FrameNavigator";
+import { frameHash } from "./storyboardLink";
 import { frameMember } from "./analysis";
 import type { ContractDetail, ContractFrame, ContractResultImage, ContractResults } from "./types";
 
-export type BoardFilters = { artist: string; currentOnly: boolean; pickedOnly: boolean };
+export type BoardFilters = { artist: string; currentPromptOnly: boolean; pickedOnly: boolean };
 
-export const DEFAULT_BOARD_FILTERS: BoardFilters = { artist: "", currentOnly: false, pickedOnly: false };
+export const DEFAULT_BOARD_FILTERS: BoardFilters = { artist: "", currentPromptOnly: true, pickedOnly: false };
 
 /** 一轮：同一次提交（同一个结果目录）里同一个画风出的图。 */
 export type ResultRound = { key: string; artist: string; run: string; startedAt: number; images: ContractResultImage[] };
@@ -26,7 +28,7 @@ export function filterBoardImages(images: ContractResultImage[], filters: BoardF
   return images.filter(
     (image) =>
       (!filters.artist || (image.artist ?? "") === filters.artist) &&
-      (!filters.currentOnly || image.current) &&
+      (!filters.currentPromptOnly || image.current) &&
       (!filters.pickedOnly || image.picked),
   );
 }
@@ -72,6 +74,7 @@ function summary(text: string): string {
 
 type Props = {
   detail: ContractDetail;
+  resultMessage?: string;
   results: ContractResults | null;
   filters: BoardFilters;
   tileSize: TileSize;
@@ -80,7 +83,9 @@ type Props = {
   onFiltersChange(filters: BoardFilters): void;
   onTileSizeChange(size: TileSize): void;
   onFocusHandled(): void;
-  onBack(): void;
+  focusMode: boolean;
+  onToggleFocus(): void;
+  onBack(frame?: string): void;
   onGenerate(frameId: string): void;
   onOpenImage(frame: ContractFrame, images: ContractResultImage[], index: number): void;
   onTogglePick(image: ContractResultImage): void;
@@ -88,38 +93,114 @@ type Props = {
 
 export function ContractStoryboard(props: Props) {
   const { detail, results, tileSize, focusFrame, onFocusHandled } = props;
+  const toolbarRef = useRef<HTMLDivElement>(null);
+  const rowsRef = useRef<HTMLDivElement>(null);
+  const filterAnchor = useRef<{ row: Element; offset: number } | null>(null);
+  useLayoutEffect(() => {
+    const toolbar = toolbarRef.current;
+    if (!toolbar) return;
+    const measure = () => toolbar.parentElement?.style.setProperty(
+      "--ct-board-toolbar-height", `${toolbar.getBoundingClientRect().height}px`,
+    );
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(toolbar);
+    return () => observer.disconnect();
+  }, []);
   const artists = useMemo(() => boardArtists(results), [results]);
   // 记住的画风这份契约里没有时按「全部画风」处理。
   const filters = artists.some((item) => item.name === props.filters.artist) ? props.filters : { ...props.filters, artist: "" };
-  const update = (patch: Partial<BoardFilters>) => props.onFiltersChange({ ...filters, ...patch });
+
+  function update(patch: Partial<BoardFilters>) {
+    const toolbar = toolbarRef.current;
+    const rows = rowsRef.current;
+    if (toolbar && rows) {
+      const bounds = toolbar.getBoundingClientRect();
+      const stickyTop = parseFloat(getComputedStyle(toolbar).top);
+      if (bounds.top <= stickyTop + 1) {
+        for (const row of rows.children) {
+          const rowBounds = row.getBoundingClientRect();
+          if (rowBounds.top >= window.innerHeight) break;
+          if (rowBounds.bottom <= bounds.bottom) continue;
+          filterAnchor.current = { row, offset: rowBounds.top - bounds.bottom };
+          break;
+        }
+      }
+    }
+    props.onFiltersChange({ ...filters, ...patch });
+  }
+
+  useLayoutEffect(() => {
+    const anchor = filterAnchor.current;
+    filterAnchor.current = null;
+    const toolbar = toolbarRef.current;
+    if (!anchor || !toolbar || !anchor.row.isConnected) return;
+
+    const bounds = anchor.row.getBoundingClientRect();
+    // 筛选后原来的位置可能已经超出这一帧，此时把帧标题带回工具栏下方。
+    if (-anchor.offset >= bounds.height) {
+      anchor.row.scrollIntoView({ block: "start", behavior: "instant" });
+      return;
+    }
+    const stickyBottom = parseFloat(getComputedStyle(toolbar).top) + toolbar.getBoundingClientRect().height;
+    const delta = bounds.top - stickyBottom - anchor.offset;
+    if (Math.abs(delta) >= 1) window.scrollBy({ top: delta, behavior: "instant" });
+  }, [props.filters]);
 
   const all = Object.values(results?.frames ?? {}).flat();
   const framesWithImages = detail.frames.filter((frame) => (results?.frames[frame.id] ?? []).length).length;
   const pickedTotal = all.filter((image) => image.picked).length;
 
+  const [marked, setMarked] = useState<string | null>(null);
+  const [missing, setMissing] = useState<string | null>(null);
   useEffect(() => {
-    if (!focusFrame) return;
-    document.getElementById(`board-${focusFrame}`)?.scrollIntoView({ block: "start" });
+    if (!focusFrame || !results) return;
+    const row = document.getElementById(`board-${focusFrame}`);
+    setMissing(row ? null : focusFrame);
+    setMarked(row ? focusFrame : null);
+    row?.scrollIntoView?.({ block: "start" });
     onFocusHandled();
-  }, [focusFrame, onFocusHandled]);
+  }, [focusFrame, onFocusHandled, results]);
+
+  function jumpToFrame(frame: string) {
+    if (focusFrame) onFocusHandled();
+    const hash = frameHash(detail.id, "board", frame);
+    if (window.location.hash !== hash) window.history.pushState(null, "", hash);
+    setMarked(frame);
+    setMissing(null);
+    document.getElementById(`board-${frame}`)?.scrollIntoView?.({ block: "start" });
+  }
 
   const tile = tileSizes[tileSize];
   const tileHeight = Math.round(tile.column * 1.25);
 
   return (
     <section aria-label="结果故事板" className="panel ct-board">
+      <FrameNavigator key={detail.id} frames={detail.frames} view="board" results={results} onJump={jumpToFrame} />
       <header className="ct-board-head">
-        <button className="btn-sm" onClick={props.onBack} type="button"><ArrowLeft size={13} /> 返回契约</button>
         <div className="ct-head-title">
           <h2>结果故事板 · {detail.request.title || detail.id}</h2>
           <small className="muted">
-            {detail.frames.length} 帧 · {framesWithImages} 帧有图 · 共 {all.length} 张{pickedTotal ? ` · 已采用 ${pickedTotal}` : ""}
-            {results ? "" : " · 正在读取结果…"}
+            {detail.frames.length} 帧 · {results ? `${framesWithImages} 帧有图 · 共 ${all.length} 张${pickedTotal ? ` · 已采用 ${pickedTotal}` : ""}` : props.resultMessage}
+
           </small>
         </div>
       </header>
 
-      <div className="ct-toolbar ct-board-toolbar">
+      <div className="ct-toolbar ct-board-toolbar" ref={toolbarRef}>
+        <button className="btn-sm" onClick={(event) => {
+          const toolbarBottom = event.currentTarget.parentElement!.getBoundingClientRect().bottom;
+          const visible = detail.frames.find((frame) => {
+            const bounds = document.getElementById(`board-${frame.id}`)?.getBoundingClientRect();
+            return bounds && bounds.bottom > toolbarBottom && bounds.top < window.innerHeight;
+          });
+          props.onBack(visible?.id);
+        }} type="button"><ArrowLeft size={13} /> 返回契约</button>
+        <select aria-label="跳转到帧" value="" onChange={(event) => jumpToFrame(event.target.value)}>
+          <option value="" disabled>跳转到帧</option>
+          {detail.frames.map((frame) => <option key={frame.id} value={frame.id}>{frame.id} · {frame.title}</option>)}
+        </select>
         <label className="ct-check">
           画风
           <select aria-label="按画风筛选" onChange={(event) => update({ artist: event.target.value })} value={filters.artist}>
@@ -130,16 +211,21 @@ export function ContractStoryboard(props: Props) {
           </select>
         </label>
         <label className="ct-check">
-          <input checked={filters.currentOnly} onChange={(event) => update({ currentOnly: event.target.checked })} type="checkbox" /> 只看当前提示词
+          <input checked={filters.currentPromptOnly} onChange={(event) => update({ currentPromptOnly: event.target.checked })} type="checkbox" /> 只看当前提示词
         </label>
         <label className="ct-check">
           <input checked={filters.pickedOnly} onChange={(event) => update({ pickedOnly: event.target.checked })} type="checkbox" /> 只看已采用
         </label>
         <span className="ct-board-spacer" />
+        <button className="btn-sm" aria-pressed={props.focusMode} onClick={props.onToggleFocus} type="button">
+          {props.focusMode ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
+          {props.focusMode ? "展开两侧面板" : "专注看图"}
+        </button>
         <TileSizeToggle onChange={props.onTileSizeChange} value={tileSize} />
       </div>
 
-      <div className="ct-board-rows">
+      {missing && <p role="status">契约中找不到帧 {missing}，可以从上方选择其他帧。</p>}
+      <div className="ct-board-rows" ref={rowsRef}>
         {detail.frames.map((frame) => {
           const images = results?.frames[frame.id] ?? [];
           const shown = filterBoardImages(images, filters);
@@ -151,7 +237,7 @@ export function ContractStoryboard(props: Props) {
           const picked = images.filter((image) => image.picked).length;
           const current = images.filter((image) => image.current).length;
           return (
-            <article className="ct-board-row" id={`board-${frame.id}`} key={frame.id}>
+            <article className={`ct-board-row${marked === frame.id ? " is-target" : ""}`} id={`board-${frame.id}`} key={frame.id}>
               <div className="ct-board-info">
                 <div className="ct-board-info-head">
                   {preview ? (
@@ -161,26 +247,33 @@ export function ContractStoryboard(props: Props) {
                   )}
                   <div>
                     <div>
-                      <strong className="mono">{frame.id}</strong> <strong>{frame.title}</strong>
+                      <a className="ct-frame-link mono" href={frameHash(detail.id, "board", frame.id)} onClick={(event) => {
+                        if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+                        event.preventDefault();
+                        jumpToFrame(frame.id);
+                      }} title="定位此帧，可右键复制链接">{frame.id} <Link2 size={12} /></a> <strong>{frame.title}</strong>
                     </div>
                     <div className="ct-row">
                       {frame.size ? <span className="chip">{SIZE_LABELS[frame.size] ?? frame.size}</span> : null}
                       {frame.characters.map((id) => <span className={`chip ct-char origin-${id}`} key={id}>{id}</span>)}
                     </div>
                     <small className="muted">
-                      {images.length ? `${images.length} 张 · ${roundCount(images)} 轮 · 当前 ${current}${picked ? ` · 已采用 ${picked}` : ""}` : "还没有出图"}
+                      {images.length ? `${images.length} 张 · ${roundCount(images)} 轮 · 当前 ${current}${picked ? ` · 已采用 ${picked}` : ""}` : props.resultMessage ?? "还没有出图"}
                     </small>
                   </div>
                 </div>
                 <p className="ct-board-prompt" title={positive}>{summary(positive) || "（没有正向提示词）"}</p>
-                <button className={images.length ? "btn-sm" : "btn-sm primary"} onClick={() => props.onGenerate(frame.id)} type="button">
-                  <Play size={13} /> 生成此帧
-                </button>
+                <div className="ct-row">
+                  <button className="btn-sm" onClick={() => props.onBack(frame.id)} type="button">查看此帧契约</button>
+                  <button className={images.length ? "btn-sm" : "btn-sm primary"} onClick={() => props.onGenerate(frame.id)} type="button">
+                    <Play size={13} /> 生成此帧
+                  </button>
+                </div>
               </div>
 
               <div className="ct-board-results">
                 {!images.length ? (
-                  <p className="muted">还没有出图。</p>
+                  <p className="muted">{props.resultMessage ?? "还没有出图。"}</p>
                 ) : !shown.length ? (
                   <p className="muted">没有符合筛选的图（共 {images.length} 张）。</p>
                 ) : (
@@ -197,7 +290,7 @@ export function ContractStoryboard(props: Props) {
                               aria-label={`查看 ${frame.id} ${round.artist} seed ${image.seed ?? "?"}`}
                               className="ct-result-image ct-board-image"
                               onClick={() => props.onOpenImage(frame, shown, shown.indexOf(image))}
-                              style={{ height: tileHeight, maxWidth: tile.column * 1.6 }}
+                              style={{ height: tileHeight, width: tile.column, maxWidth: "100%" }}
                               title={`${round.artist}${image.seed !== undefined && image.seed !== null ? ` · seed ${image.seed}` : ""}${image.current ? "" : " · 提示词已改"}`}
                               type="button"
                             >

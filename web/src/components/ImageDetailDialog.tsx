@@ -14,7 +14,7 @@ import {
   Sparkles,
   X,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { apiGet, apiPost, apiUrl, errorMessage, thumbUrl } from "../api/client";
 import type {
@@ -48,6 +48,8 @@ type ImageDetailDialogProps = {
   initialIndex: number;
   onClose(): void;
   onOpenNode?: OpenImageNodeInCustom;
+  renderImageAction?(index: number): ReactNode;
+  renderImageDetails?(index: number): ReactNode;
 };
 
 type DiffCategory = "changed" | "added" | "removed";
@@ -341,6 +343,8 @@ export function ImageDetailDialog({
   initialIndex,
   onClose,
   onOpenNode,
+  renderImageAction,
+  renderImageDetails,
 }: ImageDetailDialogProps) {
   const safeSeries = useMemo(() => (series && series.length > 0 ? series : null), [series]);
   const [seriesIndex, setSeriesIndex] = useState(() =>
@@ -648,6 +652,7 @@ export function ImageDetailDialog({
                 <span className="image-detail-badge">{currentItem.badge}</span>
               ) : null}
               <span>{currentIndex + 1} / {resolvedItems.length}</span>
+              {renderImageAction?.(currentIndex)}
             </div>
             <small>{metadata?.path ?? currentPath}</small>
           </div>
@@ -916,6 +921,7 @@ export function ImageDetailDialog({
           </div>
 
           <aside className="image-metadata-panel">
+            {renderImageDetails?.(currentIndex)}
             {loading ? <div className="image-metadata-message">正在从 PNG 读取元数据...</div> : null}
             {error ? <div className="alert error-alert" role="alert">{error}</div> : null}
             {metadata ? (

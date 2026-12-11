@@ -1,7 +1,7 @@
 import { AlertTriangle, ClipboardCopy, Download, FileText, LayoutGrid, RefreshCw, X } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
-import { errorMessage } from "../api/client";
+import { ApiClientError, errorMessage } from "../api/client";
 import { GenerationTasksPanel } from "../components/GenerationTasksPanel";
 import { ImageDetailDialog, type ImageDetailItem } from "../components/ImageDetailDialog";
 import { ActionGroupDrawer } from "../contracts/ActionGroupDrawer";
@@ -13,7 +13,13 @@ import {
 } from "../contracts/ContractGeneratePanel";
 import { ContractRequestPanel, draftFromContract, EMPTY_DRAFT, type ContractDraft } from "../contracts/ContractRequestPanel";
 import { ContractStoryboard, DEFAULT_BOARD_FILTERS, type BoardFilters } from "../contracts/ContractStoryboard";
+import { FrameNavigator } from "../contracts/FrameNavigator";
+import { frameHash, frameTarget } from "../contracts/storyboardLink";
+import { ContractSaveButton } from "../contracts/ContractSaveButton";
+import { EditDiff, type EditChange } from "../contracts/EditDiff";
 import { FrameCard, type FrameView } from "../contracts/FrameCard";
+import { RestoreImagePrompts } from "../contracts/RestoreImagePrompts";
+import { ImageVersionDiff } from "../contracts/ImageVersionDiff";
 import { readSelectedFrames, readStored, STORAGE_KEYS, writeSelectedFrames, writeStored } from "../contracts/persist";
 import type { ContractDetail, ContractFrame, ContractResultImage, ContractResults, ContractSummary, FormatSummary } from "../contracts/types";
 import { BACKGROUND_RUNS_CHANGED } from "../generation/backgroundRun";
@@ -46,37 +52,67 @@ function restoreSelection(contractId: string, frameIds: string[]): Set<string> {
 }
 
 export function AgentStudio() {
+  const studioRef = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    const studio = studioRef.current;
+    const sidebar = studio?.closest(".app-shell")?.querySelector<HTMLElement>(".sidebar");
+    if (!sidebar || !studio) return;
+    const measure = () => {
+      const top = getComputedStyle(sidebar).flexDirection === "row" ? sidebar.getBoundingClientRect().height : 0;
+      studio.style.setProperty("--ct-shell-top", `${top}px`);
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(sidebar);
+    return () => observer.disconnect();
+  }, []);
+  const [target] = useState(frameTarget);
+  const [focusMode, setFocusMode] = useState(target?.view === "board");
   const [formats, setFormats] = useState<FormatSummary[]>([]);
   const [contracts, setContracts] = useState<ContractSummary[]>([]);
   const [draft, setDraft] = useState<ContractDraft>(() => readStored(STORAGE_KEYS.draft, EMPTY_DRAFT));
-  const [activeId, setActiveId] = useState<string | null>(readActive);
+  const [activeId, setActiveId] = useState<string | null>(() => target?.contract ?? readActive());
   const [requestSourceId, setRequestSourceId] = useState<string | null>(null);
   const [detail, setDetail] = useState<ContractDetail | null>(null);
   const [results, setResults] = useState<ContractResults | null>(null);
+  const [resultsFailed, setResultsFailed] = useState(false);
+  const resultMessage = results?.id === detail?.id && results ? undefined
+    : resultsFailed ? "图片结果读取失败，稍后自动重试" : "正在读取图片结果…";
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [finished, setFinished] = useState<ContractSummary | null>(null);
   const [fileChanged, setFileChanged] = useState(false);
   const [creating, setCreating] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [requirementsEdit, setRequirementsEdit] = useState<{ id: string; hash: string; original: string; text: string } | null>(null);
+  const [savingRequirements, setSavingRequirements] = useState(false);
   const [promptModal, setPromptModal] = useState<PromptModal>(null);
-  const [importOpen, setImportOpen] = useState(false);
+  const [importBase, setImportBase] = useState<{ id: string; hash: string } | null>(null);
+  const [preview, setPreview] = useState<{ text: string; hash: string; changes: EditChange[] } | null>(null);
+  const [importError, setImportError] = useState("");
+  const [importSaving, setImportSaving] = useState(false);
   const [importText, setImportText] = useState("");
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [initialView] = useState(() => readStored(STORAGE_KEYS.view, DEFAULT_VIEW));
   const [view, setView] = useState<FrameView>(initialView.view);
   const [showDiff, setShowDiff] = useState(initialView.showDiff);
   const [translate, setTranslate] = useState(initialView.translate);
-  const [board, setBoard] = useState(initialView.board);
-  const [boardFilters, setBoardFilters] = useState<BoardFilters>({ ...DEFAULT_BOARD_FILTERS, ...initialView.boardFilters });
-  const [boardFocus, setBoardFocus] = useState<string | null>(null);
+  const [board, setBoard] = useState(target ? target.view === "board" : initialView.board);
+  const [boardFilters, setBoardFilters] = useState<BoardFilters>({ ...DEFAULT_BOARD_FILTERS, ...(target?.view === "board" ? {} : initialView.boardFilters) });
+  const [contractFocus, setContractFocus] = useState<string | null>(target?.view === "contract" ? target.frame : null);
+  const [boardFocus, setBoardFocus] = useState<string | null>(target?.view === "board" ? target.frame : null);
   const [tileSize, setTileSize] = useState<TileSize>(loadTileSize);
   const [provider, setProvider] = useState<TranslateProvider>(translationStore.provider);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [settings, setSettings] = useState<GenerateSettings>(() => readStored(STORAGE_KEYS.settings, DEFAULT_GENERATE_SETTINGS));
   const [pendingFrame, setPendingFrame] = useState<string | null>(null);
-  const [openImages, setOpenImages] = useState<{ items: ImageDetailItem[]; index: number } | null>(null);
+  const [openImages, setOpenImages] = useState<{
+    items: ImageDetailItem[]; index: number;
+    contractId?: string; results?: ContractResultImage[]; frameHistory?: ContractResultImage[]; restoring?: boolean;
+  } | null>(null);
   const sinceRef = useRef(0);
+  const resultsRequest = useRef(0);
   const statusRef = useRef<Map<string, string>>(new Map());
   const restoredRef = useRef<string | null>(null);
   const detailRef = useRef<ContractDetail | null>(null);
@@ -113,11 +149,15 @@ export function AgentStudio() {
   }, []);
 
   const loadResults = useCallback(async (id: string) => {
+    const request = ++resultsRequest.current;
     try {
       const data = await contractsApi.results(id);
-      if (activeIdRef.current === id) setResults(data);
+      if (activeIdRef.current === id && resultsRequest.current === request) {
+        setResults(data);
+        setResultsFailed(false);
+      }
     } catch {
-      // 结果读取失败不影响查看契约。
+      if (activeIdRef.current === id && resultsRequest.current === request) setResultsFailed(true);
     }
   }, []);
 
@@ -134,6 +174,8 @@ export function AgentStudio() {
     }
     setSelected(new Set());
     setResults(null);
+    setResultsFailed(false);
+    setDetail(null);
     if (activeId) {
       restoredRef.current = null;
       void loadDetail(activeId).then((data) => {
@@ -153,7 +195,56 @@ export function AgentStudio() {
     if (!detail.parse_error) setDraft(draftFromContract(detail));
   }, [detail, requestSourceId]);
 
+  useEffect(() => {
+    function followLink() {
+      const link = frameTarget();
+      if (link) {
+        setActiveId(link.contract);
+        setBoard(link.view === "board");
+        setContractFocus(link.view === "contract" ? link.frame : null);
+        setBoardFocus(link.view === "board" ? link.frame : null);
+        if (link.view === "board") {
+          setFocusMode(true);
+          setBoardFilters(DEFAULT_BOARD_FILTERS);
+        }
+      } else if (window.location.hash === "#/agent") {
+        setBoard(false);
+        setBoardFocus(null);
+      }
+    }
+    window.addEventListener("hashchange", followLink);
+    return () => window.removeEventListener("hashchange", followLink);
+  }, []);
+
+  useLayoutEffect(() => {
+    if (board || !contractFocus || detail?.id !== activeId) return;
+    const card = document.getElementById(`frame-${contractFocus}`);
+    if (card) {
+      card.scrollIntoView?.({ block: "start" });
+      if (!window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
+        card.animate?.([{ boxShadow: "inset 3px 0 var(--accent)" }, { boxShadow: "inset 3px 0 transparent" }], 1200);
+      }
+      setContractFocus(null);
+    }
+  }, [activeId, board, contractFocus, detail]);
+
+  function openBoard(frame = "") {
+    if (!detail) return;
+    window.location.hash = frameHash(detail.id, "board", frame);
+    setBoard(true);
+    setBoardFocus(frame || null);
+  }
+
+  function showContractFrame(frame = "") {
+    if (!detail) return;
+    const hash = frameHash(detail.id, "contract", frame);
+    if (window.location.hash !== hash) window.history.pushState(null, "", hash);
+    setContractFocus(frame || null);
+    setBoard(false);
+  }
+
   function openContract(id: string) {
+    if (frameTarget()) window.history.pushState(null, "", frameHash(id, "contract"));
     setRequestSourceId(id);
     setActiveId(id);
   }
@@ -209,12 +300,12 @@ export function AgentStudio() {
   }, [activeId, loadResults]);
 
   async function createContract() {
-    if (!draft.actionGroup) return;
+    if (!draft.characters.length) return;
     setCreating(true);
     setError("");
     try {
       const created = await contractsApi.create({
-        action_group: draft.actionGroup.ref,
+        action_group: draft.actionGroup?.ref ?? null,
         characters: draft.characters.map((item) => item.ref),
         clothing: draft.clothing?.ref ?? null,
         background: draft.background?.ref ?? null,
@@ -223,6 +314,7 @@ export function AgentStudio() {
         options: { keep_order: draft.keepOrder, allow_new_frames: draft.allowNewFrames, max_new_frames: draft.maxNewFrames },
       });
       await loadList();
+      if (frameTarget()) window.history.pushState(null, "", frameHash(created.id, "contract"));
       setActiveId(created.id);
       setDetail(created);
       await showPrompt(created.id, "tools");
@@ -254,29 +346,82 @@ export function AgentStudio() {
     }
   }
 
+  function openImport() {
+    if (!detail) { setError("请先打开要导入的契约。"); return; }
+    setImportBase({ id: detail.id, hash: detail.file.hash });
+    setPreview(null);
+    setImportError("");
+  }
+
+  useEffect(() => {
+    if (!importBase || !importText.trim()) return;
+    let active = true;
+    const timer = window.setTimeout(async () => {
+      try {
+        const data = await contractsApi.previewImport(importBase.id, importText, importBase.hash);
+        if (active) setPreview({ text: importText, hash: importBase.hash, changes: data.changes });
+      } catch (err) {
+        if (active) {
+          setImportError(errorMessage(err));
+          if (err instanceof ApiClientError && err.status === 409) void loadDetail(importBase.id);
+        }
+      }
+    }, 300);
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [importBase, importText, loadDetail]);
+
   async function submitImport() {
-    if (!detail) return;
+    if (!importBase || !preview || preview.text !== importText || preview.hash !== importBase.hash || importSaving) return;
+    setImportSaving(true);
     try {
-      const data = await contractsApi.importFrames(detail.id, importText, detail.file.hash);
+      const data = await contractsApi.importFrames(importBase.id, importText, importBase.hash);
       setDetail(data);
       setSelected(new Set(data.frames.map((frame) => frame.id)));
-      setImportOpen(false);
+      setImportBase(null);
       setImportText("");
       setNotice(`已导入 ${data.frames.length} 帧并写回契约文件`);
       await loadList();
     } catch (err) {
-      setError(errorMessage(err));
+      setImportError(errorMessage(err));
+      if (err instanceof ApiClientError && err.status === 409) void loadDetail(importBase.id);
+    } finally {
+      setImportSaving(false);
     }
   }
 
-  async function saveFrame(frameId: string, prompts: Record<string, string>): Promise<boolean> {
+  async function saveRequirements() {
+    if (!requirementsEdit || requirementsEdit.id !== activeId || savingRequirements) return;
+    const { id, hash, text } = requirementsEdit;
+    setSavingRequirements(true);
+    setError("");
+    try {
+      const data = await contractsApi.saveRequirements(id, text, hash);
+      if (activeIdRef.current === id) {
+        setDetail(data);
+        setFileChanged(false);
+        setNotice("已保存定制要求，请检查计划和帧是否需要同步更新。");
+      }
+      setRequirementsEdit((current) => current?.id === id ? null : current);
+    } catch (err) {
+      if (err instanceof ApiClientError && err.status === 409) await loadDetail(id);
+      if (activeIdRef.current === id) setError(errorMessage(err));
+    } finally {
+      setSavingRequirements(false);
+    }
+  }
+
+  async function saveFrame(frameId: string, prompts: Record<string, string>, hash: string): Promise<boolean> {
     if (!detail) return false;
     setSaving(true);
     try {
-      setDetail(await contractsApi.saveFrame(detail.id, frameId, prompts, detail.file.hash));
+      const updated = await contractsApi.saveFrame(detail.id, frameId, prompts, hash);
+      if (activeIdRef.current !== detail.id) return false;
+      setDetail(updated);
       setFileChanged(false);
-      return true;
+      await loadResults(detail.id);
+      return activeIdRef.current === detail.id;
     } catch (err) {
+      if (err instanceof ApiClientError && err.status === 409) await loadDetail(detail.id);
       setError(errorMessage(err));
       return false;
     } finally {
@@ -296,6 +441,9 @@ export function AgentStudio() {
 
   function openFrameImages(frame: ContractFrame, images: ContractResultImage[], index: number) {
     setOpenImages({
+      contractId: detail?.id,
+      results: images,
+      frameHistory: results?.id === detail?.id ? results?.frames[frame.id] ?? images : images,
       items: images.map((image) => ({
         path: image.path,
         label: `${frame.id} · ${image.artist ?? ""}${image.seed !== undefined && image.seed !== null ? ` · seed ${image.seed}` : ""}`,
@@ -323,23 +471,29 @@ export function AgentStudio() {
   const coverage = detail?.coverage;
   const contractIssues = issuesByFrame.get("") ?? [];
 
-  const showBoard = board && detail !== null && !detail.parse_error;
+  const showBoard = board && detail?.id === activeId && detail !== null && !detail.parse_error;
+  const imageResults = detail?.id === activeId && openImages?.contractId === activeId ? openImages?.results : undefined;
+  const restoreImage = openImages?.restoring ? imageResults?.[openImages.index] : undefined;
+  const restoreFrame = restoreImage && detail?.frames?.find(frame => frame.id === restoreImage.frame_id);
 
   return (
-    <main className={showBoard ? "studio-grid agent-studio is-board" : "studio-grid agent-studio"}>
+    <main ref={studioRef} className={showBoard ? `studio-grid agent-studio is-board${focusMode ? " is-focused" : ""}` : "studio-grid agent-studio"}>
       {showBoard && detail ? (
         <ContractStoryboard
           detail={detail}
           filters={boardFilters}
           focusFrame={boardFocus}
-          onBack={() => setBoard(false)}
+          focusMode={focusMode}
+          onToggleFocus={() => setFocusMode(!focusMode)}
+          onBack={showContractFrame}
           onFiltersChange={setBoardFilters}
           onFocusHandled={handleBoardFocus}
-          onGenerate={setPendingFrame}
+          onGenerate={(id) => { setFocusMode(false); setPendingFrame(id); }}
           onOpenImage={openFrameImages}
           onTileSizeChange={setTileSize}
           onTogglePick={(image) => void togglePick(image)}
-          results={results}
+          resultMessage={resultMessage}
+          results={results?.id === detail.id ? results : null}
           tileSize={tileSize}
         />
       ) : (
@@ -352,12 +506,15 @@ export function AgentStudio() {
         formats={formats}
         onChange={setDraft}
         onCreate={() => void createContract()}
-        onImportNew={() => setImportOpen(true)}
+        onImportNew={openImport}
         onOpen={openContract}
         onRefresh={(pull) => void refreshList(pull)}
       />
 
       <section aria-label="契约查看" className="panel ct-middle">
+        {detail && !detail.parse_error && detail.frames.length > 0 && (
+          <FrameNavigator key={detail.id} frames={detail.frames} view="contract" onJump={showContractFrame} />
+        )}
         {finished ? (
           <div className="ct-banner ct-banner-ok">
             Agent 已完成：{finished.title || finished.id}
@@ -381,7 +538,7 @@ export function AgentStudio() {
         {!detail ? (
           <div className="ct-empty">
             <FileText size={28} />
-            <p>在左侧选角色和动作组、写定制要求后「新建并生成要求」，把要求 prompt 复制给外部 agent；或打开一份历史契约。</p>
+            <p>在左侧选角色（动作组可选，留空为自由 / 跨组编排）、写定制要求后「新建并生成要求」，把要求 prompt 复制给外部 agent；或打开一份历史契约。</p>
           </div>
         ) : detail.parse_error ? (
           <div className="ct-empty">
@@ -401,12 +558,22 @@ export function AgentStudio() {
                     <button
                       className="ct-coverage"
                       onClick={() => setDrawerOpen(true)}
-                      title="动作组成员数 · 新增帧 · 未使用成员；点击打开动作组参考"
+                      title="动作组成员数 · 跨组借用 · 新增帧 · 未使用成员；点击打开动作组参考"
                       type="button"
                     >
                       动作组 {coverage.total}
+                      {coverage.external_frames?.length ? <b className="ct-plus">跨组 {coverage.external_frames.length}</b> : null}
                       {coverage.custom_frames.length ? <b className="ct-plus">+{coverage.custom_frames.length}</b> : null}
                       {coverage.missing.length ? <b className="ct-minus">−{coverage.missing.length}</b> : null}
+                    </button>
+                  ) : Object.keys(detail.sources.references).length ? (
+                    <button
+                      className="ct-coverage"
+                      onClick={() => setDrawerOpen(true)}
+                      title="无主动作组；点击查看本契约引用的动作节点"
+                      type="button"
+                    >
+                      引用动作 {Object.keys(detail.sources.references).length}
                     </button>
                   ) : null}
                   <span className={detail.issue_counts.error ? "ct-pill ct-pill-err" : "ct-pill ct-pill-ok"}>
@@ -416,10 +583,10 @@ export function AgentStudio() {
                 <small className="mono ct-wrap" title={detail.file.path}>{detail.id}</small>
               </div>
               <div className="ct-row ct-head-actions">
-                <button className="btn-sm" onClick={() => setBoard(true)} title="每帧一行，看整组的全部出图结果" type="button"><LayoutGrid size={13} /> 结果故事板</button>
+                <button className="btn-sm" onClick={() => openBoard()} title="每帧一行，看整组的全部出图结果" type="button"><LayoutGrid size={13} /> 结果故事板</button>
                 <button className="btn-sm" onClick={() => void showPrompt(detail.id, "tools")} type="button"><ClipboardCopy size={13} /> 工具版 prompt</button>
                 <button className="btn-sm" onClick={() => void showPrompt(detail.id, "standalone")} type="button"><ClipboardCopy size={13} /> 自包含版 prompt</button>
-                <button className="btn-sm" onClick={() => setImportOpen(true)} type="button"><Download size={13} /> 导入</button>
+                <button className="btn-sm" onClick={openImport} type="button"><Download size={13} /> 导入</button>
                 <button
                   className="btn-sm"
                   onClick={(event) => void (event.shiftKey ? refreshList(true) : loadDetail(detail.id))}
@@ -442,7 +609,32 @@ export function AgentStudio() {
                 来源已更新：{detail.stale.map((item) => item.ref).join("、")}。标记和 diff 用的是节点的当前内容。
               </div>
             ) : null}
-            {detail.request.requirements ? <blockquote className="ct-requirements">{detail.request.requirements}</blockquote> : null}
+            <section className="ct-requirements-editor" aria-label="定制要求">
+              {requirementsEdit?.id === detail.id ? (
+                <>
+                  <textarea aria-label="当前契约的定制要求" className="ct-requirements-input" disabled={savingRequirements} rows={4}
+                    value={requirementsEdit.text}
+                    onChange={(event) => setRequirementsEdit({ ...requirementsEdit, text: event.target.value })} />
+                  <EditDiff label="本次修改 · 定制要求" before={requirementsEdit.original} after={requirementsEdit.text} />
+                  {detail.file.hash !== requirementsEdit.hash && <button onClick={() => setRequirementsEdit({
+                    ...requirementsEdit, hash: detail.file.hash, original: detail.request.requirements,
+                  })} type="button">保留草稿，与磁盘最新版对照</button>}
+                  <div className="ct-row">
+                    <ContractSaveButton className="primary" title="确认保存定制要求"
+                      changes={[{ label: "定制要求", before: requirementsEdit.original, after: requirementsEdit.text }]}
+                      disabled={savingRequirements || saving || detail.file.hash !== requirementsEdit.hash} onSave={saveRequirements}>保存定制要求</ContractSaveButton>
+                    <button disabled={savingRequirements} onClick={() => setRequirementsEdit(null)} type="button">取消</button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  {detail.request.requirements ? <blockquote className="ct-requirements">{detail.request.requirements}</blockquote> : null}
+                  <button disabled={savingRequirements} onClick={() => setRequirementsEdit({ id: detail.id, hash: detail.file.hash, original: detail.request.requirements, text: detail.request.requirements })} type="button">
+                    {detail.request.requirements ? "编辑定制要求" : "添加定制要求"}
+                  </button>
+                </>
+              )}
+            </section>
             {detail.preamble ? (
               <details className="ct-plan">
                 <summary>计划区</summary>
@@ -501,19 +693,18 @@ export function AgentStudio() {
                     key={frame.id}
                     onGenerate={() => setPendingFrame(frame.id)}
                     onOpenImage={(images, index) => openFrameImages(frame, images, index)}
-                    onSave={(prompts) => saveFrame(frame.id, prompts)}
+                    fileHash={detail.file.hash}
+                    onSave={(prompts, hash) => saveFrame(frame.id, prompts, hash)}
                     onTogglePick={(image) => void togglePick(image)}
-                    onViewAll={() => {
-                      setBoardFocus(frame.id);
-                      setBoard(true);
-                    }}
+                    onViewAll={() => openBoard(frame.id)}
                     onToggleSelect={() => setSelected((current) => {
                       const next = new Set(current);
                       if (next.has(frame.id)) next.delete(frame.id);
                       else next.add(frame.id);
                       return next;
                     })}
-                    results={results?.frames[frame.id] ?? []}
+                    resultMessage={resultMessage}
+                    results={results?.id === detail.id ? results.frames[frame.id] ?? [] : []}
                     saving={saving}
                     selected={selected.has(frame.id)}
                     showDiff={showDiff}
@@ -579,24 +770,58 @@ export function AgentStudio() {
         </div>
       ) : null}
 
-      {importOpen ? (
+      {importBase ? (
         <div aria-label="导入帧内容" aria-modal="true" className="ct-modal" role="dialog">
           <div className="ct-modal-card">
             <header className="panel-title">
               <h2>导入帧内容</h2>
-              <button aria-label="关闭" className="icon-button" onClick={() => setImportOpen(false)} type="button"><X size={16} /></button>
+              <button aria-label="关闭" className="icon-button" onClick={() => setImportBase(null)} type="button"><X size={16} /></button>
             </header>
             <p className="muted">粘贴外部 agent 输出的契约正文（计划区 + 帧，也兼容仅帧内容；包在 Markdown 代码块里也可以）。携带计划时一并替换，仅帧内容会保留已有计划。复核报告和裁决请单独保存，不要粘贴在正文中。导入会校验并标记 done，不代表已完成子 Agent 复核。</p>
-            <textarea className="ct-modal-text" onChange={(event) => setImportText(event.target.value)} placeholder="## f01 标题&#10;source: …" value={importText} />
+            <textarea disabled={importSaving} className="ct-modal-text" onChange={(event) => { setImportText(event.target.value); setPreview(null); setImportError(""); }} placeholder="## f01 标题&#10;source: …" value={importText} />
+            {importError && <p role="alert">{importError}</p>}
+            {detail && detail.file.hash !== importBase.hash && <button type="button" onClick={openImport}>保留草稿，与磁盘最新版对照</button>}
+            {preview?.text === importText && preview.hash === importBase.hash && <div className="ct-import-changes">
+              {preview.changes.length === 0 && "内容一致"}
+              {preview.changes.map(change => <details key={change.label}><summary>
+                {change.before ? change.after ? "修改" : "移除" : "新增"} · {change.label}
+              </summary><EditDiff {...change} /></details>)}
+            </div>}
             <div className="ct-row">
-              <button className="primary" disabled={!importText.trim() || !detail} onClick={() => void submitImport()} type="button">导入并校验</button>
-              <button onClick={() => setImportOpen(false)} type="button">取消</button>
+              <ContractSaveButton className="primary" title="确认导入契约" changes={preview?.changes ?? []}
+                disabled={importSaving || preview?.text !== importText || preview?.hash !== detail?.file.hash || !!importError} onSave={submitImport}>导入并校验</ContractSaveButton>
+              <button onClick={() => setImportBase(null)} type="button">取消</button>
             </div>
           </div>
         </div>
       ) : null}
 
-      {openImages ? <ImageDetailDialog initialIndex={openImages.index} items={openImages.items} onClose={() => setOpenImages(null)} /> : null}
+      {openImages && restoreImage && restoreFrame && detail ? <RestoreImagePrompts
+        contractId={detail.id} frame={restoreFrame} sources={detail.sources} profile={detail.profile} fileHash={detail.file.hash}
+        image={restoreImage} saveError={error}
+        onBack={() => setOpenImages({ ...openImages, restoring: false })}
+        onSave={async (prompts, hash) => {
+          setError("");
+          if (!await saveFrame(restoreFrame.id, prompts, hash)) return;
+          setOpenImages(null);
+          setNotice(`已回退 ${restoreFrame.id} 的提示词`);
+        }}
+      /> : openImages ? <ImageDetailDialog initialIndex={openImages.index} items={openImages.items} onClose={() => setOpenImages(null)}
+        renderImageDetails={index => {
+          const image = imageResults?.[index];
+          const frame = image && detail?.frames.find(f => f.id === image.frame_id);
+          if (!image || !frame || !detail || !openImages.frameHistory) return null;
+          return <ImageVersionDiff key={JSON.stringify([detail.id, image.run, image.path, image.prompt_hash])}
+            detail={detail} frame={frame} image={image} history={openImages.frameHistory} />;
+        }}
+        renderImageAction={index => {
+          const image = imageResults?.[index];
+          if (!image || image.current) return null;
+          return <button type="button" className="btn-sm" disabled={!image.prompt_hash}
+            title={image.prompt_hash ? "预览此图与当前帧的提示词差异" : "此图缺少提示词版本记录"}
+            onClick={() => { setError(""); setOpenImages({ ...openImages, index, restoring: true }); }}>回退到此图提示词</button>;
+        }}
+      /> : null}
     </main>
   );
 }

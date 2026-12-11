@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 from collections.abc import Callable
+from concurrent.futures import CancelledError
 from contextlib import contextmanager
 import hashlib
 import io
@@ -21,6 +22,7 @@ import zlib
 from PIL import Image
 
 from tags_machine_core.backends import ensure_backend_can_execute
+from tags_machine_core.cancellation import cancellable_lock
 from tags_machine_core.clients import (
     ComfyUIClient,
     ComfyUIGenerationResult,
@@ -33,7 +35,7 @@ from tags_machine_core.clients import (
     sanitize_proxy_env,
 )
 from tags_machine_core.config import AppConfig, ResolvedComfyUITarget
-from tags_machine_core.contracts import GeneratedImage, GenerationResult, RenderRequest
+from tags_machine_core.contracts import FixedRetryPolicy, GeneratedImage, GenerationResult, RenderRequest
 from tags_machine_core.error_classification import (
     extract_retry_after_seconds,
     is_rate_limit_error,
@@ -515,6 +517,9 @@ def execute_novelai_generation(
     output_dir: str | Path | None,
     image_format: str,
     retry_sample: Callable[[Exception], bool] | None = None,
+    retry_policy: FixedRetryPolicy | None = None,
+    cancel_event: threading.Event | None = None,
+    on_progress: ProgressCallback | None = None,
 ) -> GenerationResult:
     sanitize_proxy_env()
     access_token = config.novelai.access_token or os.environ.get(config.novelai.access_token_env)
@@ -525,65 +530,90 @@ def execute_novelai_generation(
             "For local runs, copy configs/local.example.yaml to configs/local.yaml "
             "and set novelai.access_token there, or set the environment variable."
         )
-    client = _novelai_executor_client(config, access_token)
+    client = _novelai_executor_client(config, access_token, single_attempt=retry_policy is not None)
     output_path = Path(output_dir or config.runtime.output_dir)
     request = _hydrate_reference_images(
         request,
         design_root=getattr(getattr(config, "legacy", None), "design_root", None),
     )
+    if retry_policy is not None:
+        # Raw API callers may omit the seed. Resolve it once before splitting or retrying.
+        seed = request.params.get("seed")
+        if seed is None:
+            seed = request.seed
+        if seed is None or int(seed) < 0:
+            seed = random.randrange(2**32 - _request_n_samples(request) + 1)
+        request = request.model_copy(update={"seed": int(seed), "params": {**request.params, "seed": int(seed)}})
     requests = split_novelai_samples(request)
+
+    def generate_sample(sample: RenderRequest, index: int):
+        if retry_policy is not None:
+            # Invalid local payloads fail before starting the network retry loop.
+            client.build_payload(sample)
+        attempt = 1
+        while True:
+            try:
+                return _generate_novelai_images(
+                    client, sample, request_interval=config.novelai.request_interval,
+                    fixed_retry=attempt > 1, validate_images=retry_policy is not None, cancel_event=cancel_event,
+                )
+            except CancelledError:
+                raise
+            except Exception as exc:
+                if retry_policy is None:
+                    # Legacy batch runner owns retries only for split requests.
+                    if len(requests) == 1 or retry_sample is None or not retry_sample(exc):
+                        raise
+                    continue
+                if retry_policy.max_attempts is not None and attempt >= retry_policy.max_attempts:
+                    raise
+                delay = retry_policy.interval_seconds
+                deadline = time.monotonic() + delay
+                if on_progress:
+                    on_progress("retry_wait", {
+                        "phase": "retry_wait", "attempt": attempt, "sample_index": index,
+                        "last_error": str(exc), "next_retry_at": time.time() + delay,
+                    })
+            _wait_novelai_delay(max(0.0, deadline - time.monotonic()), cancel_event)
+            attempt += 1
+            if on_progress:
+                on_progress("retry_attempt", {"phase": "retry_attempt", "attempt": attempt, "sample_index": index})
+
     logger.info(
         "execute_novelai_generation start model=%s split_requests=%s output_dir=%s",
         request.model,
         len(requests),
         output_path,
     )
-    if len(requests) == 1:
-        effective_request = requests[0]
-        raw_images, timing = _generate_novelai_images(
-            client,
-            effective_request,
-            request_interval=config.novelai.request_interval,
-        )
-        images = save_generated_images(
-            raw_images,
-            output_dir=output_path,
-            request=effective_request,
-            default_format=image_format,
-            timing=timing,
-        )
-        png_info = collect_png_info(images)
-        _attach_gateway_retry_records(png_info, client)
-        return GenerationResult(
-            backend="novelai",
-            images=images,
-            request_body=client.build_payload(effective_request),
-            png_info=png_info,
-            cache_hit=False,
-        )
-
     images: list[GeneratedImage] = []
     png_records: list[dict[str, Any]] = []
     request_bodies: list[dict[str, Any]] = []
     gateway_records: list[dict[str, Any]] = []
     for index, split_request in enumerate(requests):
-        # 由批次决定是否重试，同一张沿用原请求和种子。
-        while True:
+        raw_images, timing = generate_sample(split_request, index)
+        try:
+            generated = save_generated_images(
+                raw_images, output_dir=output_path, request=split_request,
+                default_format=image_format, timing=timing,
+            )
+        except OSError as exc:
+            if retry_policy is None:
+                raise
             try:
-                raw_images, timing = _generate_novelai_images(
-                    client, split_request, request_interval=config.novelai.request_interval,
-                )
-                break
-            except Exception as exc:
-                if retry_sample is None or not retry_sample(exc):
-                    raise
-        generated = save_generated_images(
-            raw_images,
-            output_dir=output_path,
-            request=split_request,
-            default_format=image_format,
-            timing=timing,
-        )
+                recovery = Path(tempfile.mkdtemp(prefix="novelai-recovery-"))
+                for number, image in enumerate(raw_images, start=1):
+                    suffix = Path(image.filename).suffix or ".img"
+                    (recovery / f"image-{number}{suffix}").write_bytes(image.content)
+            except OSError as recovery_error:
+                raise OSError(f"{exc}；临时目录保存原图也失败：{recovery_error}") from exc
+            raise OSError(f"{exc}；原图已保存在 {recovery}") from exc
+        png_info = collect_png_info(generated)
+        if len(requests) == 1:
+            _attach_gateway_retry_records(png_info, client)
+            return GenerationResult(
+                backend="novelai", images=generated, request_body=client.build_payload(split_request),
+                png_info=png_info, cache_hit=False,
+            )
         images.extend(
             image.model_copy(
                 update={
@@ -596,7 +626,6 @@ def execute_novelai_generation(
             for image in generated
         )
         request_bodies.append(client.build_payload(split_request))
-        png_info = collect_png_info(generated)
         _attach_gateway_retry_records(png_info, client, split_request_index=index)
         for record in png_info.get("images", []):
             if isinstance(record, dict):
@@ -624,13 +653,13 @@ def execute_novelai_generation(
     )
 
 
-def _novelai_executor_client(config: AppConfig, access_token: str):
+def _novelai_executor_client(config: AppConfig, access_token: str, *, single_attempt: bool = False):
     executor = str(config.generation.executor or "core_novelai_client")
     kwargs = {
         "access_token": access_token,
         "base_url": config.novelai.base_url,
         "timeout": config.novelai.timeout,
-        "retry": config.novelai.retry,
+        "retry": 1 if single_attempt else config.novelai.retry,
         "retry_interval": config.novelai.retry_interval,
     }
     if executor == "core_novelai_client":
@@ -912,17 +941,26 @@ def _generate_novelai_images(
     request: RenderRequest,
     *,
     request_interval: float,
+    fixed_retry: bool = False,
+    validate_images: bool = False,
+    cancel_event: threading.Event | None = None,
 ):
     """返回图片和耗时；耗时从发出请求算起，严格在单张完成后执行人类反应级别的安全防风控冷却。"""
     global _last_novelai_request_completed_at, _novelai_cooldown_until, _consecutive_novelai_429
     slot_key = _novelai_token_slot_key(client)
-    with _novelai_request_lock, _cross_process_novelai_slot_lock(slot_key) as state_path:
-        shared = _read_shared_novelai_state(state_path)
-        _wait_for_novelai_request_slot(request_interval, shared_state=shared)
+    with _wait_for_novelai_request_slot(
+        request_interval, fixed_retry, cancel_event, slot_key=slot_key,
+    ) as (state_path, shared):
         started_at = time.monotonic()
         raised_exc: Exception | None = None
         try:
             images = client.generate_images(request)
+            if validate_images:
+                if not images:
+                    raise ValueError("NovelAI returned no images")
+                for image in images:
+                    with Image.open(io.BytesIO(image.content)) as decoded:
+                        decoded.load()
         except Exception as exc:
             raised_exc = exc
             raise
@@ -945,8 +983,11 @@ def _generate_novelai_images(
 
             if raised_exc is None:
                 _consecutive_novelai_429 = 0
-                _novelai_cooldown_until = 0.0
-                next_cooldown_wall = 0.0
+                # A fixed retry may succeed inside a cooldown still owed by ordinary jobs.
+                if _novelai_cooldown_until <= completed_at:
+                    _novelai_cooldown_until = 0.0
+                if next_cooldown_wall <= completed_wall:
+                    next_cooldown_wall = 0.0
             elif is_rate_limit_error(raised_exc):
                 _consecutive_novelai_429 = effective_consec_429 + 1
                 base_penalty = NOVELAI_429_COOLDOWN_STEPS[
@@ -1011,12 +1052,21 @@ def _comfyui_timing(started_at: float, generated: ComfyUIGenerationResult) -> di
     return timing
 
 
-def _wait_for_novelai_request_slot(
+def _wait_novelai_delay(seconds: float, cancel_event: threading.Event | None) -> None:
+    # Event.wait and OS sleep both bound their maximum timeout.
+    while seconds > 0:
+        step = min(seconds, 86400.0)
+        if cancel_event is None:
+            time.sleep(step)
+        elif cancel_event.wait(step):
+            raise CancelledError()
+        seconds -= step
+
+
+def _compute_novelai_slot_delay(
     request_interval: float,
-    *,
-    shared_state: dict[str, Any] | None = None,
-) -> None:
-    """严格基于【上一张图完成返回的时间戳】进行冷却限速（同时覆盖跨进程共享状态），绝不因网络耗时吞噬间隔导致毫秒级连击！"""
+    shared_state: dict[str, Any] | None,
+) -> tuple[float, tuple[float, float, float, float]]:
     from_other_process = bool(
         shared_state and shared_state.get("writer_instance") != _PROCESS_INSTANCE_ID
     )
@@ -1041,7 +1091,6 @@ def _wait_for_novelai_request_slot(
     shared_wait = 0.0
     if shared_last_wall > 0.0 or shared_cooldown_wall > 0.0:
         now_wall = time.time()
-        # 防止极端时钟跳变导致超长睡眠
         if shared_last_wall > now_wall + 5.0:
             shared_last_wall = now_wall
         if shared_cooldown_wall > now_wall + NOVELAI_429_COOLDOWN_MAX + 30.0:
@@ -1055,13 +1104,36 @@ def _wait_for_novelai_request_slot(
         if shared_ready > 0.0:
             shared_wait = max(0.0, shared_ready - now_wall)
 
-    remaining_wait = max(in_proc_wait, shared_wait)
-    if remaining_wait > 0:
+    marker = (_last_novelai_request_completed_at, shared_last_wall, _novelai_cooldown_until, shared_cooldown_wall)
+    return max(in_proc_wait, shared_wait), marker
+
+
+@contextmanager
+def _wait_for_novelai_request_slot(
+    request_interval: float,
+    fixed_retry: bool,
+    cancel_event: threading.Event | None,
+    *,
+    slot_key: str = "default",
+):
+    """Hold the shared lock only during dispatch. Recheck pacing if a peer sent while we waited."""
+    prev_marker = None
+    while True:
+        with cancellable_lock(_novelai_request_lock, cancel_event), _cross_process_novelai_slot_lock(slot_key) as state_path:
+            shared = _read_shared_novelai_state(state_path)
+            if fixed_retry:
+                yield state_path, shared
+                return
+            delay, marker = _compute_novelai_slot_delay(request_interval, shared)
+            if delay <= 0 or marker == prev_marker:
+                yield state_path, shared
+                return
+            prev_marker = marker
         logger.info(
             "NovelAI safe throttle: cooling down for %.2fs after previous generation completed...",
-            remaining_wait,
+            delay,
         )
-        time.sleep(remaining_wait)
+        _wait_novelai_delay(delay, cancel_event)
 
 
 def split_novelai_samples(request: RenderRequest) -> list[RenderRequest]:
@@ -1139,7 +1211,11 @@ def execute_render_request(
     comfyui_target: str | None = None,
     on_progress: ProgressCallback | None = None,
     retry_sample: Callable[[Exception], bool] | None = None,
+    retry_policy: FixedRetryPolicy | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> GenerationResult:
+    if retry_policy is not None:
+        retry_policy.check_backend(request.backend)
     ensure_backend_can_execute(
         request.backend,
         allow_experimental_backend=allow_experimental_backend,
@@ -1149,12 +1225,17 @@ def execute_render_request(
     logger.info("execute_render_request backend=%s model=%s", request.backend, request.model)
 
     if request.backend == "novelai":
+        retry_options = (
+            {"retry_policy": retry_policy, "cancel_event": cancel_event, "on_progress": on_progress}
+            if retry_policy is not None else {}
+        )
         return execute_novelai_generation(
             config,
             request,
             output_dir=output_dir,
             image_format=image_format,
             retry_sample=retry_sample,
+            **retry_options,
         )
     if request.backend == "comfyui":
         return execute_comfyui_generation(

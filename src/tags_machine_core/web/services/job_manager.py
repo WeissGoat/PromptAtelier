@@ -7,6 +7,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Collection
+from concurrent.futures import CancelledError
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -35,6 +36,7 @@ class JobRecord:
     events: list[dict[str, Any]] = field(default_factory=list)
     # 提交时的原始请求，用于"继续剩余项"；单独存文件，不随轮询返回。
     request: Any = None
+    cancel_event: threading.Event = field(default_factory=threading.Event, repr=False, compare=False)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -70,7 +72,11 @@ class JobContext:
 
     @property
     def cancel_requested(self) -> bool:
-        return self.manager.get(self.job_id).status == "cancelling"
+        return self.cancel_event.is_set()
+
+    @property
+    def cancel_event(self) -> threading.Event:
+        return self.manager.get(self.job_id).cancel_event
 
     def emit(self, event_type: str, payload: dict[str, Any]) -> None:
         self.manager.emit(self.job_id, event_type, payload)
@@ -119,6 +125,7 @@ class JobManager:
             job = self.get(job_id)
             if job.status not in TERMINAL_STATUSES:
                 raise ValueError(f"job {job_id} is still {job.status}")
+            job.cancel_event.clear()
             self._update(job_id, status="queued", error=None)
         self._start(job_id, worker)
         return self.get(job_id)
@@ -137,15 +144,20 @@ class JobManager:
         thread.start()
 
     def _run(self, job_id: str, worker: Callable[[JobContext], Any]) -> None:
-        if self.get(job_id).status != "cancelling":
-            self._update(job_id, status="running")
+        with self._lock:
+            if self.get(job_id).status != "cancelling":
+                self._update(job_id, status="running")
         self.emit(job_id, "started", {})
         try:
             result = worker(JobContext(self, job_id))
-            current = self.get(job_id)
-            final_status: JobStatus = "cancelled" if current.status == "cancelling" else "succeeded"
-            self._update(job_id, status=final_status, result=result)
+            with self._lock:
+                current = self.get(job_id)
+                final_status: JobStatus = "cancelled" if current.status == "cancelling" else "succeeded"
+                self._update(job_id, status=final_status, result=result)
             self.emit(job_id, final_status, {})
+        except CancelledError:
+            self._update(job_id, status="cancelled")
+            self.emit(job_id, "cancelled", {})
         except Exception as exc:
             self._update(job_id, status="failed", error=str(exc))
             self.emit(job_id, "failed", {"error": str(exc)})
@@ -164,9 +176,13 @@ class JobManager:
         return jobs[:limit]
 
     def cancel(self, job_id: str) -> JobRecord:
-        self._update(job_id, status="cancelling")
-        self.emit(job_id, "cancelling", {})
-        return self.get(job_id)
+        with self._lock:
+            job = self.get(job_id)
+            if job.status not in TERMINAL_STATUSES:
+                job.cancel_event.set()
+                self._update(job_id, status="cancelling")
+                self.emit(job_id, "cancelling", {})
+            return job
 
     def emit(self, job_id: str, event_type: str, payload: dict[str, Any]) -> None:
         # 事件只在内存里累积，跟着下一次状态 / 结果更新一起写盘，避免进度事件频繁写文件。

@@ -42,7 +42,7 @@ CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uff0
 COUNT_TAG_RE = re.compile(r"^(\d+|6\+)(girl|boy|other)s?$")
 CAST_RE = re.compile(r"(\d+)(girl|boy|other)s?")
 # 动作库里的行内分角色写法 `::character A: … ::`（renderer 的 Auto 模式会拆出来）。
-INLINE_CHARACTER_RE = re.compile(r"::character\s*([A-Za-z0-9_]+)\s*:", re.IGNORECASE)
+INLINE_CHARACTER_RE = re.compile(r"(?<![\d.])::\s*character\s*([A-Za-z0-9_]+)\s*:", re.IGNORECASE)
 # 这些分区多个角色常常共用（同一部作品），不用来判断「词属于哪个角色」。
 SHARED_CHARACTER_SECTIONS = frozenset({"copyright", "role"})
 # 能认出「是这个人」的分区：角色名、发型发色、瞳色、脸和体型；服装、配饰不算（会随帧变化）。
@@ -57,6 +57,7 @@ class ValidationContext:
     action_group: ActionGroup | None = None
     character_ids: list[str] = field(default_factory=list)
     references: dict[str, ActionMember | None] = field(default_factory=dict)
+    external_members: dict[str, ActionMember | None] = field(default_factory=dict)
     conflict_rules: list[dict[str, list[str]]] = field(default_factory=lambda: list(DEFAULT_CONFLICTS))
     # 角色 id → 角色节点的词（归一化后），用来发现写错块的角色词。
     character_tags: dict[str, set[str]] = field(default_factory=dict)
@@ -64,9 +65,13 @@ class ValidationContext:
     identity_tags: dict[str, set[str]] = field(default_factory=dict)
 
     def member_for(self, frame: ParsedFrame) -> ActionMember | None:
-        if self.action_group is None or frame.is_custom:
+        if frame.is_custom or not frame.source:
             return None
-        return self.action_group.find_member(frame.source)
+        if self.action_group is not None:
+            member = self.action_group.find_member(frame.source)
+            if member is not None:
+                return member
+        return self.external_members.get(frame.source)
 
 
 class ContractValidator(Protocol):
@@ -155,15 +160,22 @@ class FrameStructure(_Base):
         if frame.size and frame.size not in SIZE_CHOICES:
             issues.append(self.issue("error", f"size 只能是 {' / '.join(SIZE_CHOICES)}，现在是 {frame.size}", frame))
         declared = set(ctx.character_ids)
+        # 无节点配角由本帧的正向块定义；提交时负向块按同一角色 id 配对。
+        available = declared.copy()
+        if profile.multi_character.supported:
+            available.update(
+                block.character for block in prompt_blocks(frame)
+                if block.character and re.fullmatch(r"c[1-9][0-9]*", block.character) and block.text.strip()
+            )
         for character in frame.characters:
-            if declared and character not in declared:
+            if declared and character not in available:
                 issues.append(self.issue("error", f"characters 中的 {character} 不在契约的角色列表（{', '.join(sorted(declared))}）里", frame))
         for block in frame.blocks:
             if block.character:
                 if not profile.multi_character.supported:
                     issues.append(self.issue("error", f"格式 {profile.id} 不支持分角色提示词（```{block.key}）", frame, block=block.key))
-                elif declared and block.character not in declared:
-                    issues.append(self.issue("error", f"```{block.key} 的角色 {block.character} 不在契约的角色列表里", frame, block=block.key))
+                elif declared and block.character not in available:
+                    issues.append(self.issue("error", f"```{block.key} 的角色 {block.character} 未在契约中声明；无节点配角需要非空的 ```positive cN 块", frame, block=block.key))
         seen = Counter(block.key for block in frame.blocks)
         for key, count in seen.items():
             if count > 1:
@@ -581,16 +593,21 @@ class SourceExists(_Base):
 
     def validate_frame(self, frame, profile, ctx):
         issues = []
-        if frame.source and not frame.is_custom and ctx.action_group is not None:
-            if ctx.action_group.find_member(frame.source) is None:
+        if frame.source and not frame.is_custom:
+            in_group = ctx.action_group.find_member(frame.source) if ctx.action_group is not None else None
+            in_external = ctx.external_members.get(frame.source)
+            if in_group is None and in_external is None:
+                message = (
+                    f"source「{frame.source}」既不是动作组 {ctx.action_group.name} 的成员，也找不到对应的动作节点"
+                    if ctx.action_group is not None
+                    else f"source「{frame.source}」找不到对应的动作节点"
+                )
                 issues.append(self.issue(
                     "error",
-                    f"source「{frame.source}」不是动作组 {ctx.action_group.name} 的成员",
+                    message,
                     frame,
-                    fix_hint="写成员 ref（contract context 输出里的 ref），自定义帧写 source: custom",
+                    fix_hint="写主动作组成员 ref / #序号、跨组动作节点 ref（如 new/... 或 st_*/...），纯自定义帧写 source: custom",
                 ))
-        if frame.inspired_by and not frame.is_custom:
-            issues.append(self.issue("info", "inspired_by 只对 source: custom 的帧有意义", frame))
         for ref in frame.inspired_by:
             if ctx.references.get(ref) is None:
                 issues.append(self.issue("warn", f"inspired_by 中的「{ref}」找不到对应的动作节点", frame, tag=ref))
@@ -605,7 +622,7 @@ class Coverage(_Base):
         group = ctx.action_group
         if group is None or not ctx.contract.frames:
             return []
-        report = coverage_report(ctx.contract, group)
+        report = coverage_report(ctx.contract, group, ctx.external_members)
         issues = []
         for member in report["missing"]:
             issues.append(self.issue("warn", f"动作组成员 #{member['index']} {member['title']} 没有被任何帧使用"))
@@ -622,10 +639,15 @@ class Coverage(_Base):
         return issues
 
 
-def coverage_report(contract: ParsedContract, group: ActionGroup) -> dict[str, object]:
+def coverage_report(
+    contract: ParsedContract,
+    group: ActionGroup,
+    external_members: dict[str, ActionMember | None] | None = None,
+) -> dict[str, object]:
     used: dict[str, list[str]] = {}
     frame_member_index: list[int | None] = []
     custom_frames: list[str] = []
+    external_frames: list[str] = []
     for frame in contract.frames:
         if frame.is_custom:
             custom_frames.append(frame.id)
@@ -635,6 +657,8 @@ def coverage_report(contract: ParsedContract, group: ActionGroup) -> dict[str, o
         frame_member_index.append(member.index if member else None)
         if member:
             used.setdefault(member.ref, []).append(frame.id)
+        elif external_members and frame.source and external_members.get(frame.source) is not None:
+            external_frames.append(frame.id)
     missing = [
         {"index": m.index, "ref": m.ref, "title": m.title}
         for m in group.members
@@ -645,6 +669,7 @@ def coverage_report(contract: ParsedContract, group: ActionGroup) -> dict[str, o
         "used": used,
         "missing": missing,
         "custom_frames": custom_frames,
+        "external_frames": external_frames,
         "frame_member_index": frame_member_index,
     }
 

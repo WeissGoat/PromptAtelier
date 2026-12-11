@@ -12,8 +12,8 @@ FRAME_FORMAT_GUIDE = """\
 每帧一个二级标题小节，帧 id 用 f01、f02…，新增帧可用 f02b 这样插在中间：
 
 ## f01 帧标题（简短中文）
-source: <动作组成员 ref>          # 自定义帧写 source: custom
-inspired_by: <参考动作 ref>        # 可选，仅自定义帧；多个用逗号分隔
+source: <动作节点 ref>             # 主组成员 ref / #序号，或跨组动作节点 ref（new/...、st_*/...）；纯自定义帧写 source: custom
+inspired_by: <参考动作 ref>        # 可选，辅助参考动作 ref（主组/跨组/custom 帧均可写）；多个用逗号分隔
 characters: c1                     # 本帧出现的角色
 size: portrait                     # 可选：portrait / landscape / square
 
@@ -28,9 +28,36 @@ size: portrait                     # 可选：portrait / landscape / square
 代码块之外的文字都算本帧备注。"""
 
 
+def authoring_guide() -> str:
+    """主 Agent 首次编写与写词规范（写初稿时按需读取）。"""
+    return Path(__file__).with_name("authoring_guide.md").read_text(encoding="utf-8").strip()
+
+
+def review_guide() -> str:
+    """主 Agent 复核调度与验收规范（派单或验收时按需读取）。"""
+    return Path(__file__).with_name("review_guide.md").read_text(encoding="utf-8").strip()
+
+
+def prompt_reviewer_guide() -> str:
+    """提示词复核子 Agent 专用规范（由 pack-review --kind prompt 自动嵌入材料包）。"""
+    return Path(__file__).with_name("prompt_reviewer_guide.md").read_text(encoding="utf-8").strip()
+
+
+def image_reviewer_guide() -> str:
+    """图片复核子 Agent 专用规范（由 pack-review --kind image 自动嵌入材料包）。"""
+    return Path(__file__).with_name("image_reviewer_guide.md").read_text(encoding="utf-8").strip()
+
+
 def writing_guide() -> str:
-    """与 compose-contract-author Skill 共用一份编写与复核规范。"""
-    return Path(__file__).with_name("writing_guide.md").read_text(encoding="utf-8").strip()
+    """与 compose-contract-author Skill 共用一份编写与复核规范（供自包含模式全文嵌入）。"""
+    return "\n\n".join(
+        [
+            authoring_guide(),
+            review_guide(),
+            prompt_reviewer_guide(),
+            image_reviewer_guide(),
+        ]
+    )
 
 
 def existing_plan(detail: dict[str, Any]) -> list[str]:
@@ -106,8 +133,13 @@ def _request_lines(detail: dict[str, Any]) -> list[str]:
     request = detail["request"]
     nodes = request["nodes"]
     sources = detail["sources"]
+    has_group = bool(nodes.get("action_group"))
     group = sources.get("action_group") or {}
-    lines = [f"- 动作组：{nodes['action_group']['ref'] if nodes.get('action_group') else '（未选）'}（{group.get('member_count', 0)} 个成员）"]
+    lines = [
+        f"- 动作组：{nodes['action_group']['ref']}（{group.get('member_count', 0)} 个成员）"
+        if has_group
+        else "- 动作组：（无主动作组；自由 / 跨组编排模式）"
+    ]
     for key, entry in (nodes.get("characters") or {}).items():
         name = (sources.get("characters") or {}).get(key, {}).get("name") or ""
         lines.append(f"- 角色 {key}：{entry['ref']}" + (f"（{name}）" if name else ""))
@@ -115,15 +147,19 @@ def _request_lines(detail: dict[str, Any]) -> list[str]:
         if nodes.get(role):
             lines.append(f"- {label}：{nodes[role]['ref']}")
     options = request.get("options") or {}
-    lines.append(
-        "- 选项：保持动作组顺序 {keep}；允许新增帧 {allow}（最多 {max} 帧）".format(
-            keep="是" if options.get("keep_order", True) else "否",
-            allow="是" if options.get("allow_new_frames", True) else "否",
-            max=options.get("max_new_frames", 2),
+    if has_group:
+        lines.append(
+            "- 选项：保持动作组顺序 {keep}；允许新增帧 {allow}（最多 {max} 帧）".format(
+                keep="是" if options.get("keep_order", True) else "否",
+                allow="是" if options.get("allow_new_frames", True) else "否",
+                max=options.get("max_new_frames", 2),
+            )
         )
-    )
+    else:
+        lines.append("- 选项：自由 / 跨组编排模式（无主动作组顺序与新增帧上限约束）")
     requirements = (request.get("requirements") or "").strip()
-    lines.append("- 定制要求：" + ("\n" + _quote(requirements) if requirements else "无（按动作组原样逐帧拼接角色）"))
+    empty_req = "无（按动作组原样逐帧拼接角色）" if has_group else "无"
+    lines.append("- 定制要求：" + ("\n" + _quote(requirements) if requirements else empty_req))
     return lines
 
 
@@ -155,25 +191,14 @@ def render_tools_prompt(
             "",
             "## 步骤",
             f"命令都在 PromptAtelier 仓库目录（{project_root}）下执行。",
-            f"1. 先读 Skill：{skill_path}",
-            f"2. `{cli} contract show {contract_id}{config_arg}` 看请求和已写的帧；`{cli} contract context {contract_id} --summary{config_arg}` 先看全组结构（每个成员的分类），"
-            f"再用 `--members 1-20` 分段取提示词（输出很长，不要一次取全部）。已写的帧多时 `contract show --summary` / `--frames f01-f30` 分段看。",
-            f"3. 先提出创作方案，与用户讨论并等待确认。需要新增帧时，用 `{cli} kb search` / `{cli} kb show` 找参考动作（用法见 Skill）。",
-            "4. 确认后落实计划区；写提示词前，按下方规范读完目标格式对应的已有提示词 Skill 及其要求的参考资料，再按帧书写。提示词全部由你拼接。",
-            f"5. `{cli} contract check {contract_id}{config_arg}` 修到没有 error；有状态变化规划时，填写下方「提示词复核派单模板」，交子 Agent 逐帧核实最终提示词、纵向回看整组。主 Agent 退回空泛赞美的报告补查，逐项裁决后再将 `status: pending` 改为 `status: done`。可填 `title` 和 `author`。"
-            " warn 里的 identity_anchor（帧里没有角色身份词）和 frame_novelty（和上一帧几乎相同）要逐条处理。",
-            "6. 需要测试契约或沟通需求时，先询问用户指定画风（用户已指定则沿用），不要自行挑选。",
-            f"   用 `{cli} contract artists --query <搜索词>` 查画风 ref；选少量代表帧先 `{cli} contract generate {contract_id} --artist <用户指定的ref> --frames f01 --dry-run`，",
-            f"   正式改词后，通常按下方修订流程先复核当前版本，再去掉 --dry-run 按授权提交。异步任务用 `{cli} contract job <任务id> --wait` 查结果；讨论例图可用草稿。",
-            "   生图命令连接正在运行的 PromptAtelier 后台（默认 runtime/dev_web.json，也可 --server 或 PROMPTATELIER_URL），使用该后台的配置和契约目录。默认复用相同参数；要新候选时加 --force。",
-            f"7. 出图后用 `{cli} contract review {contract_id} --sheets{config_arg}` 准备材料，填写「图片复核派单模板」，把本轮联系表和原图交给图片复核子 Agent。主 Agent 默认只读报告。有待修问题就据证据改词，重新审词、修补、复核最终版，按授权重出后再交图片复核子 Agent 查验。",
+            f"1. 先读 Skill：{skill_path}；首次编写/写词前再读 `src/tags_machine_core/compose_contracts/authoring_guide.md`（写初稿阶段无需预读复核规范）。",
+            f"2. `{cli} contract show {contract_id}{config_arg}` 看请求和已写的帧；`{cli} contract context {contract_id} --summary{config_arg}` 看角色/素材与主动作组结构，"
+            f"再用 `--members 1-20` 分段取提示词（避免一次取全组被截断）。需要跨组借用其他 `st_*` / `stn_*` 动作组时用 `{cli} contract action-group <组ref> --summary{config_arg}` 与 `--members` 分段查阅。已写的帧多时用 `--summary` / `--frames f01-f30` 分段看。",
+            f"3. 在对话中提出创作方案并等待用户确认（需要跨组单节点或新增帧参考时可用 `{cli} kb search` / `{cli} kb show` 检索；跨组直接采用的动作写入 `source: <动作节点ref>`，纯原创或融合多动作写 `source: custom` 并在 `inspired_by` 列参考）。确认后写计划区，并按目标格式读完对应提示词 Skill（`nai45-prompt` / `nai5-prompting`）再逐帧拼词。",
+            f"4. `{cli} contract check {contract_id}{config_arg}` 修到无 error 并逐条审阅 warn。有状态变化规划或进入修订时，再按需阅读 `src/tags_machine_core/compose_contracts/review_guide.md` 安排独立复核与裁决，复核报告落盘到 `<出图目录>/.contract_review/{contract_id}/reports/`，完成后将 `status: pending` 改为 `status: done`。",
+            f"5. 试画或出图前先询问用户指定画风，用 `{cli} contract artists --query <搜索词>` 查 ref；先 `--dry-run` 预检再去掉 `--dry-run` 提交（`{cli} contract generate` / `contract job <任务id> --wait`）。出图后用 `{cli} contract review {contract_id} --sheets{config_arg}` 准备材料并按 `compose-contract-review` Skill 安排图片复核。",
             "",
             *existing_plan(detail),
-            writing_guide(),
-            "",
-            "## 帧格式",
-            FRAME_FORMAT_GUIDE,
-            "",
             *multi_character_guide(detail, profile),
             "## 目标格式要点",
             _format_notes(profile, request["target_format"]),
@@ -233,7 +258,7 @@ def render_standalone_prompt(detail: dict[str, Any], profile: FormatProfile | No
             "## 帧格式",
             FRAME_FORMAT_GUIDE,
             "",
-            "source 写上面动作组成员的 ref；新增帧写 source: custom（这种情况下没有工具检索参考动作，inspired_by 可省略）。",
+            "source 写上面动作组成员的 ref，或跨组动作节点 ref（如 new/...、st_*/...）；纯原创帧写 source: custom（纯对话模式没有工具检索参考动作时，inspired_by 可省略）。",
             "",
             *existing_plan(detail),
             writing_guide(),

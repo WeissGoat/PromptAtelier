@@ -10,6 +10,7 @@ import { submitBackgroundBatch, type BackgroundRequestItem } from "../generation
 import type { NodeDocument } from "../nodes/types";
 import { artistBackend, artistSizePresets, type ComposeRenderRequest, type RenderBackend } from "../workspace/requestBuilder";
 import type { NodeVariantSlot, SizeOrientation } from "../workspace/types";
+import { frameMember } from "./analysis";
 import { TokenBadge } from "./FrameCard";
 import type { ContractDetail, ContractFrame, TokenUsage } from "./types";
 
@@ -92,8 +93,8 @@ export function buildFrameRequest(
     .filter(Boolean)
     .map((node) => ({ role: "character", ref: node.path }));
   if (!nodes.length) {
-    // agent composer 至少要一个非画风节点；角色读取失败时退回到来源动作节点。
-    const member = detail.sources.action_group?.members.find((item) => item.index === frame.member_index);
+    // agent composer 至少要一个非画风节点；角色读取失败时退回到来源动作节点（主组或跨组）。
+    const member = frameMember(frame, detail.sources);
     if (member) nodes.push({ role: "action", ref: member.path });
   }
   let size: string = settings.size;
@@ -133,7 +134,7 @@ export function buildFrameRequest(
     nodes,
     negative: "",
     agent_result: { positive, negative },
-    contract: { id: detail.id, frame_id: frame.id, prompt_hash: frame.prompt_hash, artist: artist.name },
+    contract: { id: detail.id, frame_id: frame.id, prompt_hash: frame.prompt_hash, artist: artist.name, prompts: frame.prompts },
   };
   const request = {
     compose,
