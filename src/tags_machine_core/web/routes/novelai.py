@@ -19,9 +19,9 @@ from ..services.novelai_tokens import NovelAITokenStore, TokenStoreError
 
 router = APIRouter()
 
-# 按 token 缓存用量快照，避免频繁打 NovelAI 导致限流 (GET 端点 60s 缓存)
+# 按 (base_url, token) 缓存用量快照，避免频繁打上游导致限流 (GET 端点 60s 缓存)
 _CACHE_TTL_SECONDS = 60.0
-_usage_cache: dict[str, tuple[float, NovelAIUsageInfo]] = {}
+_usage_cache: dict[tuple[str, str], tuple[float, NovelAIUsageInfo]] = {}
 _cache_lock = threading.Lock()
 
 
@@ -45,20 +45,28 @@ def _usage_for(
     if entry is None:
         return inquire_novelai_usage(None)
     token = entry["token"]
+    config: AppConfig = request.app.state.config
+    entry_base = str(entry.get("base_url") or "").strip().rstrip("/")
+    base_url = entry_base or (config.novelai.base_url or "https://image.novelai.net").strip().rstrip("/")
+    cache_key = (base_url, token)
     now = time.time()
     with _cache_lock:
-        cached = _usage_cache.get(token)
+        cached = _usage_cache.get(cache_key)
     if not force_refresh and cached is not None and (now - cached[0]) < _CACHE_TTL_SECONDS:
         info = cached[1]
     else:
-        config: AppConfig = request.app.state.config
-        base_url = config.novelai.base_url or "https://image.novelai.net"
         info = inquire_novelai_usage(token, base_url=base_url)
         # 查失败（限流、网络、token 失效）不缓存，下次打开就重新查，免得一次 429 卡住 60 秒
         if not info.error:
             with _cache_lock:
-                _usage_cache[token] = (now, info)
-    return info.model_copy(update={"token_id": entry["id"], "token_name": entry["name"]})
+                _usage_cache[cache_key] = (now, info)
+    return info.model_copy(
+        update={
+            "token_id": entry["id"],
+            "token_name": entry["name"],
+            "base_url": info.base_url or base_url,
+        }
+    )
 
 
 def _store_call(fn, *args, **kwargs):
@@ -96,11 +104,13 @@ def refresh_novelai_usage(request: Request) -> NovelAIUsageInfo:
 class TokenCreateBody(BaseModel):
     name: str = ""
     token: str
+    base_url: str = ""
     activate: bool = True
 
 
 class TokenRenameBody(BaseModel):
     name: str
+    base_url: str | None = None
 
 
 @router.get("/novelai/tokens")
@@ -111,19 +121,20 @@ def list_novelai_tokens(request: Request) -> dict[str, Any]:
 @router.post("/novelai/tokens")
 def add_novelai_token(request: Request, body: TokenCreateBody) -> dict[str, Any]:
     store = _store(request)
-    _store_call(store.add, body.name, body.token, activate=body.activate)
+    _store_call(store.add, body.name, body.token, activate=body.activate, base_url=body.base_url)
     return store.describe()
 
 
 class TokenImportBody(BaseModel):
     text: str
+    base_url: str = ""
 
 
 @router.post("/novelai/tokens/import")
 def import_novelai_tokens(request: Request, body: TokenImportBody) -> dict[str, Any]:
     """批量导入：每行一个 token（可写「名称 token」），已存在和同批重复的跳过。"""
     store = _store(request)
-    result = store.import_lines(body.text)
+    result = _store_call(store.import_lines, body.text, base_url=body.base_url)
     return {**store.describe(), **result}
 
 
@@ -149,7 +160,7 @@ def relogin_novelai_account(request: Request, token_id: str) -> dict[str, Any]:
 @router.put("/novelai/tokens/{token_id}")
 def rename_novelai_token(request: Request, token_id: str, body: TokenRenameBody) -> dict[str, Any]:
     store = _store(request)
-    _store_call(store.rename, token_id, body.name)
+    _store_call(store.rename, token_id, body.name, base_url=body.base_url)
     return store.describe()
 
 

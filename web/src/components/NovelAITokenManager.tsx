@@ -48,6 +48,8 @@ export function NovelAITokenManager({ onActiveChange }: Props) {
   const [importSummary, setImportSummary] = useState<NovelAITokenImportResult | null>(null);
   const [newName, setNewName] = useState("");
   const [newToken, setNewToken] = useState("");
+  const [routeChoice, setRouteChoice] = useState<"auto" | "custom" | string>("auto");
+  const [customBaseUrl, setCustomBaseUrl] = useState("");
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editName, setEditName] = useState("");
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
@@ -148,13 +150,24 @@ export function NovelAITokenManager({ onActiveChange }: Props) {
   async function submitAdd(event: React.FormEvent) {
     event.preventDefault();
     if (!newToken.trim()) {
-      setError("请粘贴 NovelAI token");
+      setError("请粘贴 NovelAI 或中转密钥");
+      return;
+    }
+    const baseUrl =
+      routeChoice === "auto"
+        ? ""
+        : routeChoice === "custom"
+          ? customBaseUrl.trim()
+          : routeChoice;
+    if (routeChoice === "custom" && !baseUrl) {
+      setError("请填写自定义中转接口地址");
       return;
     }
     const ok = await run("__add__", () =>
       addNovelAIToken({
         name: newName.trim(),
         token: newToken.trim(),
+        ...(baseUrl ? { base_url: baseUrl } : {}),
         activate: true,
       }),
     );
@@ -162,6 +175,8 @@ export function NovelAITokenManager({ onActiveChange }: Props) {
       setMode("list");
       setNewName("");
       setNewToken("");
+      setRouteChoice("auto");
+      setCustomBaseUrl("");
     }
   }
 
@@ -198,6 +213,8 @@ export function NovelAITokenManager({ onActiveChange }: Props) {
     setMode("list");
     setNewName("");
     setNewToken("");
+    setRouteChoice("auto");
+    setCustomBaseUrl("");
     setImportText("");
     setError("");
   }
@@ -356,6 +373,11 @@ export function NovelAITokenManager({ onActiveChange }: Props) {
                     {entry.source === "config" ? (
                       <span className="token-source">配置文件</span>
                     ) : null}
+                    {entry.is_relay ? (
+                      <span className="token-source" title={entry.base_url || "第三方中转"}>
+                        中转
+                      </span>
+                    ) : null}
                     {accountWaiting(entry) ? (
                       entry.login_error ? (
                         <span
@@ -454,7 +476,7 @@ export function NovelAITokenManager({ onActiveChange }: Props) {
             aria-label="新 token 名称"
             maxLength={40}
             onChange={(e) => setNewName(e.target.value)}
-            placeholder="名称（可选，如：主力号）"
+            placeholder="名称（可选，如：主力号 / 星绘中转）"
             value={newName}
           />
           <input
@@ -462,11 +484,39 @@ export function NovelAITokenManager({ onActiveChange }: Props) {
             autoComplete="off"
             autoFocus
             onChange={(e) => setNewToken(e.target.value)}
-            placeholder="粘贴 pst-… 开头的 Persistent API Token"
+            placeholder="粘贴 pst-…（官方）或 skr_…（星绘中转）密钥"
             spellCheck={false}
             type="password"
             value={newToken}
           />
+          <select
+            aria-label="接口线路"
+            onChange={(e) => setRouteChoice(e.target.value)}
+            value={routeChoice}
+          >
+            <option value="auto">线路：自动识别（pst- 官网 / skr_ 星绘中转）</option>
+            {(
+              list?.presets ?? [
+                { label: "NovelAI 官方", base_url: "https://image.novelai.net" },
+                { label: "星绘补给站中转", base_url: "https://relay.tenshimomone.com" },
+              ]
+            ).map((preset) => (
+              <option key={preset.base_url} value={preset.base_url}>
+                {preset.label} ({preset.base_url.replace(/^https?:\/\//, "")})
+              </option>
+            ))}
+            <option value="custom">自定义中转地址…</option>
+          </select>
+          {routeChoice === "custom" ? (
+            <input
+              aria-label="自定义中转地址"
+              onChange={(e) => setCustomBaseUrl(e.target.value)}
+              placeholder="例如：https://relay.example.com"
+              spellCheck={false}
+              type="url"
+              value={customBaseUrl}
+            />
+          ) : null}
           <div className="token-add-buttons">
             <button className="token-icon" onClick={closeForm} type="button">
               取消
@@ -652,6 +702,7 @@ function TierTag({ info, loading }: { info?: NovelAIUsageInfo; loading: boolean 
 function UsageMeta({ info }: { info?: NovelAIUsageInfo }) {
   if (!info || info.error) return null;
   const v5Tone = info.usage_percent <= 0 ? "danger" : info.usage_percent <= 25 ? "warn" : "ok";
+  const hasRelayStamina = info.stamina_available != null && info.stamina_capacity != null;
   return (
     <>
       <span
@@ -660,7 +711,14 @@ function UsageMeta({ info }: { info?: NovelAIUsageInfo }) {
       >
         {info.anlas.toLocaleString()} 点
       </span>
-      {info.active && info.tier > 0 ? (
+      {hasRelayStamina ? (
+        <span
+          className={`token-v5 ${info.stamina_available! <= 0 ? "danger" : "ok"}`}
+          title={`中转 V5 体力：${info.stamina_available}/${info.stamina_capacity}${info.stamina_daily ? `（日恢复 ${info.stamina_daily}）` : ""}`}
+        >
+          V5 {info.stamina_available}/{info.stamina_capacity}
+        </span>
+      ) : info.active && info.tier > 0 ? (
         <span className={`token-v5 ${v5Tone}`} title="V5 会员免费额度剩余">
           V5 {info.usage_percent.toFixed(0)}%
         </span>

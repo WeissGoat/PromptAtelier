@@ -9,16 +9,24 @@ import time
 from typing import Any
 import uuid
 
+from urllib.parse import urlparse
+
 from tags_machine_core.services.novelai_login import (
     LoginResult,
     NovelAILoginError,
     login_novelai,
 )
-from tags_machine_core.services.novelai_usage import mask_token
+from tags_machine_core.services.novelai_usage import is_relay_base_url, mask_token
 
 
 CONFIG_TOKEN_ID = "config"
 DEFAULT_CONFIG_TOKEN_NAME = "配置文件"
+OFFICIAL_BASE_URL = "https://image.novelai.net"
+TENSHIMOMONE_RELAY_BASE_URL = "https://relay.tenshimomone.com"
+RELAY_PRESETS: tuple[dict[str, str], ...] = (
+    {"label": "NovelAI 官方", "base_url": OFFICIAL_BASE_URL},
+    {"label": "星绘补给站中转", "base_url": TENSHIMOMONE_RELAY_BASE_URL},
+)
 STORE_SCHEMA = "tags-machine-core.web.novelai-tokens/v1"
 MAX_NAME_LENGTH = 40
 # 账号登录拿到的 token 离过期不到这么久就重新登录
@@ -54,6 +62,7 @@ class NovelAITokenStore:
         path: str | Path,
         *,
         config_token: Callable[[], str | None],
+        config_base_url: Callable[[], str | None] | None = None,
         login: Callable[[str, str], LoginResult] = login_novelai,
         clock: Callable[[], float] = time.time,
         sleep: Callable[[float], None] = time.sleep,
@@ -61,6 +70,7 @@ class NovelAITokenStore:
     ):
         self.path = Path(path)
         self._config_token = config_token
+        self._config_base_url = config_base_url
         self._login = login
         self._clock = clock
         self._sleep = sleep
@@ -80,13 +90,14 @@ class NovelAITokenStore:
             return {
                 "schema": STORE_SCHEMA,
                 "active_id": active_id,
+                "presets": [dict(p) for p in RELAY_PRESETS],
                 "tokens": [
                     self._public(entry, active_id) for entry in self._entries(data)
                 ],
             }
 
     def active(self) -> dict[str, Any] | None:
-        """当前生效的 token 记录（含明文 token），没有可用 token 时返回 None。
+        """当前生效的 token 记录（含明文 token 与解析后的 base_url），没有可用 token 时返回 None。
 
         账号记录会在需要时登录换 token；登录失败抛 TokenStoreError。
         """
@@ -102,6 +113,13 @@ class NovelAITokenStore:
         entry = self.active()
         return entry["token"] if entry else None
 
+    def active_credentials(self) -> tuple[str | None, str | None]:
+        """同时返回当前生效记录的 (token, effective_base_url)。"""
+        entry = self.active()
+        if not entry:
+            return None, None
+        return entry.get("token"), _effective_entry_base_url(entry)
+
     def get(self, token_id: str, *, login: bool = True) -> dict[str, Any]:
         """login=False 时不为还在排队或登录失败的账号临时登录（查用量用，避免绕过后台队列）。"""
         with self._lock:
@@ -111,8 +129,17 @@ class NovelAITokenStore:
 
     # ---- 写 ----
 
-    def add(self, name: str, token: str, *, activate: bool = True) -> dict[str, Any]:
-        clean_token = _clean_token(token)
+    def add(
+        self,
+        name: str,
+        token: str,
+        *,
+        activate: bool = True,
+        base_url: str | None = None,
+    ) -> dict[str, Any]:
+        clean_base_url = _clean_base_url(base_url)
+        clean_token = _clean_token(token, base_url=clean_base_url)
+        effective_base_url = clean_base_url or _infer_default_base_url(clean_token)
         clean_name = _clean_name(name) or f"Token {mask_token(clean_token)}"
         with self._lock:
             data = self._load()
@@ -128,6 +155,7 @@ class NovelAITokenStore:
                 "kind": "token",
                 "name": clean_name,
                 "token": clean_token,
+                "base_url": effective_base_url,
                 "created_at": time.time(),
             }
             data["tokens"].append(entry)
@@ -136,14 +164,15 @@ class NovelAITokenStore:
             self._save(data)
             return self._public(entry, self._resolve_active_id(data))
 
-    def import_lines(self, text: str) -> dict[str, Any]:
-        """批量导入，每行一个 token；行内可以在 token 前写名称（「主力号 pst-xxx」）。
+    def import_lines(self, text: str, *, base_url: str | None = None) -> dict[str, Any]:
+        """批量导入，每行一个 token；行内可以在 token 前写名称（「主力号 pst-xxx」或「中转 skr_xxx」）。
 
         空行和 # 开头的行忽略。已经保存过的、同一批里重复的都跳过，不会切换当前 token。
         粘贴的是账号密码列表（含 "username": … "password": …）时按账号导入，免得把密码当 token 存。
         """
         if _ACCOUNT_PAIR.search(str(text or "")):
             return {**self.import_accounts(text), "imported_as": "accounts"}
+        default_base_url = _clean_base_url(base_url)
         added: list[dict[str, Any]] = []
         skipped: list[dict[str, Any]] = []
         with self._lock:
@@ -159,7 +188,7 @@ class NovelAITokenStore:
                     continue
                 name, token_text = _split_import_line(line)
                 try:
-                    clean_token = _clean_token(token_text)
+                    clean_token = _clean_token(token_text, base_url=default_base_url)
                 except TokenStoreError as exc:
                     skipped.append({"line": line_no, "reason": "invalid", "message": exc.message})
                     continue
@@ -177,6 +206,7 @@ class NovelAITokenStore:
                     "kind": "token",
                     "name": _clean_name(name) or f"Token {mask_token(clean_token)}",
                     "token": clean_token,
+                    "base_url": default_base_url or _infer_default_base_url(clean_token),
                     "created_at": time.time(),
                 }
                 data["tokens"].append(entry)
@@ -345,7 +375,13 @@ class NovelAITokenStore:
                     return True
         return False
 
-    def rename(self, token_id: str, name: str) -> dict[str, Any]:
+    def rename(
+        self,
+        token_id: str,
+        name: str,
+        *,
+        base_url: str | None = None,
+    ) -> dict[str, Any]:
         clean_name = _clean_name(name)
         if not clean_name:
             raise TokenStoreError("novelai_token_name_required", "名称不能为空")
@@ -358,6 +394,9 @@ class NovelAITokenStore:
             else:
                 entry = self._find_saved(data, token_id)
                 entry["name"] = clean_name
+                if base_url is not None and entry.get("kind") != "account":
+                    clean_base = _clean_base_url(base_url)
+                    entry["base_url"] = clean_base or _infer_default_base_url(entry.get("token", ""))
             self._save(data)
             return self._public(entry, self._resolve_active_id(data))
 
@@ -431,11 +470,13 @@ class NovelAITokenStore:
         entries: list[dict[str, Any]] = []
         config_token = (self._config_token() or "").strip()
         if config_token:
+            raw_cfg_base = (self._config_base_url() or "").strip().rstrip("/") if self._config_base_url else ""
             entries.append(
                 {
                     "id": CONFIG_TOKEN_ID,
                     "name": data.get("config_name") or DEFAULT_CONFIG_TOKEN_NAME,
                     "token": config_token,
+                    "base_url": raw_cfg_base or _infer_default_base_url(config_token),
                     "source": "config",
                     "created_at": None,
                 }
@@ -472,12 +513,15 @@ class NovelAITokenStore:
     @staticmethod
     def _public(entry: dict[str, Any], active_id: str | None) -> dict[str, Any]:
         is_account = entry.get("kind") == "account"
+        eff_base_url = _effective_entry_base_url(entry)
         return {
             "id": entry["id"],
             "name": entry["name"],
             "kind": "account" if is_account else "token",
             # 账号记录不显示 token（会定期换），显示邮箱
             "token_masked": "" if is_account else mask_token(entry.get("token")),
+            "base_url": eff_base_url,
+            "is_relay": is_relay_base_url(eff_base_url),
             "account": entry.get("username") if is_account else None,
             # 账号：pending 排队登录 / ok 已登录 / failed 登录失败（login_error 是原因）
             "login_status": entry.get("login_status") if is_account else None,
@@ -520,12 +564,15 @@ class NovelAITokenStore:
                     }
                 )
             elif item.get("token"):
+                tok = str(item["token"])
+                raw_base = str(item.get("base_url") or "").strip().rstrip("/")
                 tokens.append(
                     {
                         "id": str(item["id"]),
                         "kind": "token",
                         "name": str(item.get("name") or ""),
-                        "token": str(item["token"]),
+                        "token": tok,
+                        "base_url": raw_base or _infer_default_base_url(tok),
                         "created_at": item.get("created_at"),
                     }
                 )
@@ -548,7 +595,36 @@ class NovelAITokenStore:
         tmp.replace(self.path)
 
 
-def _clean_token(token: str) -> str:
+def _clean_base_url(base_url: str | None) -> str:
+    text = str(base_url or "").strip().rstrip("/")
+    if not text:
+        return ""
+    parsed = urlparse(text)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise TokenStoreError(
+            "novelai_base_url_invalid",
+            "接口地址格式无效（须以 http:// 或 https:// 开头）",
+        )
+    return text
+
+
+def _infer_default_base_url(token: str | None) -> str:
+    text = str(token or "").strip()
+    if text.startswith("skr_"):
+        return TENSHIMOMONE_RELAY_BASE_URL
+    return OFFICIAL_BASE_URL
+
+
+def _effective_entry_base_url(entry: dict[str, Any]) -> str:
+    if entry.get("kind") == "account":
+        return OFFICIAL_BASE_URL
+    explicit = str(entry.get("base_url") or "").strip().rstrip("/")
+    if explicit:
+        return explicit
+    return _infer_default_base_url(entry.get("token"))
+
+
+def _clean_token(token: str, *, base_url: str = "") -> str:
     text = str(token or "").strip()
     if text.lower().startswith("bearer "):
         text = text[7:].strip()
@@ -556,10 +632,10 @@ def _clean_token(token: str) -> str:
         raise TokenStoreError("novelai_token_required", "token 不能为空")
     if any(ch.isspace() for ch in text):
         raise TokenStoreError("novelai_token_invalid", "token 里不能有空格或换行")
-    if not looks_like_novelai_token(text):
+    if not looks_like_novelai_token(text, allow_custom_relay=is_relay_base_url(base_url)):
         raise TokenStoreError(
             "novelai_token_invalid",
-            "不像 NovelAI token（应以 pst- 开头）；账号密码请用「账号密码」导入",
+            "不像有效的 NovelAI 或中转密钥（官方以 pst- 开头，星绘中转以 skr_ 开头）；账号密码请用「账号密码」导入",
         )
     return text
 
@@ -567,9 +643,15 @@ def _clean_token(token: str) -> str:
 _JWT = re.compile(r"^[\w-]+\.[\w-]+\.[\w-]+$")
 
 
-def looks_like_novelai_token(text: str) -> bool:
-    """NovelAI 的 token 只有两种：Persistent API Token（pst-…）和登录拿到的 JWT。"""
-    return (text.startswith("pst-") and len(text) > 8) or bool(_JWT.match(text))
+def looks_like_novelai_token(text: str, *, allow_custom_relay: bool = False) -> bool:
+    """支持 NovelAI 官方 Token（pst-… / JWT）、星绘中转密钥（skr_…），以及显式指定中转地址时的自定义密钥。"""
+    if (text.startswith("pst-") and len(text) > 8) or bool(_JWT.match(text)):
+        return True
+    if text.startswith("skr_") and len(text) > 8:
+        return True
+    if allow_custom_relay and len(text) >= 8 and "@" not in text:
+        return True
+    return False
 
 
 def _split_import_line(line: str) -> tuple[str, str]:

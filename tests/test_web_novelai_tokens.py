@@ -457,6 +457,39 @@ class ActiveTokenConfigTest(unittest.TestCase):
             self.assertEqual(updated.novelai.access_token, SAVED_TOKEN)
             self.assertEqual(config.novelai.access_token, CONFIG_TOKEN)
 
+    def test_relay_token_auto_infers_and_switches_base_url(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = load_config("configs/local.example.yaml")
+            config = base.model_copy(
+                update={"novelai": base.novelai.model_copy(update={"access_token": CONFIG_TOKEN})}
+            )
+            store = NovelAITokenStore(
+                Path(tmp) / "t.json",
+                config_token=lambda: CONFIG_TOKEN,
+                config_base_url=lambda: config.novelai.base_url,
+            )
+            relay_tok = "skr_test_relay_token_123456"
+            added = store.add("星绘月卡", relay_tok)
+            self.assertEqual(added["base_url"], "https://relay.tenshimomone.com")
+            self.assertTrue(added["is_relay"])
+
+            updated = _with_active_novelai_token(config, store)
+            self.assertEqual(updated.novelai.access_token, relay_tok)
+            self.assertEqual(updated.novelai.base_url, "https://relay.tenshimomone.com")
+
+            # 切回官方配置文件项后，base_url 同步切回官方
+            store.activate("config")
+            back = _with_active_novelai_token(config, store)
+            self.assertEqual(back.novelai.access_token, CONFIG_TOKEN)
+            self.assertEqual(back.novelai.base_url, "https://image.novelai.net")
+
+            # 支持自定义中转域名与任意合法密钥格式
+            custom = store.add("自建中转", "custom_relay_secret_key", base_url="https://my-relay.example.com/")
+            self.assertEqual(custom["base_url"], "https://my-relay.example.com")
+            self.assertTrue(custom["is_relay"])
+            custom_cfg = _with_active_novelai_token(config, store)
+            self.assertEqual(custom_cfg.novelai.base_url, "https://my-relay.example.com")
+
 
 class NovelAITokenRoutesTest(unittest.TestCase):
     def setUp(self):

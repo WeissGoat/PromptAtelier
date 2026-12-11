@@ -128,6 +128,53 @@ class TestNovelAIUsage(unittest.TestCase):
         self.assertIn("10,000", summary)
         self.assertIn("100.0%", summary)
 
+    def test_inquire_relay_usage_omits_browser_origin_and_parses_stamina(self):
+        captured = {}
+
+        class FakeResp:
+            status_code = 200
+            text = ""
+
+            def json(self):
+                return {
+                    "tier": 3,
+                    "active": True,
+                    "expiresAt": 1798761600,
+                    "usage": {"percent": 25},
+                    "trainingStepsLeft": {"fixedTrainingStepsLeft": 2000, "purchasedTrainingSteps": 0},
+                    "relay": {
+                        "stamina": {
+                            "availableImagesExact": 120.5,
+                            "capacityImages": 280,
+                            "dailyImages": 40,
+                        }
+                    },
+                }
+
+        class FakeSession:
+            def get(self, url, headers=None, timeout=15.0):
+                captured["url"] = url
+                captured["headers"] = headers or {}
+                return FakeResp()
+
+        info = inquire_novelai_usage(
+            "skr_test_relay_key_001",
+            base_url="https://relay.tenshimomone.com/",
+            session=FakeSession(),
+        )
+        self.assertEqual(captured["url"], "https://relay.tenshimomone.com/user/subscription")
+        lower_hdrs = {k.lower(): v for k, v in captured["headers"].items()}
+        self.assertNotIn("origin", lower_hdrs)
+        self.assertNotIn("referer", lower_hdrs)
+        self.assertEqual(lower_hdrs["authorization"], "Bearer skr_test_relay_key_001")
+        self.assertTrue(info.is_relay)
+        self.assertEqual(info.tier_name, "Opus")
+        self.assertEqual(info.anlas, 2000)
+        self.assertEqual(info.stamina_available, 120.5)
+        self.assertEqual(info.stamina_capacity, 280)
+        self.assertEqual(info.stamina_daily, 40)
+        self.assertEqual(info.expires_at, 1798761600)
+
 
 if __name__ == "__main__":
     unittest.main()
