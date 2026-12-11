@@ -134,10 +134,32 @@ describe("GenerationTasksPanel", () => {
     vi.spyOn(globalThis, "fetch").mockResolvedValue(response({ jobs: [job] }));
     const onOpenImage = vi.fn();
     render(<GenerationTasksPanel onOpenImage={onOpenImage} />);
-    expect(await screen.findByText("成功 2 / 2 · 复用 1 项")).toBeTruthy();
+    expect(await screen.findByText("成功 2 / 2（含复用 1）")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "打开 frame-one 大图" }));
     expect(onOpenImage.mock.calls[0][0].index).toBe(0);
     fireEvent.click(screen.getByRole("button", { name: "打开 frame-two 大图" }));
     expect(onOpenImage.mock.calls[1][0].index).toBe(1);
+  });
+
+  it("shows incomplete status, actual success progress, and unexecuted count when a job stops with leftovers", async () => {
+    const job = interruptedJob("succeeded");
+    job.result.total = 4;
+    job.result.counts = { queued: 0, running: 0, succeeded: 2, failed: 1, cancelled: 1 };
+    job.result.items = [
+      { index: 0, label: "f01", status: "succeeded", images: [{ path: "outputs/1.png", meta: {} }], error: null },
+      { index: 1, label: "f02", status: "succeeded", images: [{ path: "outputs/2.png", meta: {} }], error: null, cache_hit: true },
+      { index: 2, label: "f03", status: "failed", images: [], error: "HTTP 403" },
+      { index: 3, label: "f04", status: "cancelled", images: [], error: null },
+    ] as typeof job.result.items;
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(response({ jobs: [job] }));
+    const { container } = render(<GenerationTasksPanel onOpenImage={() => undefined} pollIntervalMs={60_000} />);
+
+    expect(await screen.findByText("未完成")).toBeTruthy();
+    expect(screen.queryByText("已完成")).toBeNull();
+    expect(screen.getByText("成功 2 / 4（含复用 1） · 失败 1 · 未执行 1")).toBeTruthy();
+    expect(screen.getByText("未执行")).toBeTruthy();
+    expect(screen.getByRole("button", { name: /继续剩余 2 项/ })).toBeTruthy();
+    const bar = container.querySelector(".task-progress-bar span") as HTMLElement;
+    expect(bar.style.width).toBe("50%");
   });
 });

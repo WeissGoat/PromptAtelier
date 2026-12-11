@@ -48,13 +48,18 @@ LEGACY_DEFAULT_NEGATIVE_PROMPT = (
 DEFAULT_CHARACTER_CENTERS = [{"x": 0.5, "y": 0.5}]
 MALE_CHARACTER_CAPTION = "boy, "
 
-# 角色块起始 `::character A:`
-_CHARACTER_BLOCK_START_RE = re.compile(r"::character\s*([A-Za-z0-9_]+)\s*:")
+# 角色块起始 `::character A:`（允许 `::` 后带可选空格，如 `:: characterA:`）
+_CHARACTER_BLOCK_START_RE = re.compile(r"(?<![\d.])::\s*character\s*([A-Za-z0-9_]+)\s*:", re.IGNORECASE)
 # 角色块闭合 `::`：后面只能跟「下一个角色块」或「串尾/串尾逗号」。
 # 逗号后若是权重语法（1.2::tag::）则不算闭合，否则 `face in ass::,1.2::sweating` 会被截断。
 _CHARACTER_BLOCK_CLOSE_RE = re.compile(
-    r"\s*::(?=\s*(?:,\s*(?!\d+(?:\.\d+)?\s*::)|::character|$))"
+    r"\s*::(?=\s*(?:,\s*(?!\d+(?:\.\d+)?\s*::)|::\s*character|$))",
+    re.IGNORECASE,
 )
+# 画风角色块起始 `:: character:girl, ...::` 或 `::character: ...::`（冒号紧跟 character 后）
+_STYLE_CHARACTER_BLOCK_START_RE = re.compile(r"(?<![\d.])::\s*character\s*:", re.IGNORECASE)
+_STYLE_CHARACTER_TARGET_RE = re.compile(r"^girl(?:\s*,\s*|$)", re.IGNORECASE)
+_NUMERIC_WEIGHT_OPENER_AT_END_RE = re.compile(r"-?\d+(?:\.\d+)?$")
 
 
 def _join_prompt_parts(*parts: str | list[str] | None) -> str:
@@ -122,19 +127,7 @@ def _extract_character_blocks(text: str) -> tuple[str, list[dict[str, Any]]]:
         content = re.sub(r"::+$", "", content).strip().rstrip(",")
         content = re.sub(r"\s*::$", "", content).strip().rstrip(",")
         tags = [t.strip() for t in content.split(",") if t.strip()]
-        is_male = any(
-            t in ("boy", "man", "male", "1boy", "fat man", "faceless male", "males")
-            or "boy" in t.split()
-            or "man" in t.split()
-            for t in tags
-        )
-        is_female = any(
-            t in ("girl", "woman", "female", "1girl", "girls")
-            or "girl" in t.split()
-            or "woman" in t.split()
-            for t in tags
-        )
-        gender = "male" if (is_male and not is_female) else "female"
+        gender = "female" if _is_girl_character_tags(tags) else "male"
         blocks.append({
             "id": block_id,
             "raw_content": content,
@@ -158,6 +151,148 @@ def _extract_character_blocks(text: str) -> tuple[str, list[dict[str, Any]]]:
     base_text = ", ".join(part for part in (head, tail) if part)
 
     return base_text, blocks
+
+
+def _find_style_character_block_end(text: str, content_start: int) -> tuple[int, int]:
+    """寻找画风角色块闭合 `::` 的位置，正确跳过内部成对数值权重 `1.2::tag::`。"""
+    next_style = _STYLE_CHARACTER_BLOCK_START_RE.search(text, content_start)
+    next_action = _CHARACTER_BLOCK_START_RE.search(text, content_start)
+    limits = [m.start() for m in (next_style, next_action) if m is not None]
+    limit = min(limits) if limits else len(text)
+
+    depth = 0
+    last_bare_close: int | None = None
+    pos = content_start
+    while pos < limit - 1:
+        if text.startswith("::", pos):
+            if _NUMERIC_WEIGHT_OPENER_AT_END_RE.search(text[:pos]):
+                depth += 1
+            elif depth > 0:
+                depth -= 1
+                last_bare_close = pos + 2
+            else:
+                return pos, pos + 2
+            pos += 2
+            continue
+        pos += 1
+
+    if last_bare_close is not None:
+        return last_bare_close - 2, last_bare_close
+    return limit, limit
+
+
+def _extract_style_character_blocks(text: str) -> tuple[str, list[str]]:
+    """提取画风中的 `::character: ...::` / `:: character:girl, ...::` 块。
+
+    返回 (剥离后的普通提示词, 提取出的 girl 角色块画风词列表)。
+    """
+    if not text or not _STYLE_CHARACTER_BLOCK_START_RE.search(text):
+        return text, []
+
+    style_blocks: list[str] = []
+    spans: list[tuple[int, int]] = []
+    cursor = 0
+    while True:
+        start_match = _STYLE_CHARACTER_BLOCK_START_RE.search(text, cursor)
+        if start_match is None:
+            break
+        content_start = start_match.end()
+        content_end, span_end = _find_style_character_block_end(text, content_start)
+        cursor = max(span_end, content_start)
+
+        content = text[content_start:content_end].strip(" ,")
+        if span_end == content_end:
+            content = re.sub(r"\s*::+$", "", content).strip(" ,")
+        content = _STYLE_CHARACTER_TARGET_RE.sub("", content).strip(" ,")
+        if content:
+            style_blocks.append(content)
+        spans.append((start_match.start(), span_end))
+
+    if not spans:
+        return text, []
+
+    pieces: list[str] = []
+    prev = 0
+    for span_start, span_end in spans:
+        segment = text[prev:span_start].strip(" ,")
+        if segment:
+            pieces.append(segment)
+        prev = span_end
+    tail = text[prev:].strip(" ,")
+    if tail:
+        pieces.append(tail)
+    return ", ".join(pieces), style_blocks
+
+
+def _extract_style_character_blocks_from_parts(parts: list[str]) -> tuple[list[str], list[str]]:
+    cleaned_parts: list[str] = []
+    style_blocks: list[str] = []
+    for part in parts:
+        cleaned, blocks = _extract_style_character_blocks(str(part))
+        if cleaned.strip(" ,"):
+            cleaned_parts.append(cleaned.strip(" ,"))
+        style_blocks.extend(blocks)
+    return cleaned_parts, style_blocks
+
+
+def _strip_weight_wrappers(tag: str) -> str:
+    text = tag.strip().lower()
+    text = re.sub(r"^-?\d+(?:\.\d+)?::", "", text)
+    text = re.sub(r"::$", "", text)
+    return re.sub(r"^[\[\]{}()]+|[\[\]{}()]+$", "", text).strip()
+
+
+def _is_girl_character_tags(tags: list[str]) -> bool:
+    normalized = [_strip_weight_wrappers(t) for t in tags if _strip_weight_wrappers(t)]
+    is_male = any(
+        t in ("boy", "man", "male", "1boy", "fat man", "faceless male", "males", "boys", "men")
+        or "boy" in t.split()
+        or "man" in t.split()
+        for t in normalized
+    )
+    is_female = any(
+        t in ("girl", "woman", "female", "1girl", "girls", "women")
+        or "girl" in t.split()
+        or "woman" in t.split()
+        for t in normalized
+    )
+    return not (is_male and not is_female)
+
+
+def _is_girl_character_caption(text: str) -> bool:
+    stripped = (text or "").strip()
+    if not stripped:
+        return False
+    tags = [t.strip() for t in stripped.split(",") if t.strip()]
+    return _is_girl_character_tags(tags)
+
+
+def _append_style_to_caption(caption_text: str, style_tags: list[str], *, legacy_artist: bool) -> str:
+    compact_legacy = legacy_artist and (", " not in caption_text) and ("," in caption_text)
+    if compact_legacy:
+        return _join_legacy_prompt_parts(caption_text, style_tags).rstrip(",")
+    return _join_prompt_parts(caption_text, *style_tags)
+
+
+def _merge_style_tags_into_base(positive: str, style_tags: list[str], *, legacy_artist: bool) -> str:
+    if not style_tags:
+        return positive
+    base_region, character_region = _split_character_region(positive)
+    quality_tail = ""
+    if legacy_artist:
+        quality_match = re.search(r",+::,\s*very aesthetic\b", base_region)
+        if quality_match:
+            quality_tail = "," + base_region[quality_match.start() :].lstrip(",")
+            base_region = base_region[: quality_match.start()].rstrip(" ,")
+    if legacy_artist:
+        merged_base = _join_legacy_prompt_parts(base_region, style_tags)
+        if quality_tail:
+            merged_base = f"{merged_base.rstrip(',')}{quality_tail}"
+    else:
+        merged_base = _join_prompt_parts(base_region, *style_tags)
+    if character_region:
+        return _join_prompt_parts(merged_base, character_region)
+    return merged_base
 
 
 def _split_character_region(text: str) -> tuple[str, str]:
@@ -347,6 +482,7 @@ class NovelAIRenderAdapter:
         artist_prompt = self._artist_prompt_parts(artist, artist_payload)
         prompt_mode = str(params.get("prompt_mode", "compose"))
         legacy_artist = isinstance(artist, NovelAIArtist) or bool(artist_payload.get("legacy_compat"))
+        style_char_tags: list[str] = []
         if prompt_mode == "legacy-final":
             # 旧 run_action 对比时，PNG 里已经有最终 prompt；这里不能再叠加画风和质量词。
             positive = bundle.prompt.positive.strip()
@@ -358,28 +494,45 @@ class NovelAIRenderAdapter:
                     artist_prompt=artist_prompt,
                 )
             )
-        elif legacy_artist:
-            positive = self._legacy_positive_prompt(
-                bundle=bundle,
-                artist_payload=artist_payload,
-                artist_prompt=artist_prompt,
-            )
-            negative = self._legacy_negative_prompt(
-                bundle=bundle,
-                artist_prompt=artist_prompt,
-            )
         else:
-            positive = _compose_positive_with_character_blocks(
-                prefix=artist_prompt["prompt_prefix"],
-                positive=bundle.prompt.positive,
-                suffix=artist_prompt["prompt_suffix"],
-                legacy=False,
+            cleaned_prefix, prefix_style_chars = _extract_style_character_blocks_from_parts(
+                artist_prompt["prompt_prefix"]
             )
-            negative = _join_prompt_parts(
-                bundle.prompt.negative,
-                artist_prompt["negative_prompt"],
-                artist_prompt["after_negative_prompt"],
+            cleaned_suffix, suffix_style_chars = _extract_style_character_blocks_from_parts(
+                artist_prompt["prompt_suffix"]
             )
+            cleaned_bundle_positive, bundle_style_chars = _extract_style_character_blocks(
+                bundle.prompt.positive
+            )
+            style_char_tags = [*prefix_style_chars, *suffix_style_chars, *bundle_style_chars]
+            cleaned_artist_prompt = {
+                **artist_prompt,
+                "prompt_prefix": cleaned_prefix,
+                "prompt_suffix": cleaned_suffix,
+            }
+            if legacy_artist:
+                positive = self._legacy_positive_prompt(
+                    bundle=bundle,
+                    artist_payload=artist_payload,
+                    artist_prompt=cleaned_artist_prompt,
+                    positive_override=cleaned_bundle_positive,
+                )
+                negative = self._legacy_negative_prompt(
+                    bundle=bundle,
+                    artist_prompt=cleaned_artist_prompt,
+                )
+            else:
+                positive = _compose_positive_with_character_blocks(
+                    prefix=cleaned_prefix,
+                    positive=cleaned_bundle_positive,
+                    suffix=cleaned_suffix,
+                    legacy=False,
+                )
+                negative = _join_prompt_parts(
+                    bundle.prompt.negative,
+                    cleaned_artist_prompt["negative_prompt"],
+                    cleaned_artist_prompt["after_negative_prompt"],
+                )
 
         if legacy_artist:
             positive = self._legacy_runtime_clean_positive(
@@ -402,6 +555,8 @@ class NovelAIRenderAdapter:
             params=params,
             resolved_nodes=resolved_nodes,
             legacy_artist=legacy_artist,
+            style_char_tags=style_char_tags,
+            artist_payload=artist_payload,
         )
 
         width = _validate_int_parameter("width", width, minimum=64, maximum=49152)
@@ -541,6 +696,60 @@ class NovelAIRenderAdapter:
         return final_params
 
     def _apply_character_prompts(
+        self,
+        *,
+        bundle: PromptBundle,
+        positive: str,
+        negative: str,
+        model: str | None,
+        params: dict[str, Any],
+        resolved_nodes: ResolvedNodeSet | None,
+        legacy_artist: bool,
+        style_char_tags: list[str] | None = None,
+        artist_payload: dict[str, Any] | None = None,
+    ) -> tuple[
+        str,
+        str,
+        list[dict[str, Any]],
+        list[dict[str, Any]],
+        dict[str, Any] | None,
+    ]:
+        (
+            positive,
+            negative,
+            char_captions,
+            negative_char_captions,
+            meta,
+        ) = self._resolve_character_prompts(
+            bundle=bundle,
+            positive=positive,
+            negative=negative,
+            model=model,
+            params=params,
+            resolved_nodes=resolved_nodes,
+            legacy_artist=legacy_artist,
+        )
+        if style_char_tags:
+            applied_to_girl = False
+            for caption in char_captions:
+                caption_text = str(caption.get("char_caption") or "")
+                if _is_girl_character_caption(caption_text):
+                    caption["char_caption"] = _append_style_to_caption(
+                        caption_text, style_char_tags, legacy_artist=legacy_artist
+                    )
+                    applied_to_girl = True
+            if not applied_to_girl:
+                positive = _merge_style_tags_into_base(
+                    positive, style_char_tags, legacy_artist=legacy_artist
+                )
+                if legacy_artist:
+                    positive = self._legacy_runtime_clean_positive(
+                        positive,
+                        artist_payload=artist_payload or {},
+                    )
+        return positive, negative, char_captions, negative_char_captions, meta
+
+    def _resolve_character_prompts(
         self,
         *,
         bundle: PromptBundle,
@@ -857,6 +1066,7 @@ class NovelAIRenderAdapter:
         bundle: PromptBundle,
         artist_payload: dict[str, Any],
         artist_prompt: dict[str, list[str]],
+        positive_override: str | None = None,
     ) -> str:
         flags = set(artist_payload.get("flags") or [])
         quality_prompt = (
@@ -866,7 +1076,7 @@ class NovelAIRenderAdapter:
         )
         return _compose_positive_with_character_blocks(
             prefix=artist_prompt["prompt_prefix"],
-            positive=bundle.prompt.positive,
+            positive=bundle.prompt.positive if positive_override is None else positive_override,
             suffix=artist_prompt["prompt_suffix"],
             quality=quality_prompt,
             legacy=True,

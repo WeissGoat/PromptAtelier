@@ -38,6 +38,7 @@ class TestNovelAIUsage(unittest.TestCase):
         fake_data = {
             "active": True,
             "tier": 3,
+            "expiresAt": 1788799104,
             "trainingStepsLeft": {
                 "fixedTrainingStepsLeft": 10000,
                 "purchasedTrainingSteps": 2500,
@@ -56,6 +57,7 @@ class TestNovelAIUsage(unittest.TestCase):
         self.assertTrue(info.active)
         self.assertEqual(info.tier, 3)
         self.assertEqual(info.tier_name, "Opus")
+        self.assertEqual(info.subscription_expires_at, 1788799104)
         self.assertEqual(info.anlas, 10000)
         self.assertEqual(info.fixed_anlas, 10000)
         self.assertEqual(info.purchased_anlas, 2500)
@@ -85,6 +87,7 @@ class TestNovelAIUsage(unittest.TestCase):
         self.assertTrue(info.configured)
         self.assertEqual(info.tier, 2)
         self.assertEqual(info.tier_name, "Scroll")
+        self.assertIsNone(info.subscription_expires_at)
         self.assertEqual(info.anlas, 500)
         self.assertEqual(info.usage_percent, 0.0)
         self.assertFalse(info.unlimited_v5_eligible)

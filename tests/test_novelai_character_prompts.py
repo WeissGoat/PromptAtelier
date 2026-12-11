@@ -824,5 +824,139 @@ class ExtractCharacterBlocksTest(unittest.TestCase):
         )
 
 
+class StyleCharacterBlocksTest(unittest.TestCase):
+    """画风里的 ::character: ...:: / :: character:girl, ...:: 只追加到 girl 角色块，无 girl 角色块时退回 base_caption。"""
+
+    def _artist(self, *, prefix=None, suffix=None, legacy_compat=True):
+        return NodeDocument(
+            kind="artist",
+            id="style_char_artist",
+            renderers={
+                "novelai": {
+                    "legacy_compat": legacy_compat,
+                    "model": "nai-diffusion-4-5-full",
+                    "prompt_prefix": prefix or [],
+                    "prompt_suffix": suffix or [],
+                    "flags": ["not_quailty_prompts"],
+                }
+            },
+        )
+
+    def test_appends_to_all_girl_blocks_only_in_auto_mode_and_supports_space_after_colons(self):
+        homura = NodeDocument(kind="character", id="homura", tags={"character": ["akemi homura"]})
+        madoka = NodeDocument(kind="character", id="madoka", tags={"character": ["kaname madoka"]})
+        resolved = ResolvedNodeSet(
+            [
+                ResolvedNode(role="character", ref="homura", index=0, node=homura),
+                ResolvedNode(role="character", ref="madoka", index=1, node=madoka),
+            ]
+        )
+        artist = self._artist(
+            suffix=["year 2024, :: character:girl, 1.2::cel shading::, crisp lineart ::"],
+            legacy_compat=False,
+        )
+        # 动作块里同时包含 `:: characterA:`（冒号后带空格）
+        bundle = ScriptComposer().compose_full_prompt(
+            prompt=(
+                "1boy, 2girls, "
+                ":: characterA: boy, faceless male, hugging ::, "
+                "::character B: girl, akemi homura, smile ::, "
+                ":: characterC: girl, kaname madoka, blush ::"
+            )
+        )
+        request = NovelAIRenderAdapter().build_request(
+            bundle,
+            artist=artist,
+            model="nai-diffusion-4-5-full",
+            params={"character_prompts": {"mode": "auto"}},
+            resolved_nodes=resolved,
+        )
+        caption = request.params["v4_prompt"]["caption"]
+        self.assertNotIn(":: character", caption["base_caption"])
+        self.assertNotIn("::character", caption["base_caption"])
+        self.assertNotIn("cel shading", caption["base_caption"])
+        self.assertIn("year 2024", caption["base_caption"])
+        self.assertEqual(
+            [item["char_caption"] for item in caption["char_captions"]],
+            [
+                "girl, akemi homura, smile, 1.2::cel shading::, crisp lineart",
+                "girl, kaname madoka, blush, 1.2::cel shading::, crisp lineart",
+                "boy, faceless male, hugging",
+            ],
+        )
+
+    def test_appends_to_girl_captions_only_in_explicit_mode(self):
+        artist = self._artist(suffix=["::character: anime coloring, soft lighting::"])
+        bundle = ScriptComposer().compose_full_prompt(prompt="1boy, 1girl")
+        request = NovelAIRenderAdapter().build_request(
+            bundle,
+            artist=artist,
+            model="nai-diffusion-4-5-full",
+            params={
+                "character_prompts": {
+                    "mode": "explicit",
+                    "captions": [
+                        {"positive": "girl, akemi homura, smile", "negative": ""},
+                        {"positive": "boy, tall, standing", "negative": ""},
+                    ],
+                    "add_male_caption": False,
+                }
+            },
+        )
+        caption = request.params["v4_prompt"]["caption"]
+        self.assertNotIn("anime coloring", caption["base_caption"])
+        self.assertEqual(
+            [item["char_caption"] for item in caption["char_captions"]],
+            [
+                "girl, akemi homura, smile, anime coloring, soft lighting",
+                "boy, tall, standing",
+            ],
+        )
+
+    def test_falls_back_to_base_caption_when_no_girl_character_captions_exist(self):
+        artist = NodeDocument(
+            kind="artist",
+            id="legacy_fallback",
+            renderers={
+                "novelai": {
+                    "legacy_compat": True,
+                    "model": "nai-diffusion-4-5-full",
+                    "prompt_prefix": ["artist:foo"],
+                    "prompt_suffix": ["smooth shading, :: character:girl, 1.2::cel shading::, crisp lineart ::"],
+                }
+            },
+        )
+        bundle = ScriptComposer().compose_full_prompt(prompt="1girl, solo")
+        # 情况 1：未开启 character_prompts
+        request_off = NovelAIRenderAdapter().build_request(
+            bundle,
+            artist=artist,
+            model="nai-diffusion-4-5-full",
+        )
+        base_off = request_off.params["v4_prompt"]["caption"]["base_caption"]
+        self.assertNotIn(":: character", base_off)
+        self.assertIn("1.2::cel shading::", base_off)
+        self.assertIn("crisp lineart", base_off)
+        # 应插在质量词之前
+        self.assertLess(base_off.index("crisp lineart"), base_off.index("very aesthetic"))
+
+        # 情况 2：explicit 只有男角色块，没有 girl 角色块，也退回 base_caption
+        request_boy_only = NovelAIRenderAdapter().build_request(
+            bundle,
+            artist=artist,
+            model="nai-diffusion-4-5-full",
+            params={
+                "character_prompts": {
+                    "mode": "explicit",
+                    "captions": [{"positive": "boy, standing", "negative": ""}],
+                    "add_male_caption": False,
+                }
+            },
+        )
+        cap_boy_only = request_boy_only.params["v4_prompt"]["caption"]
+        self.assertIn("crisp lineart", cap_boy_only["base_caption"])
+        self.assertEqual([c["char_caption"] for c in cap_boy_only["char_captions"]], ["boy, standing"])
+
+
 if __name__ == "__main__":
     unittest.main()

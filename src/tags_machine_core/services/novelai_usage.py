@@ -52,6 +52,7 @@ class NovelAIUsageInfo(BaseModel):
     base_url: str = ""
     is_relay: bool = False
     active: bool = False
+    subscription_expires_at: int | None = None  # Unix 时间戳（秒）
     tier: int = 0
     tier_name: str = "None"
     anlas: int = 0
@@ -109,6 +110,7 @@ def inquire_novelai_usage(
         if response.status_code == 200:
             data = response.json()
             active = bool(data.get("active", False))
+            expires_at = data.get("expiresAt")
             tier = int(data.get("tier", 0))
             tier_name = TIER_NAMES.get(tier, f"Tier {tier}")
 
@@ -149,6 +151,7 @@ def inquire_novelai_usage(
                 base_url=clean_base_url,
                 is_relay=relay_mode or bool(relay_obj),
                 active=active,
+                subscription_expires_at=expires_at if type(expires_at) is int and expires_at > 0 else None,
                 tier=tier,
                 tier_name=tier_name,
                 anlas=anlas,

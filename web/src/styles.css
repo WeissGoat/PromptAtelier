@@ -4508,6 +4508,7 @@
   border-left-color: var(--danger);
 }
 
+.task-card.status-incomplete,
 .task-card.status-interrupted,
 .task-card.status-cancelled {
   border-left-color: var(--warning);
@@ -4570,6 +4571,7 @@
   color: var(--danger-text);
 }
 
+.task-status-incomplete,
 .task-status-interrupted,
 .task-status-cancelled,
 .task-status-cancelling {
@@ -4638,6 +4640,10 @@
 
 .task-card.status-succeeded .task-progress-bar span {
   background: var(--success);
+}
+
+.task-card.status-incomplete .task-progress-bar span {
+  background: var(--warning);
 }
 
 .task-notice {

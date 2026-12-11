@@ -60,6 +60,7 @@ describe("NovelAIUsageBadge", () => {
     const refreshSpy = vi.spyOn(apiClient, "refreshNovelAIUsage").mockResolvedValue({
       ...sampleUsage,
       usage_percent: 70.0,
+      subscription_expires_at: new Date(2026, 11, 5, 17, 42, 30).getTime() / 1000,
     });
 
     render(<NovelAIUsageBadge />);
@@ -75,6 +76,7 @@ describe("NovelAIUsageBadge", () => {
     expect(screen.getByText(/Opus/)).toBeDefined();
     expect(screen.getAllByText(/pst-...abcd/).length).toBeGreaterThan(0);
     expect(screen.getByText(/约 30 分钟/)).toBeDefined();
+    expect(screen.getByText("未提供")).toBeDefined();
 
     // 点击刷新按钮
     const refreshBtn = screen.getByRole("button", { name: /刷新/ });
@@ -83,6 +85,7 @@ describe("NovelAIUsageBadge", () => {
     await waitFor(() => {
       expect(refreshSpy).toHaveBeenCalled();
       expect(screen.getByText(/V5 70.0%/)).toBeDefined();
+      expect(screen.getByText("2026/12/5 17:42:30")).toBeDefined();
     });
   });
 

@@ -174,6 +174,12 @@ export function NovelAIUsageBadge() {
                     {data.active ? <CheckCircle2 size={12} /> : <AlertCircle size={12} />}
                     {data.active ? "有效" : "未激活 / 无效"}
                   </span>
+                  <span className="label">会员到期时间（本地）</span>
+                  <span className="value">
+                    {data.subscription_expires_at
+                      ? new Date(data.subscription_expires_at * 1000).toLocaleString("zh-CN", { hour12: false })
+                      : "未提供"}
+                  </span>
                 </div>
                 <div className="detail-item">
                   <span className="label">Anlas 点数</span>

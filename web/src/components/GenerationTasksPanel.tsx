@@ -22,6 +22,7 @@ const statusLabels: Record<string, string> = {
   running: "运行中",
   cancelling: "正在停止",
   succeeded: "已完成",
+  incomplete: "未完成",
   failed: "失败",
   cancelled: "已停止",
   interrupted: "已中断",
@@ -119,7 +120,7 @@ function ItemTiles({ job, item, caption, thumbSize, imageIndexes, onOpen }: Tile
     running: progress,
     queued: "排队中",
     failed: item.error || "失败",
-    cancelled: "已跳过",
+    cancelled: "未执行",
     succeeded: "没有返回图片",
   }[item.status];
   return (
@@ -171,9 +172,13 @@ function TaskCard({ job, open, tileSize, onToggle, onCancel, onResume, onOpenIma
     };
   }), [images, varying]);
   const imageIndexes = useMemo(() => new Map(images.map(({ item, index: imageIndex }, index) => [`${item.index}:${imageIndex}`, index])), [images]);
-  const done = (counts?.succeeded ?? 0) + (counts?.failed ?? 0) + (counts?.cancelled ?? 0);
-  const percent = total ? Math.round((done / total) * 100) : 0;
   const leftover = unfinishedCount(job);
+  const displayStatus = job.status === "succeeded" && leftover > 0 ? "incomplete" : job.status;
+  const completed = active
+    ? (counts?.succeeded ?? 0) + (counts?.failed ?? 0)
+    : (counts?.succeeded ?? 0);
+  const percent = total ? Math.round((completed / total) * 100) : 0;
+  const reusedCount = useMemo(() => items.filter((item) => item.cache_hit).length, [items]);
   const canResume = !active && leftover > 0 && Boolean(result);
   const running = items.find((item) => item.status === "running");
   const duration = !active && job.created_at && job.updated_at ? job.updated_at - job.created_at : null;
@@ -224,21 +229,21 @@ function TaskCard({ job, open, tileSize, onToggle, onCancel, onResume, onOpenIma
   }, [items, result?.kind]);
 
   return (
-    <article className={`task-card status-${job.status}`}>
+    <article className={`task-card status-${displayStatus}`}>
       <header className="task-card-header">
         <button aria-expanded={open} className="task-card-toggle" onClick={onToggle} type="button">
           {open ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
           {result?.kind && kindLabels[result.kind] ? <span className="task-kind">{kindLabels[result.kind]}</span> : null}
           <strong>{result?.label ?? job.id}</strong>
         </button>
-        <span className={`status-pill task-status-${job.status}`}>{statusLabels[job.status] ?? job.status}</span>
+        <span className={`status-pill task-status-${displayStatus}`}>{statusLabels[displayStatus] ?? displayStatus}</span>
         <small className="task-card-time">
           {formatClock(job.created_at)}
           {duration && duration > 0 ? ` · 用时 ${formatDuration(duration)}` : ""}
         </small>
         <div className="task-card-actions">
           {active ? (
-            <button disabled={job.status === "cancelling"} onClick={() => onCancel(job.id)} title="跑完当前这张后停止，剩下的跳过" type="button">
+            <button disabled={job.status === "cancelling"} onClick={() => onCancel(job.id)} title="跑完当前这张后停止，剩下的不再执行" type="button">
               <CircleStop size={15} /> 停止
             </button>
           ) : null}
@@ -255,13 +260,13 @@ function TaskCard({ job, open, tileSize, onToggle, onCancel, onResume, onOpenIma
         </div>
       </header>
       {counts ? (
-        <div className="task-progress" title={`${done} / ${total}`}>
+        <div className="task-progress" title={`${completed} / ${total}`}>
           <div className="task-progress-bar"><span style={{ width: `${percent}%` }} /></div>
           <small>
             成功 {counts.succeeded} / {total}
-            {items.some((item) => item.cache_hit) ? ` · 复用 ${items.filter((item) => item.cache_hit).length} 项` : ""}
+            {reusedCount ? `（含复用 ${reusedCount}）` : ""}
             {counts.failed ? ` · 失败 ${counts.failed}` : ""}
-            {counts.cancelled ? ` · 跳过 ${counts.cancelled}` : ""}
+            {counts.cancelled ? ` · 未执行 ${counts.cancelled}` : ""}
             {running ? ` · 正在跑第 ${running.index + 1} 项` : ""}
           </small>
         </div>

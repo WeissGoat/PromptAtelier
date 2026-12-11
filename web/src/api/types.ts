@@ -392,6 +392,7 @@ export type NovelAIUsageInfo = {
   base_url?: string;
   is_relay?: boolean;
   active: boolean;
+  subscription_expires_at?: number | null;
   tier: number;
   tier_name: string;
   anlas: number;
