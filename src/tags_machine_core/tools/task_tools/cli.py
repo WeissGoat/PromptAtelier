@@ -11,9 +11,11 @@ from .config import load_task_tools_config
 from .registry import build_default_registry
 from .resolver import TaskArchiveResolver
 from .runner import TaskToolRunner
-from .windows.launcher import launch_task_tools_window
 from .windows.notifications import show_error
 from .windows.sendto_installer import SendToInstaller, SendToInstallResult
+
+# 延迟导入 Windows 图形启动器，避免无头 Linux 环境（如容器 .venv-hermes）缺 tkinter 时阻断 CLI。
+launch_task_tools_window: Callable[..., int] | None = None
 
 
 Notifier = Callable[[str, str], None]
@@ -94,7 +96,10 @@ def cmd_task_tools_launcher(args: argparse.Namespace) -> int:
             config=config,
             log_level=config.log_level,
         )
-        return launch_task_tools_window(
+        launcher_fn = launch_task_tools_window
+        if launcher_fn is None:
+            from .windows.launcher import launch_task_tools_window as launcher_fn
+        return launcher_fn(
             contexts=contexts,
             registry=registry,
             config=config,

@@ -977,7 +977,10 @@ def _generate_novelai_images(
     _, jitter_range, cooldown_steps, cooldown_max = _novelai_pacing_profile(is_relay)
     with _wait_for_novelai_request_slot(
         request_interval, fixed_retry, cancel_event, slot_key=slot_key, is_relay=is_relay,
-    ) as (state_path, shared):
+    ) as slot_ctx:
+        state_path, shared = (
+            slot_ctx if isinstance(slot_ctx, tuple) and len(slot_ctx) == 2 else (None, {})
+        )
         started_at = time.monotonic()
         raised_exc: Exception | None = None
         try:
