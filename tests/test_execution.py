@@ -1070,6 +1070,74 @@ class NovelAIThrottleTest(unittest.TestCase):
         gap = rows[1]["start"] - rows[0]["end"]
         self.assertGreaterEqual(gap, 0.75, f"Expected shared 429 cooldown >= 0.75s, got {gap:.3f}s")
 
+    def test_relay_endpoint_uses_fast_pacing_and_shorter_429_cooldown(self):
+        request = RenderRequest(backend="novelai", prompt="1girl")
+
+        class Fake429(RuntimeError):
+            status_code = 429
+
+        client = SimpleNamespace(
+            base_url="https://relay.tenshimomone.com",
+            access_token="skr_test_fast_pacing",
+            generate_images=unittest.mock.MagicMock(
+                side_effect=[
+                    [SimpleNamespace(filename="1.png", content=b"png")],
+                    Fake429("Rate limited"),
+                    [SimpleNamespace(filename="2.png", content=b"png")],
+                ]
+            ),
+        )
+        clock = [100.0]
+        sleeps: list[float] = []
+
+        def fake_sleep(seconds: float) -> None:
+            sleeps.append(round(seconds, 4))
+            clock[0] += seconds
+
+        with (
+            patch("tags_machine_core.execution.time.monotonic", side_effect=lambda: clock[0]),
+            patch("tags_machine_core.execution.time.sleep", side_effect=fake_sleep),
+            patch("tags_machine_core.execution.random.uniform", return_value=0.5),
+        ):
+            # 即使配置文件仍写 request_interval=3.0，中转自动按 0.5 + 0.5 = 1.0s 走
+            _generate_novelai_images(client, request, request_interval=3.0)
+            with self.assertRaises(Fake429):
+                _generate_novelai_images(client, request, request_interval=3.0)
+            # 429 冷却按中转首档 5.0 + 0.5 = 5.5s
+            _generate_novelai_images(client, request, request_interval=3.0)
+
+        self.assertEqual(sleeps, [1.0, 5.5])
+
+    def test_relay_fast_pacing_can_be_disabled_back_to_official_profile(self):
+        request = RenderRequest(backend="novelai", prompt="1girl")
+        client = SimpleNamespace(
+            base_url="https://relay.tenshimomone.com",
+            access_token="skr_test_disabled",
+            generate_images=unittest.mock.MagicMock(
+                side_effect=[
+                    [SimpleNamespace(filename="1.png", content=b"png")],
+                    [SimpleNamespace(filename="2.png", content=b"png")],
+                ]
+            ),
+        )
+        clock = [100.0]
+        sleeps: list[float] = []
+
+        def fake_sleep(seconds: float) -> None:
+            sleeps.append(round(seconds, 4))
+            clock[0] += seconds
+
+        with (
+            patch("tags_machine_core.execution.ENABLE_RELAY_FAST_PACING", False),
+            patch("tags_machine_core.execution.time.monotonic", side_effect=lambda: clock[0]),
+            patch("tags_machine_core.execution.time.sleep", side_effect=fake_sleep),
+            patch("tags_machine_core.execution.random.uniform", return_value=2.0),
+        ):
+            _generate_novelai_images(client, request, request_interval=3.0)
+            _generate_novelai_images(client, request, request_interval=3.0)
+
+        self.assertEqual(sleeps, [6.0])
+
 
 if __name__ == "__main__":
     unittest.main()

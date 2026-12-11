@@ -43,6 +43,7 @@ from tags_machine_core.error_classification import (
 from tags_machine_core.logging_config import get_logger
 from tags_machine_core.nodes.novelai_artist import NovelAIArtistRepository
 from tags_machine_core.renderers.comfyui_workflow import normalize_binding_paths
+from tags_machine_core.services.novelai_usage import is_relay_base_url
 from tags_machine_core.verification import read_image_parameters
 
 
@@ -828,10 +829,34 @@ def _mock_png_bytes(request: RenderRequest) -> bytes:
 # 设为 False 可立即切回原纯进程内内存锁，不影响 ComfyUI 与 SD 后端。
 ENABLE_CROSS_PROCESS_NOVELAI_LOCK = True
 
+# 显式开关：访问第三方中转站（非 novelai.net）时自动启用较短冷却档；设为 False 可退回官网保守冷却档。
+ENABLE_RELAY_FAST_PACING = True
+
 NOVELAI_MIN_REQUEST_INTERVAL = 4.0
 NOVELAI_JITTER_RANGE = (1.0, 3.5)
 NOVELAI_429_COOLDOWN_STEPS = (20.0, 40.0, 60.0)
 NOVELAI_429_COOLDOWN_MAX = 120.0
+
+NOVELAI_RELAY_MIN_REQUEST_INTERVAL = 0.5
+NOVELAI_RELAY_JITTER_RANGE = (0.3, 0.8)
+NOVELAI_RELAY_429_COOLDOWN_STEPS = (5.0, 10.0, 20.0)
+NOVELAI_RELAY_429_COOLDOWN_MAX = 60.0
+
+
+def _novelai_pacing_profile(is_relay: bool) -> tuple[float, tuple[float, float], tuple[float, ...], float]:
+    if is_relay and ENABLE_RELAY_FAST_PACING:
+        return (
+            NOVELAI_RELAY_MIN_REQUEST_INTERVAL,
+            NOVELAI_RELAY_JITTER_RANGE,
+            NOVELAI_RELAY_429_COOLDOWN_STEPS,
+            NOVELAI_RELAY_429_COOLDOWN_MAX,
+        )
+    return (
+        NOVELAI_MIN_REQUEST_INTERVAL,
+        NOVELAI_JITTER_RANGE,
+        NOVELAI_429_COOLDOWN_STEPS,
+        NOVELAI_429_COOLDOWN_MAX,
+    )
 _PROCESS_INSTANCE_ID = uuid4().hex
 _NOVELAI_SHARED_STATE_DIR: Path | None = None
 _novelai_request_lock = threading.Lock()
@@ -948,8 +973,10 @@ def _generate_novelai_images(
     """返回图片和耗时；耗时从发出请求算起，严格在单张完成后执行人类反应级别的安全防风控冷却。"""
     global _last_novelai_request_completed_at, _novelai_cooldown_until, _consecutive_novelai_429
     slot_key = _novelai_token_slot_key(client)
+    is_relay = is_relay_base_url(getattr(client, "base_url", None))
+    _, jitter_range, cooldown_steps, cooldown_max = _novelai_pacing_profile(is_relay)
     with _wait_for_novelai_request_slot(
-        request_interval, fixed_retry, cancel_event, slot_key=slot_key,
+        request_interval, fixed_retry, cancel_event, slot_key=slot_key, is_relay=is_relay,
     ) as (state_path, shared):
         started_at = time.monotonic()
         raised_exc: Exception | None = None
@@ -990,20 +1017,21 @@ def _generate_novelai_images(
                     next_cooldown_wall = 0.0
             elif is_rate_limit_error(raised_exc):
                 _consecutive_novelai_429 = effective_consec_429 + 1
-                base_penalty = NOVELAI_429_COOLDOWN_STEPS[
-                    min(_consecutive_novelai_429 - 1, len(NOVELAI_429_COOLDOWN_STEPS) - 1)
+                base_penalty = cooldown_steps[
+                    min(_consecutive_novelai_429 - 1, len(cooldown_steps) - 1)
                 ]
                 hint = extract_retry_after_seconds(raised_exc)
                 penalty = min(
-                    NOVELAI_429_COOLDOWN_MAX,
-                    max(base_penalty, hint or 0.0) + random.uniform(*NOVELAI_JITTER_RANGE),
+                    cooldown_max,
+                    max(base_penalty, hint or 0.0) + random.uniform(*jitter_range),
                 )
                 _novelai_cooldown_until = max(_novelai_cooldown_until, completed_at + penalty)
                 next_cooldown_wall = max(shared_cooldown_wall, completed_wall + penalty)
                 logger.warning(
-                    "NovelAI 429 cooldown applied consecutive=%s penalty=%.2fs",
+                    "NovelAI 429 cooldown applied consecutive=%s penalty=%.2fs (relay=%s)",
                     _consecutive_novelai_429,
                     penalty,
+                    is_relay,
                 )
 
             _write_shared_novelai_state(
@@ -1066,6 +1094,8 @@ def _wait_novelai_delay(seconds: float, cancel_event: threading.Event | None) ->
 def _compute_novelai_slot_delay(
     request_interval: float,
     shared_state: dict[str, Any] | None,
+    *,
+    is_relay: bool = False,
 ) -> tuple[float, tuple[float, float, float, float]]:
     from_other_process = bool(
         shared_state and shared_state.get("writer_instance") != _PROCESS_INSTANCE_ID
@@ -1073,9 +1103,14 @@ def _compute_novelai_slot_delay(
     shared_last_wall = float((shared_state or {}).get("last_completed_at_wall") or 0.0) if from_other_process else 0.0
     shared_cooldown_wall = float((shared_state or {}).get("cooldown_until_wall") or 0.0) if from_other_process else 0.0
 
+    min_interval, jitter_range, _, cooldown_max = _novelai_pacing_profile(is_relay)
     need_interval_jitter = _last_novelai_request_completed_at > 0.0 or shared_last_wall > 0.0
-    jitter = random.uniform(*NOVELAI_JITTER_RANGE) if need_interval_jitter else 0.0
-    base_interval = max(NOVELAI_MIN_REQUEST_INTERVAL, float(request_interval or 0.0))
+    jitter = random.uniform(*jitter_range) if need_interval_jitter else 0.0
+    cfg_interval = float(request_interval or 0.0)
+    if is_relay and ENABLE_RELAY_FAST_PACING and cfg_interval <= NOVELAI_MIN_REQUEST_INTERVAL:
+        base_interval = min_interval
+    else:
+        base_interval = max(min_interval, cfg_interval)
 
     in_proc_wait = 0.0
     if _last_novelai_request_completed_at > 0.0 or _novelai_cooldown_until > 0.0:
@@ -1093,7 +1128,7 @@ def _compute_novelai_slot_delay(
         now_wall = time.time()
         if shared_last_wall > now_wall + 5.0:
             shared_last_wall = now_wall
-        if shared_cooldown_wall > now_wall + NOVELAI_429_COOLDOWN_MAX + 30.0:
+        if shared_cooldown_wall > now_wall + cooldown_max + 30.0:
             shared_cooldown_wall = 0.0
         shared_ready = (
             shared_last_wall + base_interval + jitter
@@ -1115,6 +1150,7 @@ def _wait_for_novelai_request_slot(
     cancel_event: threading.Event | None,
     *,
     slot_key: str = "default",
+    is_relay: bool = False,
 ):
     """Hold the shared lock only during dispatch. Recheck pacing if a peer sent while we waited."""
     prev_marker = None
@@ -1124,7 +1160,7 @@ def _wait_for_novelai_request_slot(
             if fixed_retry:
                 yield state_path, shared
                 return
-            delay, marker = _compute_novelai_slot_delay(request_interval, shared)
+            delay, marker = _compute_novelai_slot_delay(request_interval, shared, is_relay=is_relay)
             if delay <= 0 or marker == prev_marker:
                 yield state_path, shared
                 return
