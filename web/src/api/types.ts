@@ -378,12 +378,19 @@ export type HistoryRunImagesResponse = {
   images: HistoryImage[];
 };
 
+export type NovelAIRelayPreset = {
+  label: string;
+  base_url: string;
+};
+
 export type NovelAIUsageInfo = {
   configured: boolean;
   token_masked: string;
-  /** 多 token 管理里的 id 和自定义名称（老后端没有这两个字段）。 */
+  /** 多 token 管理里的 id、自定义名称与线路地址（老后端没有这些字段）。 */
   token_id?: string;
   token_name?: string;
+  base_url?: string;
+  is_relay?: boolean;
   active: boolean;
   tier: number;
   tier_name: string;
@@ -393,6 +400,10 @@ export type NovelAIUsageInfo = {
   usage_percent: number;
   time_until_next_percent: number;
   unlimited_v5_eligible: boolean;
+  expires_at?: number | null;
+  stamina_available?: number | null;
+  stamina_capacity?: number | null;
+  stamina_daily?: number | null;
   error?: string | null;
 };
 
@@ -401,6 +412,9 @@ export type NovelAITokenEntry = {
   id: string;
   name: string;
   token_masked: string;
+  /** 接口根地址（官方或第三方中转）。 */
+  base_url?: string;
+  is_relay?: boolean;
   /** config：configs/local.yaml 或环境变量里的 token，只能改名不能删除；saved：网页添加的。 */
   source: "config" | "saved";
   /** token：直接保存的 token；account：保存账号密码，用时登录换 token（token_masked 为空，看 account）。 */
@@ -416,6 +430,7 @@ export type NovelAITokenEntry = {
 export type NovelAITokenList = {
   schema: "tags-machine-core.web.novelai-tokens/v1";
   active_id: string | null;
+  presets?: NovelAIRelayPreset[];
   tokens: NovelAITokenEntry[];
 };
 

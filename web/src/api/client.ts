@@ -104,6 +104,7 @@ export async function listNovelAITokens(): Promise<NovelAITokenList> {
 export async function addNovelAIToken(body: {
   name: string;
   token: string;
+  base_url?: string;
   activate?: boolean;
 }): Promise<NovelAITokenList> {
   return apiPost<NovelAITokenList>("/novelai/tokens", body);
@@ -112,8 +113,12 @@ export async function addNovelAIToken(body: {
 /** 批量导入，每行一个 token（可写「名称 token」）；已存在和同批重复的跳过。 */
 export async function importNovelAITokens(
   text: string,
+  base_url = "",
 ): Promise<import("./types").NovelAITokenImportResult> {
-  return apiPost<import("./types").NovelAITokenImportResult>("/novelai/tokens/import", { text });
+  return apiPost<import("./types").NovelAITokenImportResult>("/novelai/tokens/import", {
+    text,
+    ...(base_url ? { base_url } : {}),
+  });
 }
 
 /** 某个 token 的订阅和点数；refresh=true 时绕过后端 60s 缓存。 */
@@ -140,8 +145,15 @@ export async function reloginNovelAIAccount(id: string): Promise<NovelAITokenLis
   return apiPost<NovelAITokenList>(`/novelai/tokens/${encodeURIComponent(id)}/relogin`, {});
 }
 
-export async function renameNovelAIToken(id: string, name: string): Promise<NovelAITokenList> {
-  return apiPut<NovelAITokenList>(`/novelai/tokens/${encodeURIComponent(id)}`, { name });
+export async function renameNovelAIToken(
+  id: string,
+  name: string,
+  base_url?: string,
+): Promise<NovelAITokenList> {
+  return apiPut<NovelAITokenList>(`/novelai/tokens/${encodeURIComponent(id)}`, {
+    name,
+    ...(base_url !== undefined ? { base_url } : {}),
+  });
 }
 
 export async function deleteNovelAIToken(id: string): Promise<NovelAITokenList> {

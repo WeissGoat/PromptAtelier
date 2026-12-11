@@ -363,24 +363,36 @@ def cmd_novelai_usage(args) -> int:
     )
 
     token = getattr(args, "token", None) or os.environ.get("NAI_ACCESS_TOKEN")
-    if not token and getattr(args, "config", None):
+    base_url: str | None = os.environ.get("NAI_BASE_URL") or None
+    if getattr(args, "config", None):
         try:
             cfg = load_config(Path(args.config))
-            token = cfg.novelai.access_token or (
-                os.environ.get(cfg.novelai.access_token_env) if cfg.novelai.access_token_env else None
-            )
+            if not token:
+                token = cfg.novelai.access_token or (
+                    os.environ.get(cfg.novelai.access_token_env) if cfg.novelai.access_token_env else None
+                )
+            if not base_url and cfg.novelai.base_url:
+                base_url = cfg.novelai.base_url
         except Exception:
             pass
-    if not token:
-        try:
-            cfg = load_config(Path("configs/local.yaml"))
-            token = cfg.novelai.access_token or (
-                os.environ.get(cfg.novelai.access_token_env) if cfg.novelai.access_token_env else None
-            )
-        except Exception:
-            pass
+    if not token or not base_url:
+        for candidate in (Path("configs/server.yaml"), Path("configs/local.yaml")):
+            if not candidate.is_file():
+                continue
+            try:
+                cfg = load_config(candidate)
+                if not token:
+                    token = cfg.novelai.access_token or (
+                        os.environ.get(cfg.novelai.access_token_env) if cfg.novelai.access_token_env else None
+                    )
+                if not base_url and cfg.novelai.base_url:
+                    base_url = cfg.novelai.base_url
+                if token and base_url:
+                    break
+            except Exception:
+                pass
 
-    info = inquire_novelai_usage(token)
+    info = inquire_novelai_usage(token, base_url=base_url or "https://image.novelai.net")
     if getattr(args, "json", False):
         print(json.dumps(info.model_dump(), ensure_ascii=False, indent=2))
     else:

@@ -827,8 +827,11 @@ def _resolve_novelai_shared_state_dir() -> Path:
 
 def _novelai_token_slot_key(client: Any) -> str:
     token = getattr(client, "access_token", None)
+    base_url = getattr(client, "base_url", None)
+    norm_base = str(base_url).strip().rstrip("/").lower() if isinstance(base_url, str) and base_url.strip() else ""
     if isinstance(token, str) and token.strip():
-        return hashlib.sha256(token.strip().encode("utf-8")).hexdigest()[:12]
+        raw = f"{norm_base}|{token.strip()}" if norm_base else token.strip()
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
     return "default"
 
 

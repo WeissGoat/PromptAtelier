@@ -145,6 +145,7 @@ def create_app(
     app.state.novelai_tokens = novelai_token_store or NovelAITokenStore(
         web_data_dir / "novelai_tokens.json",
         config_token=lambda: novelai.resolve_config_token(config),
+        config_base_url=lambda: config.novelai.base_url,
     )
     # 上次关掉时还没登录完的账号，服务启动后继续在后台登录。放在启动钩子里：
     # 测试直接 TestClient(app) 不触发启动钩子，不会拿真实账号去登录。
@@ -264,12 +265,17 @@ def _default_generation_executor(
 
 
 def _with_active_novelai_token(config, novelai_tokens: NovelAITokenStore | None):
-    """每次出图时读取网页里选中的 token，切换后下一张图就生效。"""
+    """每次网页出图（含画风实验室）时读取网页里选中的 token 与线路地址，切换后下一张图立即生效。"""
     if novelai_tokens is None:
         return config
-    token = novelai_tokens.active_token()
-    if not token or token == config.novelai.access_token:
+    token, base_url = novelai_tokens.active_credentials()
+    updates: dict[str, Any] = {}
+    if token and token != config.novelai.access_token:
+        updates["access_token"] = token
+    if base_url and base_url.rstrip("/") != (config.novelai.base_url or "").rstrip("/"):
+        updates["base_url"] = base_url
+    if not updates:
         return config
     return config.model_copy(
-        update={"novelai": config.novelai.model_copy(update={"access_token": token})}
+        update={"novelai": config.novelai.model_copy(update=updates)}
     )
