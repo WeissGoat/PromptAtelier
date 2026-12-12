@@ -1019,6 +1019,9 @@ def cmd_run_batch(args) -> int:
         fresh=args.fresh,
         preserve_group_record=getattr(args, "preserve_group_record", None),
         execution_mode="mock" if args.mock_client else None,
+        max_consecutive_failures=getattr(args, "max_consecutive_failures", None),
+        no_circuit_breaker=bool(getattr(args, "no_circuit_breaker", False)),
+        no_stop_on_fatal_error=bool(getattr(args, "no_stop_on_fatal_error", False)),
     )
     run_dir = _batch_run_dir(
         spec,
@@ -1084,6 +1087,9 @@ def cmd_resume_batch(args) -> int:
         resume=True,
         stop_on_error=args.stop_on_error,
         execution_mode="mock" if args.mock_client else None,
+        max_consecutive_failures=getattr(args, "max_consecutive_failures", None),
+        no_circuit_breaker=bool(getattr(args, "no_circuit_breaker", False)),
+        no_stop_on_fatal_error=bool(getattr(args, "no_stop_on_fatal_error", False)),
     )
     output_dir = _batch_output_dir(
         spec,
@@ -1151,6 +1157,9 @@ def _batch_spec_with_cli_overrides(
     fresh: bool | None = None,
     preserve_group_record: bool | None = None,
     execution_mode: str | None = None,
+    max_consecutive_failures: int | None = None,
+    no_circuit_breaker: bool = False,
+    no_stop_on_fatal_error: bool = False,
 ):
     run_config = spec.run
     if resume is not None:
@@ -1163,6 +1172,16 @@ def _batch_spec_with_cli_overrides(
         run_config = run_config.model_copy(update={"preserve_group_record": preserve_group_record})
     if execution_mode is not None:
         run_config = run_config.model_copy(update={"execution_mode": execution_mode})
+    if no_circuit_breaker:
+        run_config = run_config.model_copy(update={"max_consecutive_failures": None})
+    elif max_consecutive_failures is not None:
+        if max_consecutive_failures < 0:
+            raise ValueError("max_consecutive_failures must be >= 0")
+        run_config = run_config.model_copy(
+            update={"max_consecutive_failures": None if max_consecutive_failures == 0 else max_consecutive_failures}
+        )
+    if no_stop_on_fatal_error:
+        run_config = run_config.model_copy(update={"stop_on_fatal_error": False})
     return spec.model_copy(update={"run": run_config})
 
 
@@ -2130,6 +2149,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="Stop the batch after the first failed task",
     )
     run_batch.add_argument(
+        "--max-consecutive-failures",
+        type=int,
+        default=None,
+        help="Override run.max_consecutive_failures (0 disables consecutive-failure circuit breaker)",
+    )
+    run_batch.add_argument(
+        "--no-circuit-breaker",
+        action="store_true",
+        help="Disable consecutive-failure circuit breaker (keeps 401/402/403 fatal-error stop)",
+    )
+    run_batch.add_argument(
+        "--no-stop-on-fatal-error",
+        action="store_true",
+        help="Do not stop immediately on 401/402/403 fatal errors",
+    )
+    run_batch.add_argument(
         "--fresh",
         action="store_true",
         help="Start from scratch and clear the existing batch run directory before planning/running",
@@ -2166,6 +2201,22 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=None,
         help="Stop the resumed batch after the first failed task",
+    )
+    resume_batch.add_argument(
+        "--max-consecutive-failures",
+        type=int,
+        default=None,
+        help="Override run.max_consecutive_failures (0 disables consecutive-failure circuit breaker)",
+    )
+    resume_batch.add_argument(
+        "--no-circuit-breaker",
+        action="store_true",
+        help="Disable consecutive-failure circuit breaker (keeps 401/402/403 fatal-error stop)",
+    )
+    resume_batch.add_argument(
+        "--no-stop-on-fatal-error",
+        action="store_true",
+        help="Do not stop immediately on 401/402/403 fatal errors",
     )
     _add_comfyui_target_argument(resume_batch)
     resume_batch.set_defaults(func=cmd_resume_batch)

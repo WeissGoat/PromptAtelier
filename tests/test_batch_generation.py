@@ -2513,6 +2513,60 @@ class BatchCircuitBreakerTests(unittest.TestCase):
             self.assertEqual(result["counts"], {"failed": 5, "succeeded": 1})
             self.assertEqual(result["stopped_reason"], "max_consecutive_failures (3)")
 
+    def test_consecutive_failure_breaker_can_be_disabled_by_zero_or_cli_override(self):
+        from types import SimpleNamespace
+        from tags_machine_core.cli import _batch_spec_with_cli_overrides, build_parser
+
+        class _ScriptedExecutor:
+            def __init__(self, outcomes):
+                self.outcomes = list(outcomes)
+                self.calls = 0
+
+            def execute(self, task, *, config, output_dir=None):
+                outcome = self.outcomes[self.calls]
+                self.calls += 1
+                if outcome == "ok":
+                    return SuccessfulExecutor().execute(task, config=config, output_dir=output_dir)
+                return BatchExecutionResult(status="failed", error="HTTP 503 service restarting")
+
+        # RunConfig(max_consecutive_failures=0) normalizes to None (disabled)
+        cfg = RunConfig(max_consecutive_failures=0, retry=RetryConfig(max_attempts=1))
+        self.assertIsNone(cfg.max_consecutive_failures)
+        self.assertTrue(cfg.stop_on_fatal_error)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            executor = _ScriptedExecutor(["fail", "fail", "fail", "fail", "fail", "fail", "ok"])
+            result = BatchRunner(executor=executor).run_tasks(
+                run_dir=root / "run",
+                tasks=self._tasks(root, 7),
+                config=_config(root),
+                run_config=cfg,
+            )
+            self.assertEqual(executor.calls, 7)
+            self.assertEqual(result["counts"], {"failed": 6, "succeeded": 1})
+            self.assertNotIn("stopped_reason", result)
+
+        # CLI flags parse and override RunConfig cleanly
+        parser = build_parser()
+        args = parser.parse_args(["run-batch", "demo.yaml", "--no-circuit-breaker"])
+        self.assertTrue(args.no_circuit_breaker)
+        self.assertFalse(args.no_stop_on_fatal_error)
+
+        dummy_spec = SimpleNamespace(run=RunConfig(max_consecutive_failures=5, stop_on_fatal_error=True))
+        dummy_spec.model_copy = lambda update: SimpleNamespace(**{**dummy_spec.__dict__, **update})
+        s1 = _batch_spec_with_cli_overrides(
+            dummy_spec, resume=None, stop_on_error=None, no_circuit_breaker=True
+        )
+        self.assertIsNone(s1.run.max_consecutive_failures)
+        self.assertTrue(s1.run.stop_on_fatal_error)
+
+        s2 = _batch_spec_with_cli_overrides(
+            dummy_spec, resume=None, stop_on_error=None, max_consecutive_failures=0, no_stop_on_fatal_error=True
+        )
+        self.assertIsNone(s2.run.max_consecutive_failures)
+        self.assertFalse(s2.run.stop_on_fatal_error)
+
     def test_runner_prevents_double_retry_multiplication(self):
         class InspectingExecutor:
             def __init__(self):

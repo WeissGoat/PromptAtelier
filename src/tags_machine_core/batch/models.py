@@ -66,8 +66,10 @@ class RunConfig(BaseModel):
     @field_validator("max_consecutive_failures")
     @classmethod
     def _max_consecutive_failures_positive(cls, value: int | None) -> int | None:
-        if value is not None and value < 1:
-            raise ValueError("max_consecutive_failures must be >= 1")
+        if value is None or value == 0:
+            return None
+        if value < 0:
+            raise ValueError("max_consecutive_failures must be >= 0 (0 or null disables breaker)")
         return value
 
 
