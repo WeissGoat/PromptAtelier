@@ -20,6 +20,7 @@ from tags_machine_core.renderers.common import (
     renderer_artist_payload,
     renderer_artist_prompt_parts,
 )
+from tags_machine_core.renderers.negative_prompt import filter_negative, positive_tag_keys
 from tags_machine_core.renderers.sizes import resolve_render_size
 
 
@@ -534,6 +535,8 @@ class NovelAIRenderAdapter:
                     cleaned_artist_prompt["after_negative_prompt"],
                 )
 
+        # 兼容仅提供 uc 的调用方。提前取回退值，避免过滤至空后客户端再次取旧值。
+        negative = negative or str(params.get("uc") or "")
         if legacy_artist:
             positive = self._legacy_runtime_clean_positive(
                 positive,
@@ -558,6 +561,17 @@ class NovelAIRenderAdapter:
             style_char_tags=style_char_tags,
             artist_payload=artist_payload,
         )
+
+        # 画风和角色已合并，在生成 uc、V4 caption、characterPrompts 等副本前统一处理。
+        if prompt_mode != "legacy-final" and (negative or negative_char_captions):
+            base_keys = positive_tag_keys(positive)
+            all_keys = base_keys.copy()
+            for caption, uc in zip(char_captions, negative_char_captions, strict=True):
+                character_keys = positive_tag_keys(caption["char_caption"])
+                all_keys.update(character_keys)
+                # 其他角色的特征可能正是当前角色要排除的内容。
+                uc["char_caption"] = filter_negative(uc["char_caption"], base_keys | character_keys)
+            negative = filter_negative(negative, all_keys)
 
         width = _validate_int_parameter("width", width, minimum=64, maximum=49152)
         height = _validate_int_parameter("height", height, minimum=64, maximum=49152)
@@ -1358,6 +1372,7 @@ class NovelAIRenderAdapter:
             "legacy_v3_extend",
             "uncond_scale",
             "negative_prompt",
+            "uc",
             "prompt",
             "reference_image_multiple",
             "reference_information_extracted_multiple",

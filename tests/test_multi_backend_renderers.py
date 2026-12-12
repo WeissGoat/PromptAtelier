@@ -82,6 +82,23 @@ def _artist_node() -> NodeDocument:
 
 
 class MultiBackendRendererTest(unittest.TestCase):
+    def test_negative_filter_runs_before_workflow_binding_and_weight_conversion(self):
+        bundle = ScriptComposer().compose_full_prompt(
+            prompt="Blue hair", negative="1.2::blue_hair, blur::"
+        )
+        sd = SDRenderAdapter().build_request(bundle)
+        self.assertEqual(sd.negative_prompt, "1.2::blur::")
+        self.assertEqual(sd.params["negative_prompt"], sd.negative_prompt)
+        for fmt, expected in (("comfyui", "(blur:1.2)"), ("novelai", "1.2::blur::")):
+            with self.subTest(fmt=fmt):
+                request = ComfyUIRenderAdapter().build_request(
+                    bundle, artist=_artist_node(), params={"prompt_format": fmt}
+                )
+                self.assertEqual(request.negative_prompt, "1.2::blur::")
+                self.assertEqual(request.params["negative_prompt"], expected)
+                self.assertEqual(request.params["node_overrides"]["153.inputs.text"], expected)
+        self.assertEqual(bundle.prompt.negative, "1.2::blue_hair, blur::")
+
     def test_novelai_adapter_accepts_structured_artist_node(self):
         request = NovelAIRenderAdapter().build_request(
             _bundle(),

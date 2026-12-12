@@ -14,6 +14,7 @@ from tags_machine_core.renderers.common import (
     renderer_artist_payload,
 )
 from tags_machine_core.renderers.comfyui_prompt import novelai_to_comfyui_prompt
+from tags_machine_core.renderers.negative_prompt import filter_negative, positive_tag_keys
 from tags_machine_core.renderers.sizes import resolve_render_size
 from tags_machine_core.renderers.comfyui_workflow import (
     build_bound_overrides,
@@ -64,8 +65,10 @@ class ComfyUIRenderAdapter:
             or artist_payload.get("model")
             or artist_payload.get("checkpoint")
         )
+        negative = filter_negative(bundle.prompt.negative, positive_tag_keys(bundle.prompt.positive))
         final_params = self._build_parameters(
-            bundle=bundle,
+            positive_prompt=bundle.prompt.positive,
+            negative_prompt=negative,
             seed=seed,
             width=width,
             height=height,
@@ -80,7 +83,7 @@ class ComfyUIRenderAdapter:
         return RenderRequest(
             backend=self.backend,
             prompt=bundle.prompt.positive,
-            negative_prompt=bundle.prompt.negative,
+            negative_prompt=negative,
             model=resolved_model,
             seed=final_params["seed"],
             size=RenderSize(width=width, height=height),
@@ -92,7 +95,8 @@ class ComfyUIRenderAdapter:
     def _build_parameters(
         self,
         *,
-        bundle: PromptBundle,
+        positive_prompt: str,
+        negative_prompt: str,
         seed: int | None,
         width: int,
         height: int,
@@ -132,8 +136,6 @@ class ComfyUIRenderAdapter:
             raise ValueError(
                 f"ComfyUI prompt_format must be one of {', '.join(PROMPT_FORMATS)}, got {prompt_format!r}"
             )
-        positive_prompt = bundle.prompt.positive
-        negative_prompt = bundle.prompt.negative
         if prompt_format == "comfyui":
             positive_prompt = novelai_to_comfyui_prompt(positive_prompt)
             negative_prompt = novelai_to_comfyui_prompt(negative_prompt)

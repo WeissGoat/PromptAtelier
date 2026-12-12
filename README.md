@@ -26,6 +26,12 @@
 
 真实生图统一通过 `execution.py`：CLI、JSON API 和未来 worker 先拿到 `RenderRequest`，再进入 execution 层。`execute_render_request()` 负责 `run-prompt`、`generate`、`api-generate` 和 `execute-render-request` 的后端分发；当前默认只允许 NovelAI，并委托 `execute_novelai_generation()` 创建 `NovelAIClient`、保存图片、收集 PNG 内嵌参数、记录最终 request body，最后返回 `GenerationResult`。ComfyUI / SD 的真实执行仍需要显式实验开关。
 
+## 生图前的正负提示词去冲突
+
+NovelAI、ComfyUI、SD 渲染器在构建 `RenderRequest` 时自动删除负面中与正面重复的完整标签。比较时忽略大小写、空格与下划线或连字符的差异，并剥离括号和数值权重。例如正面含 `{{blue hair}}` 时，负面 `1.2::blue_hair, blur::, hair` 变为 `1.2::blur::, hair`。正面、节点文件和缓存里的 `PromptBundle` 保持原样。
+
+NovelAI 在合并画风和分配角色后执行过滤。全局负面对照所有正面标签，每个角色的负面只对照全局和该角色的正面。随机选择块 `||a|b||` 保持原样。直接执行已组装的请求（包括 Compare Studio、Style Lab 原图复现）和 `prompt_mode=legacy-final` 回放跳过此步骤。
+
 ## CLI
 
 - `compose`：生成 `PromptBundle`

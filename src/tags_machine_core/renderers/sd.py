@@ -11,6 +11,7 @@ from tags_machine_core.renderers.common import (
     render_meta,
     renderer_artist_payload,
 )
+from tags_machine_core.renderers.negative_prompt import filter_negative, positive_tag_keys
 from tags_machine_core.renderers.sizes import resolve_render_size
 
 _SIZE_RANDOM = random.SystemRandom()
@@ -56,7 +57,7 @@ class SDRenderAdapter:
         return RenderRequest(
             backend=self.backend,
             prompt=bundle.prompt.positive,
-            negative_prompt=bundle.prompt.negative,
+            negative_prompt=final_params["negative_prompt"],
             model=final_params.get("checkpoint"),
             seed=final_params["seed"],
             size=RenderSize(width=width, height=height),
@@ -87,7 +88,9 @@ class SDRenderAdapter:
         final_params: dict[str, Any] = {
             "checkpoint": checkpoint,
             "positive_prompt": bundle.prompt.positive,
-            "negative_prompt": bundle.prompt.negative,
+            "negative_prompt": filter_negative(
+                bundle.prompt.negative, positive_tag_keys(bundle.prompt.positive)
+            ),
             "seed": seed if seed is not None else params.get("seed", 0),
             "width": width,
             "height": height,
