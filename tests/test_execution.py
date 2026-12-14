@@ -1097,16 +1097,16 @@ class NovelAIThrottleTest(unittest.TestCase):
         with (
             patch("tags_machine_core.execution.time.monotonic", side_effect=lambda: clock[0]),
             patch("tags_machine_core.execution.time.sleep", side_effect=fake_sleep),
-            patch("tags_machine_core.execution.random.uniform", return_value=0.5),
+            patch("tags_machine_core.execution.random.uniform", return_value=1.0),
         ):
-            # 即使配置文件仍写 request_interval=3.0，中转自动按 0.5 + 0.5 = 1.0s 走
+            # 即使配置文件仍写 request_interval=3.0，中转平衡档自动按 2.5 + 1.0 = 3.5s 走
             _generate_novelai_images(client, request, request_interval=3.0)
             with self.assertRaises(Fake429):
                 _generate_novelai_images(client, request, request_interval=3.0)
-            # 429 冷却按中转首档 5.0 + 0.5 = 5.5s
+            # 429 冷却按中转首档 5.0 + 1.0 = 6.0s
             _generate_novelai_images(client, request, request_interval=3.0)
 
-        self.assertEqual(sleeps, [1.0, 5.5])
+        self.assertEqual(sleeps, [3.5, 6.0])
 
     def test_relay_fast_pacing_can_be_disabled_back_to_official_profile(self):
         request = RenderRequest(backend="novelai", prompt="1girl")
