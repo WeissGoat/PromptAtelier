@@ -50,6 +50,24 @@ class RetryConfig(BaseModel):
         return value
 
 
+class PeriodicBreakConfig(BaseModel):
+    """每连续成功跑完若干组任务后自动随机小歇，打散长时间无人值守的机械节奏。"""
+
+    enabled: bool = False
+    every_tasks_min: int = Field(default=25, ge=1)
+    every_tasks_max: int = Field(default=40, ge=1)
+    pause_seconds_min: float = Field(default=240.0, ge=0.0)
+    pause_seconds_max: float = Field(default=600.0, ge=0.0)
+
+    @model_validator(mode="after")
+    def _validate_ranges(self) -> PeriodicBreakConfig:
+        if self.every_tasks_max < self.every_tasks_min:
+            raise ValueError("periodic_break.every_tasks_max must be >= every_tasks_min")
+        if self.pause_seconds_max < self.pause_seconds_min:
+            raise ValueError("periodic_break.pause_seconds_max must be >= pause_seconds_min")
+        return self
+
+
 class RunConfig(BaseModel):
     resume: bool = True
     stop_on_error: bool = False
@@ -57,6 +75,7 @@ class RunConfig(BaseModel):
     max_consecutive_failures: int | None = 5
     novelai_request_interval: float | None = Field(default=None, ge=0.0)
     novelai_request_jitter: float | None = Field(default=None, ge=0.0)
+    periodic_break: PeriodicBreakConfig = Field(default_factory=PeriodicBreakConfig)
     execution_mode: ExecutionMode = "real"
     max_images: int | None = None
     execute_requires_agent: bool = False

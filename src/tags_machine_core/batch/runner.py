@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import inspect
 import logging
+import random
 import time
 import json
 import shutil
@@ -118,6 +119,13 @@ class BatchRunner:
         total_selected = len(selected)
         consecutive_failures = 0
         stopped_reason: str | None = None
+        break_cfg = run_config.periodic_break
+        tasks_since_break = 0
+        next_break_after = (
+            random.randint(break_cfg.every_tasks_min, break_cfg.every_tasks_max)
+            if break_cfg.enabled
+            else None
+        )
         for position, planned_task in enumerate(selected, start=1):
             if image_budget is not None and image_budget <= 0:
                 break
@@ -173,6 +181,30 @@ class BatchRunner:
                 consecutive_failures = 0
                 if image_budget is not None:
                     image_budget -= max(1, len(result.get("image_paths") or []))
+                if next_break_after is not None:
+                    tasks_since_break += 1
+                    has_more_tasks = position < total_selected and (image_budget is None or image_budget > 0)
+                    if has_more_tasks and tasks_since_break >= next_break_after:
+                        pause_seconds = random.uniform(
+                            break_cfg.pause_seconds_min,
+                            break_cfg.pause_seconds_max,
+                        )
+                        logger.info(
+                            "batch periodic break triggered completed_since_break=%s pause_seconds=%.1f",
+                            tasks_since_break,
+                            pause_seconds,
+                        )
+                        _emit_progress(
+                            f"[batch] periodic_break completed_since_break={tasks_since_break} "
+                            f"pause_seconds={pause_seconds:.1f}"
+                        )
+                        if pause_seconds > 0:
+                            time.sleep(pause_seconds)
+                        tasks_since_break = 0
+                        next_break_after = random.randint(
+                            break_cfg.every_tasks_min,
+                            break_cfg.every_tasks_max,
+                        )
             if result["status"] == "failed":
                 consecutive_failures += 1
                 if run_config.stop_on_error:

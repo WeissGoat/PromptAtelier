@@ -2580,6 +2580,43 @@ class BatchCircuitBreakerTests(unittest.TestCase):
             self.assertEqual(base.novelai.request_interval, 0.0)
             self.assertIsNone(base.novelai.request_jitter)
 
+    def test_periodic_break_pauses_randomly_between_segments_and_skips_after_last_task(self):
+        from tags_machine_core.batch.models import PeriodicBreakConfig
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sleeps: list[float] = []
+            run_cfg = RunConfig(
+                periodic_break=PeriodicBreakConfig(
+                    enabled=True,
+                    every_tasks_min=2,
+                    every_tasks_max=2,
+                    pause_seconds_min=15.0,
+                    pause_seconds_max=15.0,
+                ),
+            )
+            with patch("tags_machine_core.batch.runner.time.sleep", side_effect=sleeps.append):
+                result = BatchRunner(executor=SuccessfulExecutor()).run_tasks(
+                    run_dir=root / "run",
+                    tasks=self._tasks(root, 6),
+                    config=_config(root),
+                    run_config=run_cfg,
+                )
+            self.assertEqual(result["counts"], {"succeeded": 6})
+            # 6 个任务每 2 个休息一次：在第 2、第 4 个后休息，第 6 个（最后一个）后不再多睡
+            self.assertEqual(sleeps, [15.0, 15.0])
+
+            # 默认关闭时不休眠
+            sleeps_disabled: list[float] = []
+            with patch("tags_machine_core.batch.runner.time.sleep", side_effect=sleeps_disabled.append):
+                BatchRunner(executor=SuccessfulExecutor()).run_tasks(
+                    run_dir=root / "run_off",
+                    tasks=self._tasks(root, 4),
+                    config=_config(root),
+                    run_config=RunConfig(),
+                )
+            self.assertEqual(sleeps_disabled, [])
+
     def test_runner_prevents_double_retry_multiplication(self):
         class InspectingExecutor:
             def __init__(self):
