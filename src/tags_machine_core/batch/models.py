@@ -55,6 +55,8 @@ class RunConfig(BaseModel):
     stop_on_error: bool = False
     stop_on_fatal_error: bool = True
     max_consecutive_failures: int | None = 5
+    novelai_request_interval: float | None = Field(default=None, ge=0.0)
+    novelai_request_jitter: float | None = Field(default=None, ge=0.0)
     execution_mode: ExecutionMode = "real"
     max_images: int | None = None
     execute_requires_agent: bool = False

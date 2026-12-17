@@ -555,8 +555,13 @@ def execute_novelai_generation(
         while True:
             try:
                 return _generate_novelai_images(
-                    client, sample, request_interval=config.novelai.request_interval,
-                    fixed_retry=attempt > 1, validate_images=retry_policy is not None, cancel_event=cancel_event,
+                    client,
+                    sample,
+                    request_interval=config.novelai.request_interval,
+                    request_jitter=config.novelai.request_jitter,
+                    fixed_retry=attempt > 1,
+                    validate_images=retry_policy is not None,
+                    cancel_event=cancel_event,
                 )
             except CancelledError:
                 raise
@@ -966,6 +971,7 @@ def _generate_novelai_images(
     request: RenderRequest,
     *,
     request_interval: float,
+    request_jitter: float | None = None,
     fixed_retry: bool = False,
     validate_images: bool = False,
     cancel_event: threading.Event | None = None,
@@ -976,7 +982,12 @@ def _generate_novelai_images(
     is_relay = is_relay_base_url(getattr(client, "base_url", None))
     _, jitter_range, cooldown_steps, cooldown_max = _novelai_pacing_profile(is_relay)
     with _wait_for_novelai_request_slot(
-        request_interval, fixed_retry, cancel_event, slot_key=slot_key, is_relay=is_relay,
+        request_interval,
+        fixed_retry,
+        cancel_event,
+        slot_key=slot_key,
+        is_relay=is_relay,
+        request_jitter=request_jitter,
     ) as slot_ctx:
         state_path, shared = (
             slot_ctx if isinstance(slot_ctx, tuple) and len(slot_ctx) == 2 else (None, {})
@@ -1099,6 +1110,7 @@ def _compute_novelai_slot_delay(
     shared_state: dict[str, Any] | None,
     *,
     is_relay: bool = False,
+    request_jitter: float | None = None,
 ) -> tuple[float, tuple[float, float, float, float]]:
     from_other_process = bool(
         shared_state and shared_state.get("writer_instance") != _PROCESS_INSTANCE_ID
@@ -1108,7 +1120,12 @@ def _compute_novelai_slot_delay(
 
     min_interval, jitter_range, _, cooldown_max = _novelai_pacing_profile(is_relay)
     need_interval_jitter = _last_novelai_request_completed_at > 0.0 or shared_last_wall > 0.0
-    jitter = random.uniform(*jitter_range) if need_interval_jitter else 0.0
+    if not need_interval_jitter:
+        jitter = 0.0
+    elif request_jitter is not None:
+        jitter = random.uniform(0.0, max(0.0, float(request_jitter)))
+    else:
+        jitter = random.uniform(*jitter_range)
     cfg_interval = float(request_interval or 0.0)
     if is_relay and ENABLE_RELAY_FAST_PACING and cfg_interval <= NOVELAI_MIN_REQUEST_INTERVAL:
         base_interval = min_interval
@@ -1154,6 +1171,7 @@ def _wait_for_novelai_request_slot(
     *,
     slot_key: str = "default",
     is_relay: bool = False,
+    request_jitter: float | None = None,
 ):
     """Hold the shared lock only during dispatch. Recheck pacing if a peer sent while we waited."""
     prev_marker = None
@@ -1163,7 +1181,9 @@ def _wait_for_novelai_request_slot(
             if fixed_retry:
                 yield state_path, shared
                 return
-            delay, marker = _compute_novelai_slot_delay(request_interval, shared, is_relay=is_relay)
+            delay, marker = _compute_novelai_slot_delay(
+                request_interval, shared, is_relay=is_relay, request_jitter=request_jitter,
+            )
             if delay <= 0 or marker == prev_marker:
                 yield state_path, shared
                 return

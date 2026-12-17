@@ -524,11 +524,18 @@ def _retry_delay(values: list[float], attempt: int) -> float:
 
 def _config_for_runner(config: AppConfig, run_config: RunConfig) -> AppConfig:
     effective = _config_with_timeout(config, run_config.retry.timeout_seconds)
+    novelai_updates: dict[str, Any] = {}
     # BatchRunner 自己负责任务级重试时，关闭 NovelAI 传输层重复重试，避免 3×3 乘法轰炸。
     if run_config.retry.max_attempts > 1 and effective.novelai.retry > 1:
+        novelai_updates["retry"] = 1
+    if run_config.novelai_request_interval is not None:
+        novelai_updates["request_interval"] = float(run_config.novelai_request_interval)
+    if run_config.novelai_request_jitter is not None:
+        novelai_updates["request_jitter"] = float(run_config.novelai_request_jitter)
+    if novelai_updates:
         effective = effective.model_copy(
             deep=True,
-            update={"novelai": effective.novelai.model_copy(update={"retry": 1})},
+            update={"novelai": effective.novelai.model_copy(update=novelai_updates)},
         )
     return effective
 

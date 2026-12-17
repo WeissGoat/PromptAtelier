@@ -1138,6 +1138,62 @@ class NovelAIThrottleTest(unittest.TestCase):
 
         self.assertEqual(sleeps, [6.0])
 
+    def test_custom_request_jitter_and_nonblocking_interleave_across_processes(self):
+        import subprocess
+        import sys
+
+        state_dir = Path(self._tmp_shared_dir.name)
+        events_file = state_dir / "events_interleave.jsonl"
+
+        batch_code = "\n".join([
+            "import json, sys, time",
+            "from pathlib import Path",
+            "from types import SimpleNamespace",
+            "import tags_machine_core.execution as ex",
+            "from tags_machine_core.contracts import RenderRequest",
+            "ex._NOVELAI_SHARED_STATE_DIR = Path(sys.argv[1])",
+            "def fake_gen(_req):",
+            "    st = time.time(); time.sleep(0.12); ed = time.time()",
+            "    with open(sys.argv[2], 'a', encoding='utf-8') as f:",
+            "        f.write(json.dumps({'tag': 'batch', 'start': st, 'end': ed}) + '\\n')",
+            "    return [SimpleNamespace(filename='o.png', content=b'p')]",
+            "client = SimpleNamespace(base_url='https://relay.tenshimomone.com', access_token='same-tok', generate_images=fake_gen)",
+            "ex._generate_novelai_images(client, RenderRequest(backend='novelai', prompt='1girl'), request_interval=4.5, request_jitter=0.0)",
+            "ex._generate_novelai_images(client, RenderRequest(backend='novelai', prompt='1girl'), request_interval=4.5, request_jitter=0.0)",
+        ])
+
+        fast_code = "\n".join([
+            "import json, sys, time",
+            "from pathlib import Path",
+            "from types import SimpleNamespace",
+            "import tags_machine_core.execution as ex",
+            "from tags_machine_core.contracts import RenderRequest",
+            "ex._NOVELAI_SHARED_STATE_DIR = Path(sys.argv[1])",
+            "ex.NOVELAI_RELAY_MIN_REQUEST_INTERVAL = 0.2",
+            "ex.NOVELAI_RELAY_JITTER_RANGE = (0.0, 0.0)",
+            "def fake_gen(_req):",
+            "    st = time.time(); time.sleep(0.10); ed = time.time()",
+            "    with open(sys.argv[2], 'a', encoding='utf-8') as f:",
+            "        f.write(json.dumps({'tag': 'fast', 'start': st, 'end': ed}) + '\\n')",
+            "    return [SimpleNamespace(filename='o.png', content=b'p')]",
+            "client = SimpleNamespace(base_url='https://relay.tenshimomone.com', access_token='same-tok', generate_images=fake_gen)",
+            "ex._generate_novelai_images(client, RenderRequest(backend='novelai', prompt='1girl'), request_interval=0.2, request_jitter=0.0)",
+        ])
+
+        p_batch = subprocess.Popen([sys.executable, "-c", batch_code, str(state_dir), str(events_file)])
+        time.sleep(0.4)
+        p_fast = subprocess.Popen([sys.executable, "-c", fast_code, str(state_dir), str(events_file)])
+        self.assertEqual(p_fast.wait(timeout=15), 0)
+        self.assertEqual(p_batch.wait(timeout=15), 0)
+
+        rows = [json.loads(line) for line in events_file.read_text().splitlines() if line.strip()]
+        rows.sort(key=lambda r: r["start"])
+        self.assertEqual([r["tag"] for r in rows], ["batch", "fast", "batch"])
+        # fast 只等 ~0.2s 就插在两张 batch 中间完成，不被 batch 的 4.5s 阻塞
+        self.assertLess(rows[1]["end"] - rows[0]["end"], 1.5)
+        # batch 第 2 张从 fast 完成后依然补足了自己的 4.5s 间隔
+        self.assertGreaterEqual(rows[2]["start"] - rows[1]["end"], 4.35)
+
 
 if __name__ == "__main__":
     unittest.main()

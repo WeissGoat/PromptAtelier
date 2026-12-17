@@ -52,6 +52,7 @@ class NovelAIConfig(BaseModel):
     retry: int = 3
     retry_interval: float | None = None
     request_interval: float = 0.0
+    request_jitter: float | None = None
 
 
 COMFYUI_TARGET_ENV = "TAGS_MACHINE_CORE_COMFYUI_TARGET"

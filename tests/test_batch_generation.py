@@ -2567,6 +2567,19 @@ class BatchCircuitBreakerTests(unittest.TestCase):
         self.assertIsNone(s2.run.max_consecutive_failures)
         self.assertFalse(s2.run.stop_on_fatal_error)
 
+    def test_runner_applies_novelai_request_interval_and_jitter_override(self):
+        from tags_machine_core.batch.runner import _config_for_runner
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = _config(Path(tmp))
+            run_cfg = RunConfig(novelai_request_interval=20.0, novelai_request_jitter=10.0)
+            eff = _config_for_runner(base, run_cfg)
+            self.assertEqual(eff.novelai.request_interval, 20.0)
+            self.assertEqual(eff.novelai.request_jitter, 10.0)
+            # 原全局配置不受污染
+            self.assertEqual(base.novelai.request_interval, 0.0)
+            self.assertIsNone(base.novelai.request_jitter)
+
     def test_runner_prevents_double_retry_multiplication(self):
         class InspectingExecutor:
             def __init__(self):
