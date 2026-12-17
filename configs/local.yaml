@@ -21,7 +21,7 @@ web:
 
 novelai:
   base_url: "https://relay.tenshimomone.com"
-  access_token: "skr_JK1yhongJGWEZ7zJMB6umWWSLOljv5Bxf3UXhBw-uNo"
+  access_token: "skr_yY7_D7Dvl_GHjZBTgzm0QHu4lYoh2o7cWdYxMEGAAUc"
   access_token_env: "NAI_ACCESS_TOKEN"
   timeout: 120
   retry: 3
