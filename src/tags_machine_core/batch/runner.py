@@ -118,8 +118,10 @@ class BatchRunner:
         selected = tasks[:limit] if limit is not None else tasks
         total_selected = len(selected)
         consecutive_failures = 0
+        consecutive_transient_failures = 0
         stopped_reason: str | None = None
         break_cfg = run_config.periodic_break
+        cooldown_cfg = run_config.failure_cooldown
         tasks_since_break = 0
         next_break_after = (
             random.randint(break_cfg.every_tasks_min, break_cfg.every_tasks_max)
@@ -179,6 +181,7 @@ class BatchRunner:
             )
             if result["status"] == "succeeded":
                 consecutive_failures = 0
+                consecutive_transient_failures = 0
                 if image_budget is not None:
                     image_budget -= max(1, len(result.get("image_paths") or []))
                 if next_break_after is not None:
@@ -247,6 +250,38 @@ class BatchRunner:
                     )
                     stopped_reason = f"max_consecutive_failures ({consecutive_failures})"
                     break
+                if cooldown_cfg.enabled and _is_transient_error_text(
+                    result.get("error"), run_config.retry.retry_on
+                ):
+                    consecutive_transient_failures += 1
+                    has_more_tasks = position < total_selected and (
+                        image_budget is None or image_budget > 0
+                    )
+                    if has_more_tasks:
+                        base_cd = _retry_delay(
+                            cooldown_cfg.backoff_seconds, consecutive_transient_failures
+                        )
+                        cd_jitter = (
+                            random.uniform(0.0, cooldown_cfg.jitter_seconds)
+                            if cooldown_cfg.jitter_seconds > 0
+                            else 0.0
+                        )
+                        sleep_seconds = base_cd + cd_jitter
+                        logger.warning(
+                            "batch failure cooldown consecutive_transient=%s sleep_seconds=%.1f task_id=%s",
+                            consecutive_transient_failures,
+                            sleep_seconds,
+                            result["task_id"],
+                        )
+                        _emit_progress(
+                            f"[batch] failure_cooldown consecutive_transient={consecutive_transient_failures} "
+                            f"sleep_seconds={sleep_seconds:.1f} task_id={result['task_id']}",
+                            level="warning",
+                        )
+                        if sleep_seconds > 0:
+                            time.sleep(sleep_seconds)
+                else:
+                    consecutive_transient_failures = 0
 
         action_group_summary = action_group_tracker.reconcile(selected, entries)
         _log_action_group_summary(entries)
@@ -295,13 +330,24 @@ class BatchRunner:
             nonlocal attempt
             if attempt >= max_attempts or not _retryable(exc, run_config.retry.retry_on):
                 return False
-            delay = _retry_delay(run_config.retry.backoff_seconds, attempt)
+            base_delay = _retry_delay(run_config.retry.backoff_seconds, attempt)
+            jitter = (
+                random.uniform(0.0, run_config.retry.jitter_seconds)
+                if run_config.retry.jitter_seconds > 0
+                else 0.0
+            )
+            delay = round(base_delay + jitter, 2)
             retry_records.append(
                 {"attempt": attempt, "error": str(exc), "retryable": True, "delay_seconds": delay}
             )
             logger.warning(
                 "batch task retry scheduled task_id=%s attempt=%s/%s delay=%s source=%s error=%s",
                 task.id, attempt, max_attempts, delay, _source_log(task), exc,
+            )
+            _emit_progress(
+                f"[batch] retry_scheduled task_id={task.id} attempt={attempt}/{max_attempts} "
+                f"delay={delay:.1f}s error={str(exc)[:140]}",
+                level="warning",
             )
             self.archive.write_status(
                 task, status="running", attempt=attempt,
@@ -537,6 +583,13 @@ def _resume_task_snapshot(task: BatchTask) -> BatchTask:
         return BatchTask.model_validate(json.loads(task_path.read_text(encoding="utf-8")))
     except (OSError, json.JSONDecodeError, ValueError):
         return task
+
+
+def _is_transient_error_text(error: Any, retry_on: list[str]) -> bool:
+    text = str(error or "").lower()
+    if not text or fatal_generation_error_reason(text):
+        return False
+    return any(str(item).lower() in text for item in retry_on)
 
 
 def _retryable(exc: Exception, retry_on: list[str]) -> bool:

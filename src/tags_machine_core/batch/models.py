@@ -41,6 +41,7 @@ class RetryConfig(BaseModel):
         default_factory=lambda: ["429", "500", "502", "503", "504", "timeout"]
     )
     backoff_seconds: list[float] = Field(default_factory=lambda: [1.0, 2.0, 5.0, 10.0])
+    jitter_seconds: float = Field(default=0.0, ge=0.0)
 
     @field_validator("max_attempts")
     @classmethod
@@ -48,6 +49,14 @@ class RetryConfig(BaseModel):
         if value < 1:
             raise ValueError("retry.max_attempts must be >= 1")
         return value
+
+
+class FailureCooldownConfig(BaseModel):
+    """跨任务连续临时服务故障（502/503/504/429/timeout）的阶梯长冷却，应对长时间服务器维护。"""
+
+    enabled: bool = False
+    backoff_seconds: list[float] = Field(default_factory=lambda: [180.0, 360.0, 600.0, 900.0])
+    jitter_seconds: float = Field(default=30.0, ge=0.0)
 
 
 class PeriodicBreakConfig(BaseModel):
@@ -76,6 +85,7 @@ class RunConfig(BaseModel):
     novelai_request_interval: float | None = Field(default=None, ge=0.0)
     novelai_request_jitter: float | None = Field(default=None, ge=0.0)
     periodic_break: PeriodicBreakConfig = Field(default_factory=PeriodicBreakConfig)
+    failure_cooldown: FailureCooldownConfig = Field(default_factory=FailureCooldownConfig)
     execution_mode: ExecutionMode = "real"
     max_images: int | None = None
     execute_requires_agent: bool = False

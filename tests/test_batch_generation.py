@@ -2617,6 +2617,89 @@ class BatchCircuitBreakerTests(unittest.TestCase):
                 )
             self.assertEqual(sleeps_disabled, [])
 
+    def test_failure_cooldown_escalates_resets_on_success_and_skips_fatal_or_last(self):
+        from tags_machine_core.batch.models import FailureCooldownConfig, RetryConfig
+
+        class SequenceExecutor:
+            def __init__(self, outcomes: list[str | None]):
+                self._outcomes = list(outcomes)
+                self._ok_delegate = SuccessfulExecutor()
+
+            def execute(self, task, *, config, output_dir=None, mock=False, retry_sample=None):
+                err = self._outcomes.pop(0)
+                if err is None:
+                    return self._ok_delegate.execute(task, config=config, output_dir=output_dir)
+                raise RuntimeError(err)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sleeps: list[float] = []
+            # 5 个任务：fail(503) -> fail(503) -> succeed -> fail(503) -> fail(503, last)
+            ex = SequenceExecutor([
+                "HTTP 503: service busy",
+                "HTTP 503: service busy",
+                None,
+                "HTTP 503: service busy",
+                "HTTP 503: service busy",
+            ])
+            run_cfg = RunConfig(
+                max_consecutive_failures=None,
+                retry=RetryConfig(max_attempts=1, backoff_seconds=[10.0], jitter_seconds=0.0),
+                failure_cooldown=FailureCooldownConfig(
+                    enabled=True,
+                    backoff_seconds=[180.0, 360.0, 600.0],
+                    jitter_seconds=0.0,
+                ),
+            )
+            with patch("tags_machine_core.batch.runner.time.sleep", side_effect=sleeps.append):
+                result = BatchRunner(executor=ex).run_tasks(
+                    run_dir=root / "run_cd",
+                    tasks=self._tasks(root, 5),
+                    config=_config(root),
+                    run_config=run_cfg,
+                )
+            self.assertEqual(result["counts"], {"succeeded": 1, "failed": 4})
+            # 第1次503睡180s -> 第2次503睡360s -> 第3个成功归零 -> 第4次503重新睡180s -> 第5个(末单)不多睡
+            self.assertEqual(sleeps, [180.0, 360.0, 180.0])
+
+            # 致命错误 401 依然 0 等待立即停机，不走 failure_cooldown
+            sleeps_fatal: list[float] = []
+            ex_fatal = SequenceExecutor(["HTTP 401: token disabled", None])
+            with patch("tags_machine_core.batch.runner.time.sleep", side_effect=sleeps_fatal.append):
+                res_fatal = BatchRunner(executor=ex_fatal).run_tasks(
+                    run_dir=root / "run_fatal",
+                    tasks=self._tasks(root, 2),
+                    config=_config(root),
+                    run_config=run_cfg,
+                )
+            self.assertEqual(sleeps_fatal, [])
+            self.assertIn("HTTP 401", res_fatal.get("stopped_reason", ""))
+
+    def test_retry_jitter_adds_random_offset_when_configured(self):
+        from tags_machine_core.batch.models import RetryConfig
+
+        class Always503Executor:
+            def execute(self, task, *, config, output_dir=None, mock=False, retry_sample=None):
+                raise RuntimeError("HTTP 503: upstream busy")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sleeps: list[float] = []
+            run_cfg = RunConfig(
+                retry=RetryConfig(max_attempts=3, backoff_seconds=[15.0, 30.0], jitter_seconds=10.0),
+            )
+            with (
+                patch("tags_machine_core.batch.runner.time.sleep", side_effect=sleeps.append),
+                patch("tags_machine_core.batch.runner.random.uniform", return_value=4.5),
+            ):
+                BatchRunner(executor=Always503Executor()).run_tasks(
+                    run_dir=root / "run_jitter",
+                    tasks=self._tasks(root, 1),
+                    config=_config(root),
+                    run_config=run_cfg,
+                )
+            self.assertEqual(sleeps, [19.5, 34.5])
+
     def test_runner_prevents_double_retry_multiplication(self):
         class InspectingExecutor:
             def __init__(self):
