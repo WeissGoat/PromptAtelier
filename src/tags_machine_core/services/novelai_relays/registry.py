@@ -31,6 +31,8 @@ class Relay(BaseModel):
     usage_adapter: str | None = None
     help_url: HttpUrl | None = None
     draw_url: HttpUrl | None = None
+    rpm_limit: int | None = Field(default=None, ge=1)
+    rpm_window_seconds: float = Field(default=61.0, gt=0.0)
 
     @field_validator("base_url", "help_url", "draw_url")
     @classmethod

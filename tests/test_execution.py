@@ -1194,6 +1194,95 @@ class NovelAIThrottleTest(unittest.TestCase):
         # batch 第 2 张从 fast 完成后依然补足了自己的 4.5s 间隔
         self.assertGreaterEqual(rows[2]["start"] - rows[1]["end"], 4.35)
 
+    def test_relay_rpm_window_throttles_only_configured_relay_and_not_others(self):
+        request = RenderRequest(backend="novelai", prompt="1girl")
+
+        # 1. 鼠鼠中转(nai.tiaoshu.de) 配置了 rpm_limit=2, rpm_window_seconds=61.0：
+        #    第 1、2 张按普通中转短冷却发，第 3 张必须等到距第 1 张发起满 61s
+        mono_clock = [1000.0]
+        wall_clock = [1797600000.0]
+        sleeps: list[float] = []
+        starts: list[float] = []
+
+        class FakeTiaoshuClient:
+            base_url = "https://nai.tiaoshu.de"
+            access_token = "nai-test-rpm"
+
+            def generate_images(self, _req):
+                starts.append(wall_clock[0])
+                mono_clock[0] += 10.0
+                wall_clock[0] += 10.0
+                return [SimpleNamespace(filename="out.png", content=b"png")]
+
+        def fake_sleep(seconds: float) -> None:
+            sleeps.append(round(seconds, 2))
+            mono_clock[0] += seconds
+            wall_clock[0] += seconds
+
+        with (
+            patch("tags_machine_core.execution.time.monotonic", side_effect=lambda: mono_clock[0]),
+            patch("tags_machine_core.execution.time.time", side_effect=lambda: wall_clock[0]),
+            patch("tags_machine_core.execution.time.sleep", side_effect=fake_sleep),
+            patch("tags_machine_core.execution.random.uniform", return_value=1.0),
+        ):
+            for _ in range(3):
+                _generate_novelai_images(FakeTiaoshuClient(), request, request_interval=3.0)
+
+        # 图1 start=+0 end=+10; 图2 等 3.5s -> start=+13.5 end=+23.5;
+        # 图3 需等到图1 start(+0) + 61s = +61s -> 从 +23.5 睡 37.5s
+        self.assertEqual(sleeps, [3.5, 37.5])
+        self.assertAlmostEqual(starts[2] - starts[0], 61.0, places=2)
+
+        # 2. 未配置 rpm_limit 的星绘中转完全不受滑窗影响（第 3 张依然只等 3.5s）
+        reset_novelai_throttle_state()
+        sleeps_other: list[float] = []
+
+        class FakeTenshiClient:
+            base_url = "https://relay.tenshimomone.com"
+            access_token = "skr_test_other"
+
+            def generate_images(self, _req):
+                mono_clock[0] += 10.0
+                wall_clock[0] += 10.0
+                return [SimpleNamespace(filename="out.png", content=b"png")]
+
+        def fake_sleep_other(seconds: float) -> None:
+            sleeps_other.append(round(seconds, 2))
+            mono_clock[0] += seconds
+            wall_clock[0] += seconds
+
+        with (
+            patch("tags_machine_core.execution.time.monotonic", side_effect=lambda: mono_clock[0]),
+            patch("tags_machine_core.execution.time.time", side_effect=lambda: wall_clock[0]),
+            patch("tags_machine_core.execution.time.sleep", side_effect=fake_sleep_other),
+            patch("tags_machine_core.execution.random.uniform", return_value=1.0),
+        ):
+            for _ in range(3):
+                _generate_novelai_images(FakeTenshiClient(), request, request_interval=3.0)
+
+        self.assertEqual(sleeps_other, [3.5, 3.5])
+
+        # 3. 关闭开关 ENABLE_RELAY_RPM_WINDOW=False 时，鼠鼠也立即退回普通冷却
+        reset_novelai_throttle_state()
+        sleeps_off: list[float] = []
+
+        def fake_sleep_off(seconds: float) -> None:
+            sleeps_off.append(round(seconds, 2))
+            mono_clock[0] += seconds
+            wall_clock[0] += seconds
+
+        with (
+            patch("tags_machine_core.execution.ENABLE_RELAY_RPM_WINDOW", False),
+            patch("tags_machine_core.execution.time.monotonic", side_effect=lambda: mono_clock[0]),
+            patch("tags_machine_core.execution.time.time", side_effect=lambda: wall_clock[0]),
+            patch("tags_machine_core.execution.time.sleep", side_effect=fake_sleep_off),
+            patch("tags_machine_core.execution.random.uniform", return_value=1.0),
+        ):
+            for _ in range(3):
+                _generate_novelai_images(FakeTiaoshuClient(), request, request_interval=3.0)
+
+        self.assertEqual(sleeps_off, [3.5, 3.5])
+
 
 if __name__ == "__main__":
     unittest.main()

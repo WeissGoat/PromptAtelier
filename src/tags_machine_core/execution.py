@@ -43,6 +43,7 @@ from tags_machine_core.error_classification import (
 from tags_machine_core.logging_config import get_logger
 from tags_machine_core.nodes.novelai_artist import NovelAIArtistRepository
 from tags_machine_core.renderers.comfyui_workflow import normalize_binding_paths
+from tags_machine_core.services.novelai_relays.registry import get_registry as get_novelai_relay_registry
 from tags_machine_core.services.novelai_usage import is_relay_base_url
 from tags_machine_core.verification import read_image_parameters
 
@@ -837,6 +838,10 @@ ENABLE_CROSS_PROCESS_NOVELAI_LOCK = True
 # 显式开关：访问第三方中转站（非 novelai.net）时自动启用较短冷却档；设为 False 可退回官网保守冷却档。
 ENABLE_RELAY_FAST_PACING = True
 
+# 显式开关：按 configs/novelai_relays.yaml 中各线路可选的 rpm_limit 启用跨进程滑动窗口限速；
+# 仅作用于声明了 rpm_limit 的中转线路，未声明的线路与官网直连完全跳过；设 False 可全局停用。
+ENABLE_RELAY_RPM_WINDOW = True
+
 NOVELAI_MIN_REQUEST_INTERVAL = 4.0
 NOVELAI_JITTER_RANGE = (1.0, 3.5)
 NOVELAI_429_COOLDOWN_STEPS = (20.0, 40.0, 60.0)
@@ -868,6 +873,47 @@ _novelai_request_lock = threading.Lock()
 _last_novelai_request_completed_at = 0.0
 _novelai_cooldown_until = 0.0
 _consecutive_novelai_429 = 0
+_novelai_slot_request_starts_wall: dict[str, list[float]] = {}
+
+
+def _resolve_relay_rpm_limit(base_url: Any) -> tuple[int, float] | None:
+    """按实际请求域名从 novelai_relays.yaml 查询该线路的滑窗限速配置；未配置则返回 None。"""
+    if not ENABLE_RELAY_RPM_WINDOW or not isinstance(base_url, str) or not base_url.strip():
+        return None
+    try:
+        relay = get_novelai_relay_registry().for_url(base_url)
+    except Exception:
+        return None
+    if relay is None or relay.rpm_limit is None:
+        return None
+    return int(relay.rpm_limit), float(relay.rpm_window_seconds)
+
+
+def _merge_recent_request_starts(
+    slot_key: str,
+    shared_state: dict[str, Any] | None,
+    *,
+    now_wall: float,
+    window_seconds: float,
+) -> list[float]:
+    raw_values: list[float] = []
+    for ts in _novelai_slot_request_starts_wall.get(slot_key, ()):
+        if isinstance(ts, (int, float)):
+            raw_values.append(float(ts))
+    shared_list = (shared_state or {}).get("recent_request_starts_wall")
+    if isinstance(shared_list, list):
+        for ts in shared_list:
+            if isinstance(ts, (int, float)):
+                raw_values.append(float(ts))
+
+    cutoff = now_wall - window_seconds
+    valid = sorted(ts for ts in raw_values if cutoff < ts <= now_wall + 5.0)
+    # 合并同一请求在进程内与共享文件里的重复时间戳（误差 < 0.01s 视为同一条）
+    merged: list[float] = []
+    for ts in valid:
+        if not merged or abs(ts - merged[-1]) > 0.01:
+            merged.append(ts)
+    return merged
 
 
 def _resolve_novelai_shared_state_dir() -> Path:
@@ -958,6 +1004,7 @@ def reset_novelai_throttle_state() -> None:
         _last_novelai_request_completed_at = 0.0
         _novelai_cooldown_until = 0.0
         _consecutive_novelai_429 = 0
+        _novelai_slot_request_starts_wall.clear()
         if _NOVELAI_SHARED_STATE_DIR is not None:
             for p in Path(_NOVELAI_SHARED_STATE_DIR).glob("novelai_slot_*.json"):
                 try:
@@ -979,7 +1026,9 @@ def _generate_novelai_images(
     """返回图片和耗时；耗时从发出请求算起，严格在单张完成后执行人类反应级别的安全防风控冷却。"""
     global _last_novelai_request_completed_at, _novelai_cooldown_until, _consecutive_novelai_429
     slot_key = _novelai_token_slot_key(client)
-    is_relay = is_relay_base_url(getattr(client, "base_url", None))
+    base_url = getattr(client, "base_url", None)
+    is_relay = is_relay_base_url(base_url)
+    rpm_limit_spec = _resolve_relay_rpm_limit(base_url)
     _, jitter_range, cooldown_steps, cooldown_max = _novelai_pacing_profile(is_relay)
     with _wait_for_novelai_request_slot(
         request_interval,
@@ -988,11 +1037,13 @@ def _generate_novelai_images(
         slot_key=slot_key,
         is_relay=is_relay,
         request_jitter=request_jitter,
+        rpm_limit_spec=rpm_limit_spec,
     ) as slot_ctx:
         state_path, shared = (
             slot_ctx if isinstance(slot_ctx, tuple) and len(slot_ctx) == 2 else (None, {})
         )
         started_at = time.monotonic()
+        started_wall = time.time()
         raised_exc: Exception | None = None
         try:
             images = client.generate_images(request)
@@ -1010,6 +1061,17 @@ def _generate_novelai_images(
             completed_at = time.monotonic()
             completed_wall = time.time()
             _last_novelai_request_completed_at = completed_at
+
+            window_sec = rpm_limit_spec[1] if rpm_limit_spec else 65.0
+            recent_starts = _merge_recent_request_starts(
+                slot_key, shared, now_wall=completed_wall, window_seconds=window_sec + 10.0,
+            )
+            # 仅把未被 429 秒拒的请求发起时刻计入滑窗，防止 429 探测污染真实配额窗口
+            if raised_exc is None or not is_rate_limit_error(raised_exc):
+                recent_starts.append(started_wall)
+            max_keep = max((rpm_limit_spec[0] * 2) if rpm_limit_spec else 8, 16)
+            recent_starts = recent_starts[-max_keep:]
+            _novelai_slot_request_starts_wall[slot_key] = list(recent_starts)
 
             from_other_process = bool(
                 shared and shared.get("writer_instance") != _PROCESS_INSTANCE_ID
@@ -1056,6 +1118,7 @@ def _generate_novelai_images(
                     "last_completed_at_wall": completed_wall,
                     "cooldown_until_wall": next_cooldown_wall,
                     "consecutive_429": _consecutive_novelai_429,
+                    "recent_request_starts_wall": recent_starts,
                 },
             )
         return images, {"elapsed_seconds": _seconds_since(started_at)}
@@ -1109,9 +1172,11 @@ def _compute_novelai_slot_delay(
     request_interval: float,
     shared_state: dict[str, Any] | None,
     *,
+    slot_key: str = "default",
     is_relay: bool = False,
     request_jitter: float | None = None,
-) -> tuple[float, tuple[float, float, float, float]]:
+    rpm_limit_spec: tuple[int, float] | None = None,
+) -> tuple[float, tuple[Any, ...], bool]:
     from_other_process = bool(
         shared_state and shared_state.get("writer_instance") != _PROCESS_INSTANCE_ID
     )
@@ -1143,9 +1208,9 @@ def _compute_novelai_slot_delay(
         if in_proc_ready > 0.0:
             in_proc_wait = max(0.0, in_proc_ready - time.monotonic())
 
+    now_wall = time.time()
     shared_wait = 0.0
     if shared_last_wall > 0.0 or shared_cooldown_wall > 0.0:
-        now_wall = time.time()
         if shared_last_wall > now_wall + 5.0:
             shared_last_wall = now_wall
         if shared_cooldown_wall > now_wall + cooldown_max + 30.0:
@@ -1159,8 +1224,27 @@ def _compute_novelai_slot_delay(
         if shared_ready > 0.0:
             shared_wait = max(0.0, shared_ready - now_wall)
 
-    marker = (_last_novelai_request_completed_at, shared_last_wall, _novelai_cooldown_until, shared_cooldown_wall)
-    return max(in_proc_wait, shared_wait), marker
+    rpm_wait = 0.0
+    rpm_blocking_ts = 0.0
+    if rpm_limit_spec is not None:
+        rpm_limit, rpm_window = rpm_limit_spec
+        active_starts = _merge_recent_request_starts(
+            slot_key, shared_state, now_wall=now_wall, window_seconds=rpm_window,
+        )
+        if len(active_starts) >= rpm_limit:
+            rpm_blocking_ts = active_starts[-rpm_limit]
+            rpm_wait = max(0.0, (rpm_blocking_ts + rpm_window) - now_wall)
+
+    delay = max(in_proc_wait, shared_wait, rpm_wait)
+    strict_wait = rpm_wait > 0.0
+    marker = (
+        _last_novelai_request_completed_at,
+        shared_last_wall,
+        _novelai_cooldown_until,
+        shared_cooldown_wall,
+        rpm_blocking_ts,
+    )
+    return delay, marker, strict_wait
 
 
 @contextmanager
@@ -1172,6 +1256,7 @@ def _wait_for_novelai_request_slot(
     slot_key: str = "default",
     is_relay: bool = False,
     request_jitter: float | None = None,
+    rpm_limit_spec: tuple[int, float] | None = None,
 ):
     """Hold the shared lock only during dispatch. Recheck pacing if a peer sent while we waited."""
     prev_marker = None
@@ -1181,10 +1266,15 @@ def _wait_for_novelai_request_slot(
             if fixed_retry:
                 yield state_path, shared
                 return
-            delay, marker = _compute_novelai_slot_delay(
-                request_interval, shared, is_relay=is_relay, request_jitter=request_jitter,
+            delay, marker, strict_wait = _compute_novelai_slot_delay(
+                request_interval,
+                shared,
+                slot_key=slot_key,
+                is_relay=is_relay,
+                request_jitter=request_jitter,
+                rpm_limit_spec=rpm_limit_spec,
             )
-            if delay <= 0 or marker == prev_marker:
+            if delay <= 0 or (not strict_wait and marker == prev_marker):
                 yield state_path, shared
                 return
             prev_marker = marker

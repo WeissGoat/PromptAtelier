@@ -13,3 +13,5 @@ relays:
     usage_adapter: tiaoshu
     help_url: https://nai.tiaoshu.de/help
     draw_url: https://nai.tiaoshu.de/tx
+    rpm_limit: 2
+    rpm_window_seconds: 61.0
