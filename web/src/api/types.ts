@@ -381,6 +381,9 @@ export type HistoryRunImagesResponse = {
 export type NovelAIRelayPreset = {
   label: string;
   base_url: string;
+  token_prefix?: string;
+  help_url?: string;
+  draw_url?: string;
 };
 
 export type NovelAIUsageInfo = {
@@ -401,6 +404,9 @@ export type NovelAIUsageInfo = {
   usage_percent: number;
   time_until_next_percent: number;
   unlimited_v5_eligible: boolean;
+  pending_activation?: boolean;
+  activation_days?: number | null;
+  v5_allowed?: boolean | null;
   expires_at?: number | null;
   stamina_available?: number | null;
   stamina_capacity?: number | null;

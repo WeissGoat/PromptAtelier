@@ -1,14 +1,13 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
-import os
 from typing import Any
 from urllib.parse import urlparse
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 import requests
 
 from tags_machine_core.clients.novelai import IMAGE_BASE_URL, NOVELAI_WEB_HEADERS
+from tags_machine_core.services.novelai_relays.registry import get_registry
 
 TIER_NAMES = {
     0: "None",
@@ -61,7 +60,10 @@ class NovelAIUsageInfo(BaseModel):
     usage_percent: float = 0.0
     time_until_next_percent: float = 0.0
     unlimited_v5_eligible: bool = False
-    # 第三方中转站扩展字段（如星绘补给站 V5 体力与到期时间戳）
+    # 可选的订阅扩展，未声明 V5 权限与明确禁止 V5 分开处理。
+    pending_activation: bool = False
+    activation_days: int | None = None
+    v5_allowed: bool | None = None
     expires_at: int | None = None
     stamina_available: float | None = None
     stamina_capacity: int | None = None
@@ -110,7 +112,6 @@ def inquire_novelai_usage(
         if response.status_code == 200:
             data = response.json()
             active = bool(data.get("active", False))
-            expires_at = data.get("expiresAt")
             tier = int(data.get("tier", 0))
             tier_name = TIER_NAMES.get(tier, f"Tier {tier}")
 
@@ -126,32 +127,16 @@ def inquire_novelai_usage(
             expires_raw = data.get("expiresAt")
             expires_at = int(expires_raw) if isinstance(expires_raw, (int, float)) and expires_raw > 0 else None
 
-            relay_obj = data.get("relay") if isinstance(data.get("relay"), dict) else None
-            stamina_obj = relay_obj.get("stamina") if (relay_obj and isinstance(relay_obj.get("stamina"), dict)) else None
-            stamina_available: float | None = None
-            stamina_capacity: int | None = None
-            stamina_daily: int | None = None
-            if stamina_obj:
-                raw_avail = stamina_obj.get("availableImagesExact")
-                if raw_avail is None:
-                    raw_avail = stamina_obj.get("availableImages")
-                if isinstance(raw_avail, (int, float)):
-                    stamina_available = float(raw_avail)
-                if isinstance(stamina_obj.get("capacityImages"), (int, float)):
-                    stamina_capacity = int(stamina_obj["capacityImages"])
-                if isinstance(stamina_obj.get("dailyImages"), (int, float)):
-                    stamina_daily = int(stamina_obj["dailyImages"])
-
             # Opus 订阅拥有特定免费出图额度，且 V5 拥有会员用量池
             unlimited_v5_eligible = active and tier >= 3
 
-            return NovelAIUsageInfo(
+            info = NovelAIUsageInfo(
                 configured=True,
                 token_masked=masked,
                 base_url=clean_base_url,
-                is_relay=relay_mode or bool(relay_obj),
+                is_relay=relay_mode,
                 active=active,
-                subscription_expires_at=expires_at if type(expires_at) is int and expires_at > 0 else None,
+                subscription_expires_at=expires_at,
                 tier=tier,
                 tier_name=tier_name,
                 anlas=anlas,
@@ -161,11 +146,10 @@ def inquire_novelai_usage(
                 time_until_next_percent=time_until_next,
                 unlimited_v5_eligible=unlimited_v5_eligible,
                 expires_at=expires_at,
-                stamina_available=stamina_available,
-                stamina_capacity=stamina_capacity,
-                stamina_daily=stamina_daily,
-                error=None,
             )
+            if relay_mode:
+                get_registry().apply_usage(info, data)
+            return info
         elif response.status_code in (401, 403):
             return NovelAIUsageInfo(
                 configured=True,
@@ -180,7 +164,7 @@ def inquire_novelai_usage(
                 token_masked=masked,
                 base_url=clean_base_url,
                 is_relay=relay_mode,
-                error=f"NovelAI 请求失败 (HTTP {response.status_code}): {response.text[:120]}",
+                error=f"NovelAI 请求失败 (HTTP {response.status_code})",
             )
     except Exception as exc:
         return NovelAIUsageInfo(
@@ -188,7 +172,7 @@ def inquire_novelai_usage(
             token_masked=masked,
             base_url=clean_base_url,
             is_relay=relay_mode,
-            error=f"连接失败: {exc}",
+            error=f"连接失败: {str(exc).replace(access_token.strip(), '***')}",
         )
 
 
@@ -200,6 +184,8 @@ def format_usage_summary(info: NovelAIUsageInfo) -> str:
         return f"❌ 查询失败 ({info.token_masked}): {info.error}"
 
     status_str = "有效" if info.active else "无效/未激活"
+    if info.pending_activation:
+        status_str = "待激活" + (f"（首次出图起算 {info.activation_days} 天）" if info.activation_days else "")
     tier_str = f"{info.tier_name} (Tier {info.tier})" if info.tier else "无订阅"
     
     # 绘制进度条 [##########----------] 50%
@@ -216,9 +202,16 @@ def format_usage_summary(info: NovelAIUsageInfo) -> str:
         f"  Token:              {info.token_masked}",
         f"  会员状态:            {status_str} · {tier_str}",
         f"  Anlas 点数:         {info.anlas:,} (固定: {info.fixed_anlas:,} / 购买: {info.purchased_anlas:,})",
-        f"  V5 会员用量:        {info.usage_percent:.1f}% [{bar}]",
-        f"  下次恢复 1%:         {countdown_str}",
-        f"  V5 免点额度状态:     {'充足 (免费额度可用)' if info.usage_percent > 0 else '已耗尽 (继续生成将消耗点数)'}",
-        "================================================",
     ]
+    if info.v5_allowed is False:
+        lines.append("  V5 权限:            未开放")
+    elif info.stamina_available is not None and info.stamina_capacity is not None:
+        lines.append(f"  V5 体力:            {info.stamina_available:g}/{info.stamina_capacity}")
+    else:
+        lines.extend([
+            f"  V5 会员用量:        {info.usage_percent:.1f}% [{bar}]",
+            f"  下次恢复 1%:         {countdown_str}",
+            f"  V5 免点额度状态:     {'充足 (免费额度可用)' if info.usage_percent > 0 else '已耗尽 (继续生成将消耗点数)'}",
+        ])
+    lines.append("================================================")
     return "\n".join(lines)

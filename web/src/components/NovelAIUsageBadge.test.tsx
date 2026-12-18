@@ -89,6 +89,31 @@ describe("NovelAIUsageBadge", () => {
     });
   });
 
+  it("does not show expiry or paid V5 fallback for pending cards without V5 permission", async () => {
+    vi.spyOn(apiClient, "getNovelAIUsage").mockResolvedValue({
+      ...sampleUsage, pending_activation: true, activation_days: 30, v5_allowed: false,
+      usage_percent: 0, unlimited_v5_eligible: false,
+    });
+    render(<NovelAIUsageBadge />);
+    await screen.findByText(/待激活/);
+    fireEvent.click(screen.getByRole("button", { name: /NovelAI/i }));
+    expect(screen.getByText("首次出图起算 30 天")).toBeDefined();
+    expect(screen.getByText("未开放")).toBeDefined();
+    expect(screen.queryByText(/到期时间|恢复 1%|出图将耗点/)).toBeNull();
+  });
+
+  it("uses relay image counts in both the badge and details", async () => {
+    vi.spyOn(apiClient, "getNovelAIUsage").mockResolvedValue({
+      ...sampleUsage, stamina_available: 8.5, stamina_capacity: 100, stamina_daily: 20,
+    });
+    render(<NovelAIUsageBadge />);
+    await screen.findByText(/V5 8.5\/100/);
+    fireEvent.click(screen.getByRole("button", { name: /NovelAI/i }));
+    expect(screen.getByText("8.5/100")).toBeDefined();
+    expect(screen.getByText(/每日恢复 20 张/)).toBeDefined();
+    expect(screen.queryByText(/恢复 1%/)).toBeNull();
+  });
+
   it("handles unconfigured token state", async () => {
     vi.spyOn(apiClient, "getNovelAIUsage").mockResolvedValue({
       configured: false,

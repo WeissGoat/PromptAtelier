@@ -134,6 +134,46 @@ describe("NovelAITokenManager", () => {
     expect(screen.queryByLabelText("新 token")).toBeNull();
   });
 
+  it("uses server presets and previews the detected route without putting credentials in links", async () => {
+    const preset = {
+      label: "测试中转", base_url: "https://relay.example.org", token_prefix: "demo-",
+      help_url: "https://relay.example.org/help", draw_url: "https://relay.example.org/tx",
+    };
+    vi.spyOn(apiClient, "listNovelAITokens").mockResolvedValue({
+      ...tokenList("config"), presets: [preset],
+    });
+    const add = vi.spyOn(apiClient, "addNovelAIToken").mockResolvedValue(tokenList("alt"));
+    render(<NovelAITokenManager />);
+    await screen.findByText("小号");
+    fireEvent.click(screen.getByRole("button", { name: /添加/ }));
+    expect(screen.getByRole("option", { name: /测试中转/ }).getAttribute("value")).toBe(preset.base_url);
+    expect(screen.queryByRole("option", { name: /星绘/ })).toBeNull();
+    fireEvent.change(screen.getByLabelText("新 token"), { target: { value: "demo-secret" } });
+    expect(screen.getByRole("link", { name: "使用教程" }).getAttribute("href")).toBe(preset.help_url);
+    expect(screen.getByRole("link", { name: "网页绘画" }).getAttribute("href")).toBe(preset.draw_url);
+    fireEvent.click(screen.getByRole("button", { name: /添加并切换/ }));
+    await waitFor(() => expect(add).toHaveBeenCalledWith({ name: "", token: "demo-secret", activate: true }));
+  });
+
+  it("shows pending activation and exact relay stamina side by side", async () => {
+    const common = {
+      configured: true, active: true, tier: 3, tier_name: "Opus", token_masked: "",
+      anlas: 1400, fixed_anlas: 1400, purchased_anlas: 0, usage_percent: 0,
+      time_until_next_percent: 0, unlimited_v5_eligible: false,
+    };
+    vi.spyOn(apiClient, "getNovelAITokenUsage").mockImplementation(async (id) =>
+      id === "alt"
+        ? { ...common, pending_activation: true, activation_days: 30, v5_allowed: false }
+        : { ...common, stamina_available: 120.5, stamina_capacity: 280, stamina_daily: 40 },
+    );
+    render(<NovelAITokenManager />);
+    expect(await screen.findByText("待激活")).toBeDefined();
+    expect(screen.getByText("首次出图起算 30 天")).toBeDefined();
+    expect(screen.getByText("V5 未开放")).toBeDefined();
+    expect(screen.getByText("V5 120.5/280").getAttribute("title")).toContain("40");
+    expect(screen.queryByText("V5 0%")).toBeNull();
+  });
+
   it("renames a token with Enter and only saves once", async () => {
     const rename = vi
       .spyOn(apiClient, "renameNovelAIToken")

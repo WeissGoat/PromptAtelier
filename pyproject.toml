@@ -23,6 +23,9 @@ tm-core = "tags_machine_core.cli:main"
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
+[tool.hatch.build.targets.wheel.force-include]
+"configs/novelai_relays.yaml" = "tags_machine_core/services/novelai_relays/novelai_relays.yaml"
+
 [tool.uv]
 package = true
 # cloud 组提供 Modal SDK：Web 用它读取云端 ComfyUI 是否还开着（代码里按需导入）。

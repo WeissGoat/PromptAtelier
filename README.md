@@ -82,6 +82,23 @@ NovelAI 默认使用：
 - 环境变量：`NAI_ACCESS_TOKEN`
 - 接口：`https://image.novelai.net/ai/generate-image`
 
+#### NovelAI 中转线路
+
+在 Web 侧栏打开 NovelAI 面板，选择「添加」或「批量导入」。保留「自动识别线路」时，`skr_` 匹配星绘补给站，`nai-` 匹配鼠鼠小店。手动指定的接口地址优先。密钥保存在输出目录下的 `.web/novelai_tokens.json`，请保护好该文件。线路配置只放公开信息。
+
+新增兼容 NovelAI 标准接口的站点时，在 [configs/novelai_relays.yaml](configs/novelai_relays.yaml) 的 `relays` 下增加条目并重启后端。示例中的前缀和地址应换成站点实际值。
+
+```yaml
+  example:
+    name: 示例中转
+    base_url: https://relay.example.org
+    token_prefix: demo_
+```
+
+- 前缀必须唯一，不能与其他线路前缀互相包含开头部分。接口根地址须唯一，程序会拼接 `/user/subscription` 和 `/ai/generate-image`。网页地址和教程地址分别放在可选的 `draw_url` 和 `help_url`。
+- 默认使用标准订阅字段。特殊额度字段由 [novelai_relays](src/tags_machine_core/services/novelai_relays) 下的 `apply_usage(info, data)` 解析。新增解析器时在 `registry.py` 的 `USAGE_ADAPTERS` 注册函数，并在站点配置填入对应的 `usage_adapter`。解析器按实际请求地址匹配，只将需要展示的字段写入 `NovelAIUsageInfo`。
+- 线路预设用于 Web 密钥管理。独立运行 CLI 生图时请显式配置 `novelai.base_url` 和对应的密钥。中转商返回的 RPM 和并发信息不参与调度。
+
 预研后端默认本地地址（当前不作为 v1 验收范围）：
 
 - ComfyUI：`http://127.0.0.1:8188`

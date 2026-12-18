@@ -11,22 +11,18 @@ import uuid
 
 from urllib.parse import urlparse
 
+from tags_machine_core.clients.novelai import IMAGE_BASE_URL as OFFICIAL_BASE_URL
 from tags_machine_core.services.novelai_login import (
     LoginResult,
     NovelAILoginError,
     login_novelai,
 )
+from tags_machine_core.services.novelai_relays.registry import get_registry
 from tags_machine_core.services.novelai_usage import is_relay_base_url, mask_token
 
 
 CONFIG_TOKEN_ID = "config"
 DEFAULT_CONFIG_TOKEN_NAME = "配置文件"
-OFFICIAL_BASE_URL = "https://image.novelai.net"
-TENSHIMOMONE_RELAY_BASE_URL = "https://relay.tenshimomone.com"
-RELAY_PRESETS: tuple[dict[str, str], ...] = (
-    {"label": "NovelAI 官方", "base_url": OFFICIAL_BASE_URL},
-    {"label": "星绘补给站中转", "base_url": TENSHIMOMONE_RELAY_BASE_URL},
-)
 STORE_SCHEMA = "tags-machine-core.web.novelai-tokens/v1"
 MAX_NAME_LENGTH = 40
 # 账号登录拿到的 token 离过期不到这么久就重新登录
@@ -90,7 +86,7 @@ class NovelAITokenStore:
             return {
                 "schema": STORE_SCHEMA,
                 "active_id": active_id,
-                "presets": [dict(p) for p in RELAY_PRESETS],
+                "presets": get_registry().presets(),
                 "tokens": [
                     self._public(entry, active_id) for entry in self._entries(data)
                 ],
@@ -165,7 +161,7 @@ class NovelAITokenStore:
             return self._public(entry, self._resolve_active_id(data))
 
     def import_lines(self, text: str, *, base_url: str | None = None) -> dict[str, Any]:
-        """批量导入，每行一个 token；行内可以在 token 前写名称（「主力号 pst-xxx」或「中转 skr_xxx」）。
+        """批量导入，每行一个 token，可在 token 前写名称。
 
         空行和 # 开头的行忽略。已经保存过的、同一批里重复的都跳过，不会切换当前 token。
         粘贴的是账号密码列表（含 "username": … "password": …）时按账号导入，免得把密码当 token 存。
@@ -431,6 +427,8 @@ class NovelAITokenStore:
         """
         if entry.get("kind") != "account":
             return entry
+        # 查询订阅也必须走登录账号自己的官网线路，避免回退到配置文件里的中转站。
+        entry["base_url"] = OFFICIAL_BASE_URL
         expires_at = float(entry.get("token_expires_at") or 0)
         if entry.get("token") and expires_at - self._clock() > TOKEN_REFRESH_MARGIN_SECONDS:
             return entry
@@ -476,7 +474,10 @@ class NovelAITokenStore:
                     "id": CONFIG_TOKEN_ID,
                     "name": data.get("config_name") or DEFAULT_CONFIG_TOKEN_NAME,
                     "token": config_token,
-                    "base_url": raw_cfg_base or _infer_default_base_url(config_token),
+                    "base_url": (
+                        _infer_default_base_url(config_token)
+                        if raw_cfg_base in ("", OFFICIAL_BASE_URL) else raw_cfg_base
+                    ),
                     "source": "config",
                     "created_at": None,
                 }
@@ -609,10 +610,8 @@ def _clean_base_url(base_url: str | None) -> str:
 
 
 def _infer_default_base_url(token: str | None) -> str:
-    text = str(token or "").strip()
-    if text.startswith("skr_"):
-        return TENSHIMOMONE_RELAY_BASE_URL
-    return OFFICIAL_BASE_URL
+    relay = get_registry().for_token(str(token or "").strip())
+    return relay.endpoint if relay else OFFICIAL_BASE_URL
 
 
 def _effective_entry_base_url(entry: dict[str, Any]) -> str:
@@ -633,9 +632,10 @@ def _clean_token(token: str, *, base_url: str = "") -> str:
     if any(ch.isspace() for ch in text):
         raise TokenStoreError("novelai_token_invalid", "token 里不能有空格或换行")
     if not looks_like_novelai_token(text, allow_custom_relay=is_relay_base_url(base_url)):
+        prefixes = "、".join(p["token_prefix"] for p in get_registry().presets())
         raise TokenStoreError(
             "novelai_token_invalid",
-            "不像有效的 NovelAI 或中转密钥（官方以 pst- 开头，星绘中转以 skr_ 开头）；账号密码请用「账号密码」导入",
+            f"请填写有效密钥（支持 {prefixes}）或指定自定义中转地址，账号密码请用「账号密码」导入",
         )
     return text
 
@@ -644,11 +644,12 @@ _JWT = re.compile(r"^[\w-]+\.[\w-]+\.[\w-]+$")
 
 
 def looks_like_novelai_token(text: str, *, allow_custom_relay: bool = False) -> bool:
-    """支持 NovelAI 官方 Token（pst-… / JWT）、星绘中转密钥（skr_…），以及显式指定中转地址时的自定义密钥。"""
+    """支持官方 Token、已注册的中转前缀，以及显式指定中转地址时的自定义密钥。"""
     if (text.startswith("pst-") and len(text) > 8) or bool(_JWT.match(text)):
         return True
-    if text.startswith("skr_") and len(text) > 8:
-        return True
+    relay = get_registry().for_token(text)
+    if relay:
+        return len(text) > max(8, len(relay.token_prefix)) and "@" not in text
     if allow_custom_relay and len(text) >= 8 and "@" not in text:
         return True
     return False

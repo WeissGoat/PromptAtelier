@@ -1,0 +1,15 @@
+# 这里只存公开线路信息。标准订阅接口可省略 usage_adapter。
+relays:
+  tenshimomone:
+    name: 星绘补给站中转
+    base_url: https://relay.tenshimomone.com
+    token_prefix: skr_
+    usage_adapter: tenshimomone
+
+  tiaoshu:
+    name: 鼠鼠小店中转
+    base_url: https://nai.tiaoshu.de
+    token_prefix: nai-
+    usage_adapter: tiaoshu
+    help_url: https://nai.tiaoshu.de/help
+    draw_url: https://nai.tiaoshu.de/tx

@@ -25,11 +25,13 @@ import {
   renameNovelAIToken,
 } from "../api/client";
 import type {
+  NovelAIRelayPreset,
   NovelAITokenEntry,
   NovelAITokenImportResult,
   NovelAITokenList,
   NovelAIUsageInfo,
 } from "../api/types";
+import { activationText, v5Quota } from "./novelaiUsage";
 
 type Props = {
   /** 当前生效的 token 变了（切换、添加、删除），外面重新查用量。 */
@@ -245,6 +247,12 @@ export function NovelAITokenManager({ onActiveChange }: Props) {
   }
 
   const tokens = list?.tokens ?? [];
+  const presets = list?.presets ?? [];
+  const prefixes = presets.map((p) => p.token_prefix).filter(Boolean).join(" / ");
+  const tokenText = newToken.trim().replace(/^Bearer\s+/i, "");
+  const selectedPreset = presets.find((p) =>
+    routeChoice === "auto" ? p.token_prefix && tokenText.startsWith(p.token_prefix) : p.base_url === routeChoice,
+  );
 
   return (
     <div className="novelai-token-manager">
@@ -306,6 +314,7 @@ export function NovelAITokenManager({ onActiveChange }: Props) {
       {tokens.length > 0 ? (
         <ul className="token-list">
           {tokens.map((entry) => {
+            const preset = presets.find((p) => p.base_url === entry.base_url);
             const busy = busyId === entry.id;
             const editing = editingId === entry.id;
             const confirming = confirmDeleteId === entry.id;
@@ -375,7 +384,7 @@ export function NovelAITokenManager({ onActiveChange }: Props) {
                     ) : null}
                     {entry.is_relay ? (
                       <span className="token-source" title={entry.base_url || "第三方中转"}>
-                        中转
+                        {preset?.label ?? "中转"}
                       </span>
                     ) : null}
                     {accountWaiting(entry) ? (
@@ -394,6 +403,7 @@ export function NovelAITokenManager({ onActiveChange }: Props) {
                     ) : (
                       <UsageMeta info={usages[entry.id]} />
                     )}
+                    <RelayLinks preset={preset} />
                   </span>
                 </div>
 
@@ -476,7 +486,7 @@ export function NovelAITokenManager({ onActiveChange }: Props) {
             aria-label="新 token 名称"
             maxLength={40}
             onChange={(e) => setNewName(e.target.value)}
-            placeholder="名称（可选，如：主力号 / 星绘中转）"
+            placeholder="名称（可选）"
             value={newName}
           />
           <input
@@ -484,7 +494,7 @@ export function NovelAITokenManager({ onActiveChange }: Props) {
             autoComplete="off"
             autoFocus
             onChange={(e) => setNewToken(e.target.value)}
-            placeholder="粘贴 pst-…（官方）或 skr_…（星绘中转）密钥"
+            placeholder={prefixes ? `粘贴密钥（${prefixes}）` : "粘贴 NovelAI 或中转密钥"}
             spellCheck={false}
             type="password"
             value={newToken}
@@ -494,19 +504,19 @@ export function NovelAITokenManager({ onActiveChange }: Props) {
             onChange={(e) => setRouteChoice(e.target.value)}
             value={routeChoice}
           >
-            <option value="auto">线路：自动识别（pst- 官网 / skr_ 星绘中转）</option>
-            {(
-              list?.presets ?? [
-                { label: "NovelAI 官方", base_url: "https://image.novelai.net" },
-                { label: "星绘补给站中转", base_url: "https://relay.tenshimomone.com" },
-              ]
-            ).map((preset) => (
+            <option value="auto">自动识别线路</option>
+            {presets.map((preset) => (
               <option key={preset.base_url} value={preset.base_url}>
-                {preset.label} ({preset.base_url.replace(/^https?:\/\//, "")})
+                {preset.label} {preset.token_prefix ? `(${preset.token_prefix}…)` : ""}
               </option>
             ))}
             <option value="custom">自定义中转地址…</option>
           </select>
+          {selectedPreset ? (
+            <span className="token-import-hint">
+              {selectedPreset.label} · {selectedPreset.base_url} <RelayLinks preset={selectedPreset} />
+            </span>
+          ) : null}
           {routeChoice === "custom" ? (
             <input
               aria-label="自定义中转地址"
@@ -588,6 +598,17 @@ export function NovelAITokenManager({ onActiveChange }: Props) {
   );
 }
 
+function RelayLinks({ preset }: { preset?: NovelAIRelayPreset }) {
+  if (!preset?.help_url && !preset?.draw_url) return null;
+  return (
+    <>
+      {preset.help_url && <a href={preset.help_url} target="_blank" rel="noreferrer">使用教程</a>}
+      {" "}
+      {preset.draw_url && <a href={preset.draw_url} target="_blank" rel="noreferrer">网页绘画</a>}
+    </>
+  );
+}
+
 const USAGE_CONCURRENCY = 4;
 // 有账号在后台排队登录时，多久刷新一次列表
 const LOGIN_POLL_MS = 3000;
@@ -655,6 +676,9 @@ function tierLabel(info: NovelAIUsageInfo): { text: string; tone: string; title:
     const invalid = /无效|过期|401|403/.test(info.error);
     return { text: invalid ? "失效" : "查询失败", tone: "danger", title: info.error };
   }
+  if (info.pending_activation) {
+    return { text: "待激活", tone: "muted", title: activationText(info) };
+  }
   if (!info.active || info.tier <= 0) {
     return { text: "无订阅", tone: "muted", title: "没有有效订阅，出图只能用点数" };
   }
@@ -701,8 +725,7 @@ function TierTag({ info, loading }: { info?: NovelAIUsageInfo; loading: boolean 
 
 function UsageMeta({ info }: { info?: NovelAIUsageInfo }) {
   if (!info || info.error) return null;
-  const v5Tone = info.usage_percent <= 0 ? "danger" : info.usage_percent <= 25 ? "warn" : "ok";
-  const hasRelayStamina = info.stamina_available != null && info.stamina_capacity != null;
+  const quota = v5Quota(info, 0);
   return (
     <>
       <span
@@ -711,18 +734,12 @@ function UsageMeta({ info }: { info?: NovelAIUsageInfo }) {
       >
         {info.anlas.toLocaleString()} 点
       </span>
-      {hasRelayStamina ? (
-        <span
-          className={`token-v5 ${info.stamina_available! <= 0 ? "danger" : "ok"}`}
-          title={`中转 V5 体力：${info.stamina_available}/${info.stamina_capacity}${info.stamina_daily ? `（日恢复 ${info.stamina_daily}）` : ""}`}
-        >
-          V5 {info.stamina_available}/{info.stamina_capacity}
-        </span>
-      ) : info.active && info.tier > 0 ? (
-        <span className={`token-v5 ${v5Tone}`} title="V5 会员免费额度剩余">
-          V5 {info.usage_percent.toFixed(0)}%
+      {quota.kind !== "percent" || (info.active && info.tier > 0) ? (
+        <span className={`token-v5 ${quota.tone}`} title={quota.detail}>
+          V5 {quota.value}
         </span>
       ) : null}
+      {info.pending_activation && <span>{activationText(info)}</span>}
     </>
   );
 }
