@@ -123,9 +123,31 @@ class BatchRunner:
         break_cfg = run_config.periodic_break
         cooldown_cfg = run_config.failure_cooldown
         tasks_since_break = 0
+        segment_started_at = time.monotonic()
         next_break_after = (
             random.randint(break_cfg.every_tasks_min, break_cfg.every_tasks_max)
             if break_cfg.enabled
+            else None
+        )
+        next_break_after_seconds = (
+            random.uniform(
+                break_cfg.every_minutes_min * 60.0,
+                break_cfg.every_minutes_max * 60.0,
+            )
+            if (
+                break_cfg.enabled
+                and break_cfg.every_minutes_min is not None
+                and break_cfg.every_minutes_max is not None
+            )
+            else None
+        )
+        breaks_since_long = 0
+        next_long_break_at = (
+            random.randint(
+                break_cfg.long_break_every_breaks_min,
+                break_cfg.long_break_every_breaks_max,
+            )
+            if (break_cfg.enabled and break_cfg.long_break_enabled)
             else None
         )
         for position, planned_task in enumerate(selected, start=1):
@@ -187,27 +209,66 @@ class BatchRunner:
                 if next_break_after is not None:
                     tasks_since_break += 1
                     has_more_tasks = position < total_selected and (image_budget is None or image_budget > 0)
-                    if has_more_tasks and tasks_since_break >= next_break_after:
-                        pause_seconds = random.uniform(
-                            break_cfg.pause_seconds_min,
-                            break_cfg.pause_seconds_max,
+                    active_seconds = max(0.0, time.monotonic() - segment_started_at)
+                    hit_tasks = tasks_since_break >= next_break_after
+                    hit_time = (
+                        next_break_after_seconds is not None
+                        and active_seconds >= next_break_after_seconds
+                    )
+                    if has_more_tasks and (hit_tasks or hit_time):
+                        trigger = "both" if (hit_tasks and hit_time) else ("tasks" if hit_tasks else "time")
+                        breaks_since_long += 1
+                        is_long_break = (
+                            next_long_break_at is not None
+                            and breaks_since_long >= next_long_break_at
                         )
+                        if is_long_break:
+                            break_kind = "long"
+                            pause_seconds = random.uniform(
+                                break_cfg.long_break_seconds_min,
+                                break_cfg.long_break_seconds_max,
+                            )
+                            breaks_since_long = 0
+                            next_long_break_at = random.randint(
+                                break_cfg.long_break_every_breaks_min,
+                                break_cfg.long_break_every_breaks_max,
+                            )
+                        else:
+                            break_kind = "short"
+                            pause_seconds = random.uniform(
+                                break_cfg.pause_seconds_min,
+                                break_cfg.pause_seconds_max,
+                            )
                         logger.info(
-                            "batch periodic break triggered completed_since_break=%s pause_seconds=%.1f",
+                            "batch periodic break triggered kind=%s trigger=%s completed_since_break=%s active_minutes=%.1f pause_seconds=%.1f",
+                            break_kind,
+                            trigger,
                             tasks_since_break,
+                            active_seconds / 60.0,
                             pause_seconds,
                         )
                         _emit_progress(
-                            f"[batch] periodic_break completed_since_break={tasks_since_break} "
+                            f"[batch] periodic_break kind={break_kind} trigger={trigger} "
+                            f"completed_since_break={tasks_since_break} "
+                            f"active_minutes={active_seconds / 60.0:.1f} "
                             f"pause_seconds={pause_seconds:.1f}"
                         )
                         if pause_seconds > 0:
                             time.sleep(pause_seconds)
                         tasks_since_break = 0
+                        segment_started_at = time.monotonic()
                         next_break_after = random.randint(
                             break_cfg.every_tasks_min,
                             break_cfg.every_tasks_max,
                         )
+                        if (
+                            break_cfg.every_minutes_min is not None
+                            and break_cfg.every_minutes_max is not None
+                        ):
+                            next_break_after_seconds = random.uniform(
+                                break_cfg.every_minutes_min * 60.0,
+                                break_cfg.every_minutes_max * 60.0,
+                            )
             if result["status"] == "failed":
                 consecutive_failures += 1
                 if run_config.stop_on_error:
@@ -280,6 +341,7 @@ class BatchRunner:
                         )
                         if sleep_seconds > 0:
                             time.sleep(sleep_seconds)
+                            segment_started_at = time.monotonic()
                 else:
                     consecutive_transient_failures = 0
 

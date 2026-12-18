@@ -2617,6 +2617,86 @@ class BatchCircuitBreakerTests(unittest.TestCase):
                 )
             self.assertEqual(sleeps_disabled, [])
 
+    def test_periodic_break_supports_time_trigger_and_occasional_long_break(self):
+        from tags_machine_core.batch.models import PeriodicBreakConfig
+
+        # 参数校验：every_minutes 必须成对配置
+        with self.assertRaises(ValueError):
+            PeriodicBreakConfig(enabled=True, every_minutes_min=30.0)
+        with self.assertRaises(ValueError):
+            PeriodicBreakConfig(enabled=True, long_break_seconds_min=1800.0, long_break_seconds_max=600.0)
+
+        # 场景1：每 1 组触发一次休息，每 3 轮穿插一次长歇（7 个任务 -> 触发 6 次休息：short, short, long, short, short, long）
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sleeps: list[float] = []
+            run_cfg = RunConfig(
+                periodic_break=PeriodicBreakConfig(
+                    enabled=True,
+                    every_tasks_min=1,
+                    every_tasks_max=1,
+                    pause_seconds_min=300.0,
+                    pause_seconds_max=300.0,
+                    long_break_enabled=True,
+                    long_break_every_breaks_min=3,
+                    long_break_every_breaks_max=3,
+                    long_break_seconds_min=1500.0,
+                    long_break_seconds_max=1500.0,
+                ),
+            )
+            with patch("tags_machine_core.batch.runner.time.sleep", side_effect=sleeps.append):
+                res = BatchRunner(executor=SuccessfulExecutor()).run_tasks(
+                    run_dir=root / "run_long",
+                    tasks=self._tasks(root, 7),
+                    config=_config(root),
+                    run_config=run_cfg,
+                )
+            self.assertEqual(res["counts"], {"succeeded": 7})
+            self.assertEqual(sleeps, [300.0, 300.0, 1500.0, 300.0, 300.0, 1500.0])
+
+        # 场景2：组数阈值很高（100组），但活跃时长每组推进 30 分钟 -> 第 2 组后满 60 分钟自动按时间触发
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clock = [1000.0]
+            sleeps_t: list[float] = []
+
+            class SlowClockExecutor:
+                def __init__(self):
+                    self._delegate = SuccessfulExecutor()
+
+                def execute(self, task, *, config, output_dir=None, mock=False, retry_sample=None):
+                    clock[0] += 1800.0  # 每组推进 30 分钟
+                    return self._delegate.execute(task, config=config, output_dir=output_dir)
+
+            def fake_sleep(sec: float) -> None:
+                sleeps_t.append(sec)
+                clock[0] += sec
+
+            run_cfg_t = RunConfig(
+                periodic_break=PeriodicBreakConfig(
+                    enabled=True,
+                    every_tasks_min=100,
+                    every_tasks_max=100,
+                    every_minutes_min=45.0,
+                    every_minutes_max=45.0,
+                    pause_seconds_min=240.0,
+                    pause_seconds_max=240.0,
+                ),
+            )
+            with (
+                patch("tags_machine_core.batch.runner.time.monotonic", side_effect=lambda: clock[0]),
+                patch("tags_machine_core.batch.runner.time.sleep", side_effect=fake_sleep),
+            ):
+                res_t = BatchRunner(executor=SlowClockExecutor()).run_tasks(
+                    run_dir=root / "run_time",
+                    tasks=self._tasks(root, 5),
+                    config=_config(root),
+                    run_config=run_cfg_t,
+                )
+            self.assertEqual(res_t["counts"], {"succeeded": 5})
+            # 5 个任务每 2 组满 60m (>=45m) 触发一次：在第 2、第 4 组后各歇一次
+            self.assertEqual(sleeps_t, [240.0, 240.0])
+
     def test_failure_cooldown_escalates_resets_on_success_and_skips_fatal_or_last(self):
         from tags_machine_core.batch.models import FailureCooldownConfig, RetryConfig
 

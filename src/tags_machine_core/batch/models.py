@@ -60,20 +60,45 @@ class FailureCooldownConfig(BaseModel):
 
 
 class PeriodicBreakConfig(BaseModel):
-    """每连续成功跑完若干组任务后自动随机小歇，打散长时间无人值守的机械节奏。"""
+    """每连续成功跑完若干组任务或连续活跃满一定时长后自动随机小歇，并可每隔若干轮穿插一次长歇。"""
 
     enabled: bool = False
     every_tasks_min: int = Field(default=25, ge=1)
     every_tasks_max: int = Field(default=40, ge=1)
+    every_minutes_min: float | None = Field(default=None, gt=0.0)
+    every_minutes_max: float | None = Field(default=None, gt=0.0)
     pause_seconds_min: float = Field(default=240.0, ge=0.0)
     pause_seconds_max: float = Field(default=600.0, ge=0.0)
+    long_break_enabled: bool = False
+    long_break_every_breaks_min: int = Field(default=3, ge=1)
+    long_break_every_breaks_max: int = Field(default=5, ge=1)
+    long_break_seconds_min: float = Field(default=1200.0, ge=0.0)
+    long_break_seconds_max: float = Field(default=2100.0, ge=0.0)
 
     @model_validator(mode="after")
     def _validate_ranges(self) -> PeriodicBreakConfig:
         if self.every_tasks_max < self.every_tasks_min:
             raise ValueError("periodic_break.every_tasks_max must be >= every_tasks_min")
+        if (self.every_minutes_min is None) != (self.every_minutes_max is None):
+            raise ValueError(
+                "periodic_break.every_minutes_min and every_minutes_max must both be set or both omitted"
+            )
+        if (
+            self.every_minutes_min is not None
+            and self.every_minutes_max is not None
+            and self.every_minutes_max < self.every_minutes_min
+        ):
+            raise ValueError("periodic_break.every_minutes_max must be >= every_minutes_min")
         if self.pause_seconds_max < self.pause_seconds_min:
             raise ValueError("periodic_break.pause_seconds_max must be >= pause_seconds_min")
+        if self.long_break_every_breaks_max < self.long_break_every_breaks_min:
+            raise ValueError(
+                "periodic_break.long_break_every_breaks_max must be >= long_break_every_breaks_min"
+            )
+        if self.long_break_seconds_max < self.long_break_seconds_min:
+            raise ValueError(
+                "periodic_break.long_break_seconds_max must be >= long_break_seconds_min"
+            )
         return self
 
 
