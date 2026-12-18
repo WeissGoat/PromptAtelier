@@ -60,6 +60,7 @@ export function VariantRecipeDrawer({
   const [directEditOpen, setDirectEditOpen] = useState(false);
   const [directCaseId, setDirectCaseId] = useState<string>(experiment.cases[0]?.id ?? "");
   const [directPromptText, setDirectPromptText] = useState("");
+  const [extractionError, setExtractionError] = useState("");
 
   // Parameter sweep modal state
   const [sweepKind, setSweepKind] = useState<SweepKind>("vibe_strength");
@@ -85,30 +86,19 @@ export function VariantRecipeDrawer({
       setIeDraft("");
     }
     setDirectEditOpen(false);
-  }, [selectedVariant?.id]);
+  }, [experiment.id, selectedVariant?.id]);
 
-  function commitPromptDiff(nextAdded: string, nextRemoved: string) {
+  function commitTagLists(key: "promptDiff" | "negativeDiff", nextAdded: string, nextRemoved: string) {
     if (!selectedVariant) return;
+    const original = selectedVariant[key];
     const added = parseTagList(nextAdded);
     const removed = parseTagList(nextRemoved);
+    if (added.join(", ") === (original?.added ?? []).join(", ") &&
+        removed.join(", ") === (original?.removed ?? []).join(", ")) return;
+    const hasRules = added.length || removed.length || original?.replaced?.length || original?.regexReplaces?.length;
     onUpdateVariant(
       selectedVariant.id,
-      {
-        promptDiff: added.length > 0 || removed.length > 0 ? { added, removed } : undefined,
-      },
-      true,
-    );
-  }
-
-  function commitNegativeDiff(nextAdded: string, nextRemoved: string) {
-    if (!selectedVariant) return;
-    const added = parseTagList(nextAdded);
-    const removed = parseTagList(nextRemoved);
-    onUpdateVariant(
-      selectedVariant.id,
-      {
-        negativeDiff: added.length > 0 || removed.length > 0 ? { added, removed } : undefined,
-      },
+      { [key]: hasRules ? { ...original, added, removed } : undefined },
       true,
     );
   }
@@ -168,6 +158,7 @@ export function VariantRecipeDrawer({
     if (!targetCase) return;
     setDirectCaseId(targetCase.id);
     setDirectPromptText(applyVariantTagDiff(targetCase.template.prompt || "", selectedVariant.promptDiff));
+    setExtractionError("");
     setDirectEditOpen(true);
   }
 
@@ -175,16 +166,33 @@ export function VariantRecipeDrawer({
     if (!selectedVariant) return;
     const targetCase = experiment.cases.find((c) => c.id === directCaseId) ?? experiment.cases[0];
     if (!targetCase) return;
-    const diff = computeTagDiff(targetCase.template.prompt || "", directPromptText);
-    setAddedDraft(diff.added.join(", "));
-    setRemovedDraft(diff.removed.join(", "));
+    const base = targetCase.template.prompt || "";
+    const target = tokenizePrompt(directPromptText).join(", ");
+    const reproducesTarget = (recipe: VariantSpec["promptDiff"]) =>
+      tokenizePrompt(applyVariantTagDiff(base, recipe)).join(", ") === target;
+    if (reproducesTarget(selectedVariant.promptDiff)) {
+      setDirectEditOpen(false);
+      return;
+    }
+    const { added, removed } = computeTagDiff(base, directPromptText);
+    let recipe: VariantSpec["promptDiff"] = { added, removed };
+    if (!reproducesTarget(recipe)) {
+      const count = Math.min(added.length, removed.length);
+      recipe = {
+        added: added.slice(count), removed: removed.slice(count),
+        replaced: removed.slice(0, count).map((from, index) => ({ from, to: added[index] })),
+      };
+      if (!reproducesTarget(recipe)) {
+        setExtractionError("当前增删和原位替换规则无法还原这段提示词的顺序，已保留原配方。");
+        return;
+      }
+    }
+    setAddedDraft(recipe.added.join(", "));
+    setRemovedDraft(recipe.removed.join(", "));
     onUpdateVariant(
       selectedVariant.id,
       {
-        promptDiff:
-          diff.added.length > 0 || diff.removed.length > 0
-            ? { added: diff.added, removed: diff.removed }
-            : undefined,
+        promptDiff: added.length || removed.length ? recipe : undefined,
       },
       true,
     );
@@ -364,10 +372,11 @@ export function VariantRecipeDrawer({
                       </div>
                       <textarea
                         className="cv2-textarea"
-                        onChange={(e) => setDirectPromptText(e.target.value)}
+                        onChange={(e) => { setDirectPromptText(e.target.value); setExtractionError(""); }}
                         rows={4}
                         value={directPromptText}
                       />
+                      {extractionError && <small role="alert">{extractionError}</small>}
                       <div className="cv2-direct-actions">
                         <button
                           className="cv2-btn secondary compact"
@@ -391,7 +400,7 @@ export function VariantRecipeDrawer({
                         <span>+ 新增 Tag</span>
                         <input
                           className="cv2-input"
-                          onBlur={() => commitPromptDiff(addedDraft, removedDraft)}
+                          onBlur={() => commitTagLists("promptDiff", addedDraft, removedDraft)}
                           onChange={(e) => setAddedDraft(e.target.value)}
                           placeholder="例如：film grain, soft lighting"
                           value={addedDraft}
@@ -401,7 +410,7 @@ export function VariantRecipeDrawer({
                         <span>- 删除 Tag</span>
                         <input
                           className="cv2-input"
-                          onBlur={() => commitPromptDiff(addedDraft, removedDraft)}
+                          onBlur={() => commitTagLists("promptDiff", addedDraft, removedDraft)}
                           onChange={(e) => setRemovedDraft(e.target.value)}
                           placeholder="例如：shiny skin, bokeh"
                           value={removedDraft}
@@ -421,7 +430,7 @@ export function VariantRecipeDrawer({
                       <span>N+ 新增负向 Tag</span>
                       <input
                         className="cv2-input"
-                        onBlur={() => commitNegativeDiff(negAddedDraft, negRemovedDraft)}
+                        onBlur={() => commitTagLists("negativeDiff", negAddedDraft, negRemovedDraft)}
                         onChange={(e) => setNegAddedDraft(e.target.value)}
                         placeholder="可选"
                         value={negAddedDraft}
@@ -431,7 +440,7 @@ export function VariantRecipeDrawer({
                       <span>N- 删除负向 Tag</span>
                       <input
                         className="cv2-input"
-                        onBlur={() => commitNegativeDiff(negAddedDraft, negRemovedDraft)}
+                        onBlur={() => commitTagLists("negativeDiff", negAddedDraft, negRemovedDraft)}
                         onChange={(e) => setNegRemovedDraft(e.target.value)}
                         placeholder="可选"
                         value={negRemovedDraft}

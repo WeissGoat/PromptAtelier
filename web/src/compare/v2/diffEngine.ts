@@ -4,12 +4,14 @@ import type {
   ActualCellDiff,
   CellOverride,
   CellResult,
+  CellSimilarity,
   CompareExperiment,
   DiffBadge,
   DiffGroup,
   DiffGroupItem,
   DiffKind,
   EffectiveResolvedCell,
+  ImageSimilarityScore,
   NumericOverride,
   SourceCase,
   SourceVibeSummary,
@@ -25,7 +27,7 @@ function roundNum(value: unknown, digits = 4): number | null {
 }
 
 function formatNumList(values: number[]): string {
-  return values.map((v) => String(roundNum(v, 3) ?? v)).join(", ");
+  return values.map((v) => String(roundNum(v, 4) ?? v)).join(", ");
 }
 
 function alignList(values: number[], count: number): number[] {
@@ -398,8 +400,10 @@ export function resolveCellEffective(
       const paths = vo.paths ?? [];
       const names = paths.map((p) => p.split(/[\\/]/).pop() || p);
       const cnt = Math.max(1, paths.length);
-      const effS = alignList(vo.strengths?.length ? vo.strengths : [0.6], cnt);
-      const effIe = alignList(vo.infoExtracted?.length ? vo.infoExtracted : [1.0], cnt);
+      const strengths = (vo.strengths ?? []).map(v => roundNum(v)).filter((v): v is number => v !== null);
+      const infoExtracted = (vo.infoExtracted ?? []).map(v => roundNum(v)).filter((v): v is number => v !== null);
+      const effS = alignList(strengths.length ? strengths : [0.6], cnt);
+      const effIe = alignList(infoExtracted.length ? infoExtracted : [1.0], cnt);
       const desc = names.join("+") || "image";
       effectiveVibe = {
         mode: "image_vibe",
@@ -685,6 +689,37 @@ export function getCaseDuplicateMap(
   return result;
 }
 
+export function formatSimilarityPercent(score?: ImageSimilarityScore | null): string | null {
+  if (!score || typeof score.similarity !== "number" || !Number.isFinite(score.similarity)) {
+    return null;
+  }
+  return `${(score.similarity * 100).toFixed(1)}%`;
+}
+
+export function pickPrimarySimilarity(
+  sim?: CellSimilarity | null,
+  isBaseline = false,
+): { label: string; kind: "baseline" | "source"; score: ImageSimilarityScore } | null {
+  if (!sim) return null;
+  if (!isBaseline && sim.vsBaseline && typeof sim.vsBaseline.similarity === "number") {
+    return { label: "基准", kind: "baseline", score: sim.vsBaseline };
+  }
+  if (sim.vsSource && typeof sim.vsSource.similarity === "number") {
+    return { label: "原图", kind: "source", score: sim.vsSource };
+  }
+  if (sim.vsBaseline && typeof sim.vsBaseline.similarity === "number") {
+    return { label: "基准", kind: "baseline", score: sim.vsBaseline };
+  }
+  return null;
+}
+
+export function similarityTone(value?: number | null): "high" | "mid" | "low" {
+  if (typeof value !== "number") return "mid";
+  if (value >= 0.96) return "high";
+  if (value < 0.88) return "low";
+  return "mid";
+}
+
 export function groupExperimentCellsByDiff(
   experiment: CompareExperiment,
   groupBy: "actual_diff" | "variant" = "actual_diff",
@@ -758,6 +793,7 @@ export function groupExperimentCellsByDiff(
         status: cell.status,
         rating: cell.rating,
         note: cell.note,
+        similarity: cell.similarity,
         isNoOp: resolved.isNoOp,
         actualDiff: resolved.actualDiff,
         actualDiffKey: resolved.actualDiffKey,
@@ -770,7 +806,21 @@ export function groupExperimentCellsByDiff(
     }
   }
 
-  return Array.from(groupsMap.values()).sort((a, b) => {
+  const resultGroups = Array.from(groupsMap.values());
+  for (const grp of resultGroups) {
+    const baseVals = grp.items
+      .map((it) => it.similarity?.vsBaseline?.similarity)
+      .filter((v): v is number => typeof v === "number" && Number.isFinite(v));
+    const srcVals = grp.items
+      .map((it) => it.similarity?.vsSource?.similarity)
+      .filter((v): v is number => typeof v === "number" && Number.isFinite(v));
+    grp.avgSimVsBaseline =
+      baseVals.length > 0 ? Math.round((baseVals.reduce((a, b) => a + b, 0) / baseVals.length) * 10000) / 10000 : null;
+    grp.avgSimVsSource =
+      srcVals.length > 0 ? Math.round((srcVals.reduce((a, b) => a + b, 0) / srcVals.length) * 10000) / 10000 : null;
+  }
+
+  return resultGroups.sort((a, b) => {
     if (a.isBaseline !== b.isBaseline) return a.isBaseline ? -1 : 1;
     if (b.totalCount !== a.totalCount) return b.totalCount - a.totalCount;
     return a.label.localeCompare(b.label);

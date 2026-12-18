@@ -15,6 +15,7 @@ export type BaseTemplate = {
     previewUrl?: string;
     filename?: string;
     sourcePath?: string;
+    sourceHash?: string;
   };
 };
 

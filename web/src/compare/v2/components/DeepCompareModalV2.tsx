@@ -15,7 +15,12 @@ import {
 import { useCallback, useEffect, useRef, useState, type MouseEvent, type WheelEvent } from "react";
 
 import { imageUrl } from "../../../api/client";
-import { formatActualDiffBadges } from "../diffEngine";
+import {
+  formatActualDiffBadges,
+  formatSimilarityPercent,
+  pickPrimarySimilarity,
+  similarityTone,
+} from "../diffEngine";
 import type { CellRating, ComparePairItem, DeepCompareVisualMode } from "../types";
 
 type DeepCompareModalV2Props = {
@@ -374,6 +379,20 @@ export function DeepCompareModalV2({
                   : ""}
               </span>
             ) : null}
+
+            {(() => {
+              const primary = pickPrimarySimilarity(currentItem.similarity, false);
+              const pct = formatSimilarityPercent(primary?.score);
+              if (!primary || !pct) return null;
+              return (
+                <span
+                  className={`cv2-sim-pill ${similarityTone(primary.score.similarity)}`}
+                  title={`dHash 距离: ${primary.score.dhashDistance ?? "-"}`}
+                >
+                  {primary.label}相似度 {pct} (dHash {primary.score.dhashDistance ?? "-"})
+                </span>
+              );
+            })()}
 
             {onNoteItem ? (
               <input

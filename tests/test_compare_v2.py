@@ -14,6 +14,7 @@ from tags_machine_core.contracts import GenerationResult, GeneratedImage, Render
 from tags_machine_core.execution import _hydrate_reference_images
 from tags_machine_core.web import create_app
 from tags_machine_core.web.services.compare_v2 import apply_tag_diff, resolve_cell_effective
+from tags_machine_core.web.services.job_manager import JobManager
 
 
 def _make_png(
@@ -204,6 +205,7 @@ class CompareV2ApiTest(TestCase):
             )
 
         self.app = create_app(
+            job_manager=JobManager(persist_dir=self.root / "jobs", persist_names={"compare-batch"}),
             compare_v2_dir=self.v2_dir,
             generation_executor=mock_executor,
         )
@@ -212,6 +214,45 @@ class CompareV2ApiTest(TestCase):
 
     def tearDown(self):
         self.tmp.cleanup()
+
+    def test_experiment_tags_aggregate_and_backfill_without_reordering(self):
+        store = self.app.state.compare_v2_store
+        artist = store.create_artist("artist")
+        template = {"prompt": "a", "negative": "b", "scale": 5, "vibeSummary": {"count": 1, "strengths": [0.5]}}
+        exp = store.create_experiment(
+            artist["id"], "mixed", cases=[{"id": "c", "template": template}],
+            variants=[
+                {"id": "base", "role": "baseline"},
+                {"id": "a", "role": "variant", "negativeDiff": {"removed": ["b"]}},
+                {"id": "b", "role": "variant", "paramOverrides": {"scale": {"mode": "set", "value": 6}},
+                 "vibeOverride": {"mode": "off"}},
+            ],
+        )
+        store.create_experiment(
+            artist["id"], "draft",
+            variants=[{"id": "v", "role": "variant", "paramOverrides": {"steps": 24}, "vibeOverride": {"mode": "inherit"}}],
+        )
+        original = store.get_index()["experiments"]
+        self.assertEqual(original[0]["experimentTags"], ["prompt", "params", "vibe"])
+        self.assertEqual(original[1]["experimentTags"], ["params"])
+        index = json.loads(store.index_path.read_text(encoding="utf-8"))
+        del index["experiments"][0]["experimentTags"]
+        store.index_path.write_text(json.dumps(index), encoding="utf-8")
+        self.assertEqual(self.client.get("/api/compare/v2/index").json()["experiments"], original)
+        self.assertEqual(json.loads(store.index_path.read_text(encoding="utf-8"))["experiments"], original)
+        self.assertEqual(store.get_experiment(exp["id"])["updatedAt"], exp["updatedAt"])
+
+    def test_experiment_tags_ignore_unchanged_values_and_include_cell_overrides(self):
+        store = self.app.state.compare_v2_store
+        artist = store.create_artist("artist")
+        exp = store.create_experiment(
+            artist["id"], "unchanged", cases=[{"id": "c", "template": {"prompt": "one", "steps": 28}}],
+            variants=[{"id": "v", "role": "variant", "paramOverrides": {"steps": 28},
+                       "promptDiff": {"removed": ["missing"]}, "importedVibeSignature": {"count": 0}}],
+        )
+        self.assertEqual(store.get_index()["experiments"][0]["experimentTags"], [])
+        store.patch_cell(exp["id"], "c", "v", {"cellOverride": {"prompt": "two", "seed": 42}})
+        self.assertEqual(store.get_index()["experiments"][0]["experimentTags"], ["prompt", "params"])
 
     def test_image_meta_inspect_extracts_artist_and_vibe(self):
         png_a = _make_png(
@@ -358,10 +399,10 @@ class CompareV2ApiTest(TestCase):
         ext_root = self.root / "ext_vibe_compare"
         sub1 = ext_root / "case_001"
         sub2 = ext_root / "case_002"
-        _make_png(sub1 / "img_0.png", artist="vibe_artist", vibe_imgs=["a", "b"], vibe_strengths=[0.15, 0.15])
+        _make_png(sub1 / "img_0.png", seed=101, artist="vibe_artist", vibe_imgs=["a", "b"], vibe_strengths=[0.15, 0.15])
         _make_png(sub1 / "img_1.png", artist="vibe_artist", vibe_imgs=["c", "b", "a"], vibe_strengths=[0.15, 0.15, 0.15])
         _make_png(sub1 / "img_2.png", artist="vibe_artist", vibe_imgs=["a"], vibe_strengths=[0.2])
-        _make_png(sub2 / "img_0.png", artist="vibe_artist", vibe_imgs=["a", "b"], vibe_strengths=[0.15, 0.15])
+        _make_png(sub2 / "img_0.png", seed=102, artist="vibe_artist", vibe_imgs=["a", "b"], vibe_strengths=[0.15, 0.15])
         _make_png(sub2 / "img_1.png", artist="vibe_artist", vibe_imgs=["c", "b", "a"], vibe_strengths=[0.15, 0.15, 0.15])
 
         scan = self.client.post("/api/compare/v2/import-folder/scan", json={"path": str(ext_root)}).json()
@@ -400,7 +441,7 @@ class CompareV2ApiTest(TestCase):
         # Append a second external folder into the same experiment: reuses matching variants & deduplicates
         ext_root2 = self.root / "ext_vibe_compare_2"
         sub3 = ext_root2 / "case_003"
-        _make_png(sub3 / "img_0.png", artist="vibe_artist", vibe_imgs=["a", "b"], vibe_strengths=[0.15, 0.15])
+        _make_png(sub3 / "img_0.png", seed=103, artist="vibe_artist", vibe_imgs=["a", "b"], vibe_strengths=[0.15, 0.15])
         _make_png(sub3 / "img_1.png", artist="vibe_artist", vibe_imgs=["c", "b", "a"], vibe_strengths=[0.15, 0.15, 0.15])
         _make_png(sub3 / "img_2.png", artist="vibe_artist", vibe_imgs=["a"], vibe_strengths=[0.35])
 
@@ -642,3 +683,302 @@ class CompareV2ApiTest(TestCase):
             self.assertTrue(c_file.is_file(), f"Missing {c_file}")
             self.assertEqual(a_file.read_text(encoding="utf-8"), c_file.read_text(encoding="utf-8"))
 
+    def test_experiment_similarity_auto_computation_and_backfill(self):
+        artist = self.client.post("/api/compare/v2/artists", json={"name": "sim_artist"}).json()
+        exp = self.client.post(
+            "/api/compare/v2/experiments",
+            json={"artistId": artist["id"], "name": "Similarity Test"},
+        ).json()
+        src_img = _make_png(self.root / "sim_src.png", artist="sim_artist", prompt="1girl, shiny skin", scale=6.0)
+        v_other = _make_png(self.root / "sim_var_pre.png", artist="sim_artist", prompt="1girl", scale=6.0)
+        # Make v_other slightly darker so similarity is < 1.0
+        Image.new("RGB", (64, 64), (120, 120, 120)).save(v_other, format="PNG")
+
+        var_remove = {
+            "id": "v_rm",
+            "name": "去高光",
+            "role": "variant",
+            "order": 1,
+            "visible": True,
+            "promptDiff": {"added": [], "removed": ["shiny skin"]},
+        }
+        exp["cases"] = [
+            {
+                "id": "c_sim",
+                "name": "sim_src",
+                "artist": "sim_artist",
+                "template": {
+                    "prompt": "1girl, shiny skin",
+                    "negative": "lowres",
+                    "seed": 77,
+                    "width": 64,
+                    "height": 64,
+                    "steps": 28,
+                    "scale": 6.0,
+                    "sampler": "k_euler",
+                    "model": "nai-diffusion-4-5-full",
+                    "sourceImage": {"filename": "sim_src.png", "sourcePath": str(src_img)},
+                },
+            }
+        ]
+        exp["variants"].append(var_remove)
+        # Pre-existing succeeded variant without similarity -> should backfill + get vsBaseline when baseline completes
+        exp["cells"] = {
+            "c_sim": {
+                "v_rm": {"status": "succeeded", "resultImage": {"path": str(v_other), "seed": 77}},
+            }
+        }
+        self.client.put(f"/api/compare/v2/experiments/{exp['id']}", json=exp)
+
+        # Backfill endpoint computes vsSource on v_rm
+        backfill = self.client.post(f"/api/compare/v2/experiments/{exp['id']}/compute-similarity", json={})
+        self.assertEqual(backfill.status_code, 200, backfill.text)
+        bf_data = backfill.json()
+        self.assertEqual(bf_data["updatedCells"], 1)
+        self.assertIsNotNone(bf_data["byVariant"][1]["avgSimVsSource"])
+
+        # Now run only the baseline cell; when it finishes, it computes its own vsSource AND refreshes v_rm's vsBaseline!
+        base_id = exp["variants"][0]["id"]
+        run_resp = self.client.post(
+            f"/api/compare/v2/experiments/{exp['id']}/run",
+            json={"variantIds": [base_id]},
+        )
+        self.assertEqual(run_resp.status_code, 200, run_resp.text)
+        job_id = run_resp.json()["id"]
+        for _ in range(40):
+            job = self.client.get(f"/api/jobs/{job_id}").json()
+            if job["status"] in ("succeeded", "failed", "cancelled"):
+                break
+            time.sleep(0.05)
+        self.assertEqual(job["status"], "succeeded")
+
+        after = self.client.get(f"/api/compare/v2/experiments/{exp['id']}").json()
+        self.assertIn("vsSource", after["cells"]["c_sim"][base_id]["similarity"])
+        self.assertIn("vsBaseline", after["cells"]["c_sim"]["v_rm"]["similarity"])
+
+        summary = self.client.get(f"/api/compare/v2/experiments/{exp['id']}/summary").json()
+        self.assertIsNotNone(summary["variants"][0]["avgSimVsSource"])
+        self.assertIsNotNone(summary["variants"][1]["avgSimVsBaseline"])
+        agg = self.client.get(f"/api/compare/v2/artists/{artist['id']}/diff-groups").json()
+        rm_grp = next(g for g in agg["groups"] if not g["isBaseline"])
+        self.assertIsNotNone(rm_grp["avgSimVsBaseline"])
+
+    def test_get_experiment_triggers_background_similarity_backfill(self) -> None:
+        from PIL import Image
+
+        src = self.root / "bg_src.png"
+        out_img = self.root / "bg_out.png"
+        Image.new("RGB", (64, 64), (110, 120, 130)).save(src)
+        Image.new("RGB", (64, 64), (115, 125, 135)).save(out_img)
+
+        artist = self.client.post("/api/compare/v2/artists", json={"name": "bg_sim_artist"}).json()
+        exp = self.client.post(
+            "/api/compare/v2/experiments",
+            json={
+                "artistId": artist["id"],
+                "name": "Background Similarity",
+                "cases": [
+                    {
+                        "id": "c_bg",
+                        "label": "bg case",
+                        "template": {
+                            "prompt": "1girl, bg",
+                            "negativePrompt": "lowres",
+                            "params": {"seed": 10},
+                            "sourceImage": {"sourcePath": str(src)},
+                        },
+                    }
+                ],
+            },
+        ).json()
+        base_id = exp["variants"][0]["id"]
+        exp["cells"] = {
+            "c_bg": {
+                base_id: {"status": "succeeded", "resultImage": {"path": str(out_img), "seed": 10}},
+            }
+        }
+        self.client.put(f"/api/compare/v2/experiments/{exp['id']}", json=exp)
+
+        # First GET triggers background backfill; subsequent GET observes populated similarity
+        self.client.get(f"/api/compare/v2/experiments/{exp['id']}")
+        sim_data = None
+        for _ in range(40):
+            cur = self.client.get(f"/api/compare/v2/experiments/{exp['id']}").json()
+            cell = cur["cells"]["c_bg"][base_id]
+            if isinstance(cell.get("similarity"), dict) and "vsSource" in cell["similarity"]:
+                sim_data = cell["similarity"]["vsSource"]
+                break
+            time.sleep(0.05)
+        self.assertIsNotNone(sim_data)
+        self.assertIn("similarity", sim_data)
+        self.assertIn("dhashDistance", sim_data)
+
+    def test_hash_deduplication_within_same_experiment_and_across_experiments(self) -> None:
+        import base64
+        import shutil
+
+        orig = _make_png(self.root / "hash_dedup" / "orig.png", artist="hash_artist", seed=9001)
+        copy_same_dir = self.root / "hash_dedup" / "copy_renamed.png"
+        shutil.copy2(orig, copy_same_dir)
+        copy_other_folder = self.root / "hash_dedup_folder_2" / "another_name.png"
+        copy_other_folder.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(orig, copy_other_folder)
+        distinct_img = _make_png(self.root / "hash_dedup" / "distinct.png", artist="hash_artist", seed=9002)
+
+        # Inspect returns identical source_hash regardless of upload filename
+        b64_data = "data:image/png;base64," + base64.b64encode(orig.read_bytes()).decode("ascii")
+        insp1 = self.client.post("/api/image-meta/inspect", json={"image_base64": b64_data, "filename": "a.png"}).json()
+        insp2 = self.client.post("/api/image-meta/inspect", json={"image_base64": b64_data, "filename": "b.png"}).json()
+        self.assertTrue(insp1.get("source_hash"))
+        self.assertEqual(insp1["source_hash"], insp2["source_hash"])
+
+        artist = self.client.post("/api/compare/v2/artists", json={"name": "hash_artist"}).json()
+        exp1 = self.client.post(
+            "/api/compare/v2/experiments",
+            json={"artistId": artist["id"], "name": "Exp One"},
+        ).json()
+        exp2 = self.client.post(
+            "/api/compare/v2/experiments",
+            json={"artistId": artist["id"], "name": "Exp Two"},
+        ).json()
+
+        # Importing orig + a renamed duplicate in one batch adds 1 and skips 1
+        imp1 = self.client.post(
+            f"/api/compare/v2/experiments/{exp1['id']}/cases/import",
+            json={"source": "paths", "paths": [str(orig), str(copy_same_dir)]},
+        )
+        self.assertEqual(imp1.status_code, 200, imp1.text)
+        self.assertEqual(imp1.json()["importedCount"], 1)
+        self.assertEqual(imp1.json()["skippedDuplicates"], 1)
+
+        # Appending external folder containing renamed copy skips it; folder with distinct image appends 1
+        append_dup = self.client.post(
+            "/api/compare/v2/import-folder/commit",
+            json={
+                "path": str(copy_other_folder.parent),
+                "artistMode": "single_artist",
+                "targetExperimentId": exp1["id"],
+            },
+        )
+        self.assertEqual(append_dup.status_code, 200, append_dup.text)
+        self.assertEqual(append_dup.json()["appended_cases"], 0)
+        self.assertEqual(append_dup.json()["skipped_duplicates"], 1)
+
+        # Importing the distinct image into exp1 succeeds, and importing orig into exp2 also succeeds
+        imp_distinct = self.client.post(
+            f"/api/compare/v2/experiments/{exp1['id']}/cases/import",
+            json={"source": "paths", "paths": [str(distinct_img)]},
+        )
+        self.assertEqual(imp_distinct.json()["importedCount"], 1)
+
+        imp_exp2 = self.client.post(
+            f"/api/compare/v2/experiments/{exp2['id']}/cases/import",
+            json={"source": "paths", "paths": [str(orig)]},
+        )
+        self.assertEqual(imp_exp2.json()["importedCount"], 1)
+        self.assertEqual(imp_exp2.json()["skippedDuplicates"], 0)
+
+    def test_high_resolution_thumbnail_tiers(self) -> None:
+        from tags_machine_core.web.services.result_index import THUMBNAIL_SIZES
+
+        self.assertIn(960, THUMBNAIL_SIZES)
+        self.assertIn(1280, THUMBNAIL_SIZES)
+        hi_res = self.root / "hi_res_src.png"
+        Image.new("RGB", (1400, 1800), (40, 80, 120)).save(hi_res)
+        self.client.app.state.result_index.add_root(hi_res.parent)
+        resp = self.client.get("/api/results/thumb", params={"path": str(hi_res), "size": 1280})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.headers.get("content-type"), "image/webp")
+
+    def test_import_cases_paths_supports_folders_quotes_artist_filter_and_skip_invalid(self) -> None:
+        folder = self.root / "pasted_dir"
+        match_1 = _make_png(folder / "m1.png", artist="path_artist", seed=501)
+        match_2 = _make_png(folder / "sub" / "m2.png", artist="path_artist", seed=502)
+        other_1 = _make_png(folder / "o1.png", artist="wrong_artist", seed=503)
+        single_file = _make_png(self.root / "single_match.png", artist="path_artist", seed=504)
+
+        artist = self.client.post("/api/compare/v2/artists", json={"name": "path_artist"}).json()
+        exp = self.client.post(
+            "/api/compare/v2/experiments",
+            json={"artistId": artist["id"], "name": "Path Import"},
+        ).json()
+
+        resp = self.client.post(
+            f"/api/compare/v2/experiments/{exp['id']}/cases/import",
+            json={
+                "source": "paths",
+                "paths": [f'"{folder}"', f"'{single_file}'", str(self.root / "missing_path.png")],
+                "recursive": True,
+                "skipInvalid": True,
+                "artistFilter": "path_artist",
+                "strictArtistMatch": True,
+            },
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        data = resp.json()
+        self.assertEqual(data["importedCount"], 3)
+        self.assertEqual(data["skippedDuplicates"], 0)
+        self.assertEqual(data["skippedArtistMismatch"], 1)
+        self.assertEqual(len(data["errors"]), 1)
+        self.assertIn("missing_path.png", data["errors"][0]["path"])
+
+        # Re-importing the same paths deduplicates all 3 matching files
+        again = self.client.post(
+            f"/api/compare/v2/experiments/{exp['id']}/cases/import",
+            json={
+                "source": "paths",
+                "paths": [str(match_1), str(match_2), str(other_1), str(single_file)],
+                "skipInvalid": True,
+            },
+        ).json()
+        self.assertEqual(again["importedCount"], 1)  # other_1 now added when artistFilter not set
+        self.assertEqual(again["skippedDuplicates"], 3)
+
+    def test_import_cases_paths_space_separated_and_dry_run_preview(self) -> None:
+        folder = self.root / "space_preview_dir"
+        p1 = _make_png(folder / "p1.png", artist="preview_artist", seed=601)
+        p2 = _make_png(folder / "p2.png", artist="preview_artist", seed=602)
+        p3 = _make_png(folder / "p3.png", artist="other_artist", seed=603)
+
+        artist = self.client.post("/api/compare/v2/artists", json={"name": "preview_artist"}).json()
+        exp = self.client.post(
+            "/api/compare/v2/experiments",
+            json={"artistId": artist["id"], "name": "Space & Preview"},
+        ).json()
+
+        # Pre-seed p1 so preview flags it as duplicate
+        self.client.post(
+            f"/api/compare/v2/experiments/{exp['id']}/cases/import",
+            json={"source": "paths", "paths": [str(p1)]},
+        )
+
+        # Pass space-separated paths in one string with dryRun=True
+        space_joined = f"{p1} {p2} {p3}"
+        preview = self.client.post(
+            f"/api/compare/v2/experiments/{exp['id']}/cases/import",
+            json={"source": "paths", "paths": [space_joined], "dryRun": True, "skipInvalid": True},
+        )
+        self.assertEqual(preview.status_code, 200, preview.text)
+        pdata = preview.json()
+        self.assertTrue(pdata["dryRun"])
+        self.assertEqual(pdata["totalScanned"], 3)
+        self.assertEqual(pdata["importedCount"], 2)
+        self.assertEqual(pdata["skippedDuplicates"], 1)
+        self.assertEqual(len(pdata["previewItems"]), 3)
+        statuses = {item["filename"]: item["status"] for item in pdata["previewItems"]}
+        self.assertEqual(statuses["p1.png"], "duplicate")
+        self.assertEqual(statuses["p2.png"], "ready")
+        self.assertEqual(statuses["p3.png"], "ready")
+
+        # Verify dryRun did not persist any new cases
+        exp_after = self.client.get(f"/api/compare/v2/experiments/{exp['id']}").json()
+        self.assertEqual(len(exp_after["cases"]), 1)
+
+        # Now actually commit using the same space-joined string
+        committed = self.client.post(
+            f"/api/compare/v2/experiments/{exp['id']}/cases/import",
+            json={"source": "paths", "paths": [space_joined], "skipInvalid": True},
+        ).json()
+        self.assertFalse(committed["dryRun"])
+        self.assertEqual(committed["importedCount"], 2)
+        self.assertEqual(committed["skippedDuplicates"], 1)

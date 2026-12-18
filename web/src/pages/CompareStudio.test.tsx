@@ -17,6 +17,7 @@ const mockIndex = {
       id: "exp_1",
       artistId: "artist_1",
       name: "去高光与 Vibe 测试",
+      experimentTags: ["prompt", "params", "vibe"],
       caseCount: 2,
       variantCount: 2,
       runnableCount: 3,
@@ -101,10 +102,15 @@ const mockExperiment = {
       var_base: {
         status: "succeeded",
         resultImage: { path: "output/r_base.png", seed: 1001 },
+        similarity: { vsSource: { similarity: 0.991, dhashDistance: 0 } },
       },
       var_clean: {
         status: "succeeded",
         resultImage: { path: "output/r_clean.png", seed: 1001 },
+        similarity: {
+          vsBaseline: { similarity: 0.924, dhashDistance: 3 },
+          vsSource: { similarity: 0.918, dhashDistance: 4 },
+        },
       },
     },
     case_2: {
@@ -169,14 +175,20 @@ describe("CompareStudio v2", () => {
     });
 
     expect(screen.queryByText("发现旧版对比存档")).toBeNull();
+    expect(Array.from(screen.getByLabelText("实验标签").children, (tag) => tag.textContent))
+      .toEqual(["提示词", "参数", "Vibe"]);
     expect(screen.getByTestId("cv2-brief-banner")).toBeTruthy();
     expect(screen.getByText(/测试去掉 shiny skin 是否能缓解油腻高光/)).toBeTruthy();
     expect(screen.getByRole("button", { name: /同步/ })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /计算相似度/ })).toBeNull();
+    expect(screen.getAllByText(/92\.4%/).length).toBeGreaterThanOrEqual(1);
     expect(screen.getAllByText("动画_电影感_nai4_改3").length).toBeGreaterThanOrEqual(1);
     expect(screen.getByRole("button", { name: /导入目录新建实验/ })).toBeTruthy();
     expect(screen.getByRole("button", { name: /追加对比目录/ })).toBeTruthy();
     expect(screen.getByText("homura_01")).toBeTruthy();
     expect(screen.getByText("nanoha_02")).toBeTruthy();
+    expect(screen.getByText("#1")).toBeTruthy();
+    expect(screen.getByText("#2")).toBeTruthy();
     // case_2 does not contain shiny skin, so actual diff marks it as skipped
     expect(screen.getAllByText("无实际差异 (跳过)").length).toBeGreaterThanOrEqual(1);
 
@@ -187,6 +199,22 @@ describe("CompareStudio v2", () => {
     });
     window.dispatchEvent(dragOverEvt);
     expect(dragOverEvt.defaultPrevented).toBe(true);
+  });
+
+  it("keeps source, baseline and variant thumbnails at the same resolution as the matrix slider changes", async () => {
+    setupFetchMock();
+    render(<CompareStudio />);
+
+    const source = await screen.findByAltText("homura_01");
+    const baseline = screen.getByAltText("homura_01 - 对照组 (基准)");
+    const variant = screen.getByAltText("homura_01 - 去高光");
+    const sizes = () => [source, baseline, variant].map((img) =>
+      Number(new URL(img.getAttribute("src")!, window.location.href).searchParams.get("size")),
+    );
+    expect(sizes()).toEqual([480, 480, 480]);
+
+    fireEvent.change(screen.getByRole("slider", { name: /缩略图/ }), { target: { value: "480" } });
+    expect(sizes()).toEqual([720, 720, 720]);
   });
 
   it("switches across Matrix, Group by Diff, and Case Focus views and opens Recipe Drawer & Deep Compare", async () => {
@@ -271,5 +299,298 @@ describe("CompareStudio v2", () => {
     fireEvent.click(screen.getByRole("button", { name: "下一行" }));
     expect(dialog.textContent).toContain("nanoha_02 · 底图原图");
     expect(dialog.textContent).toContain("2/2 行");
+  });
+
+  it("opens PureGalleryView with original images by default, supports HD 1280 toggle and layered Esc close", async () => {
+    setupFetchMock();
+    render(<CompareStudio />);
+
+    await waitFor(() => {
+      expect(screen.getByText("homura_01")).toBeTruthy();
+    });
+
+    // Multiple entries (toolbar + matrix bar) can open 纯图大视图
+    const galleryBtns = screen.getAllByRole("button", { name: /纯图大视图/ });
+    expect(galleryBtns.length).toBeGreaterThanOrEqual(1);
+    fireEvent.click(galleryBtns[0]);
+
+    const gallery = await screen.findByTestId("cv2-pure-gallery");
+    expect(gallery.textContent).toContain("第 1 / 2 组");
+
+    // Uses original image URL by default
+    const imgs = gallery.querySelectorAll("img");
+    expect(imgs.length).toBeGreaterThanOrEqual(2);
+    expect(imgs[0].getAttribute("src")).toContain("/results/image");
+
+    // Toggle quality to 高清 1280 -> switches to /results/thumb?...&size=1280
+    fireEvent.click(screen.getByRole("button", { name: "高清 1280" }));
+    const hdImgs = gallery.querySelectorAll("img");
+    expect(hdImgs[0].getAttribute("src")).toContain("/results/thumb");
+    expect(hdImgs[0].getAttribute("src")).toContain("size=1280");
+
+    // Toggle off 底图原图 column
+    fireEvent.click(screen.getByRole("button", { name: "底图原图" }));
+    expect(gallery.querySelectorAll('img[alt*="底图原图"]').length).toBe(0);
+
+    // Click an image to open ImageDetailDialog; first Esc closes detail only, second Esc closes PureGalleryView
+    const galleryVariantImgs = gallery.querySelectorAll("img");
+    fireEvent.click(galleryVariantImgs[0]);
+    const dialog = await screen.findByRole("dialog", { name: "图片详情" });
+    expect(dialog).toBeTruthy();
+
+    fireEvent.keyDown(document, { key: "Escape" });
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog", { name: "图片详情" })).toBeNull();
+    });
+    expect(screen.getByTestId("cv2-pure-gallery")).toBeTruthy();
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => {
+      expect(screen.queryByTestId("cv2-pure-gallery")).toBeNull();
+    });
+  });
+
+  it("opens PureGalleryView scrolled and highlighted to a specific row or cell from MatrixView", async () => {
+    setupFetchMock();
+    render(<CompareStudio />);
+
+    await waitFor(() => {
+      expect(screen.getByText("nanoha_02")).toBeTruthy();
+    });
+
+    // Click row 2 ("nanoha_02") 大视图 button
+    fireEvent.click(screen.getByTitle("在纯图大视图中定位到第 2 组"));
+    const galleryRowTarget = await screen.findByTestId("cv2-pure-gallery");
+    expect(galleryRowTarget.textContent).toContain("第 2 / 2 组");
+    const rowEl = galleryRowTarget.querySelector('[data-case-id="case_2"]');
+    expect(rowEl?.className).toContain("highlighted");
+
+    fireEvent.click(screen.getByRole("button", { name: /退出/ }));
+    await waitFor(() => {
+      expect(screen.queryByTestId("cv2-pure-gallery")).toBeNull();
+    });
+
+    // Click specific cell ("case_1", "var_clean") 大视图 button
+    const cellJumpBtns = screen.getAllByTitle("在纯图大视图中定位到此图");
+    fireEvent.click(cellJumpBtns[1]);
+    const galleryCellTarget = await screen.findByTestId("cv2-pure-gallery");
+    const highlightedCell = galleryCellTarget.querySelector(
+      '[data-case-id="case_1"] [data-variant-id="var_clean"]',
+    );
+    expect(highlightedCell?.className).toContain("highlighted");
+  });
+
+  it("uploads files via FormData, skips failed reads cleanly, and supports filtering out mismatched artists", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes("/compare/v2/index")) {
+        return new Response(JSON.stringify(mockIndex), { status: 200 });
+      }
+      if (url.includes("/compare/v2/experiments/exp_1")) {
+        return new Response(JSON.stringify(mockExperiment), { status: 200 });
+      }
+      if (url.includes("/image-meta/inspect")) {
+        const body = init?.body;
+        expect(body).toBeInstanceOf(FormData);
+        const uploaded = (body as FormData).get("file") as File | null;
+        const name = uploaded?.name || "unknown.png";
+        if (name === "broken.png") {
+          return new Response(JSON.stringify({ detail: "corrupted image" }), { status: 400 });
+        }
+        return new Response(
+          JSON.stringify({
+            filename: name,
+            source_path: `output/${name}`,
+            source_hash: `hash_${name}`,
+            dimensions: { width: 1024, height: 1024 },
+            prompt: "1girl, solo",
+            negative_prompt: "lowres",
+            seed: 4242,
+            steps: 28,
+            scale: 6.0,
+            sampler: "k_euler_ancestral",
+            model: "nai-diffusion-4-5-full",
+            artist: name === "same_artist.png" ? "动画_电影感_nai4_改3" : "other_artist",
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    });
+
+    render(<CompareStudio />);
+    await waitFor(() => {
+      expect(screen.getByText("homura_01")).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /导入底图/ }));
+    const dialog = await screen.findByRole("dialog");
+    const fileInput = dialog.querySelector('input[type="file"]') as HTMLInputElement;
+    expect(fileInput).toBeTruthy();
+
+    const files = [
+      new File(["a"], "same_artist.png", { type: "image/png" }),
+      new File(["b"], "other_artist.png", { type: "image/png" }),
+      new File(["c"], "broken.png", { type: "image/png" }),
+    ];
+    fireEvent.change(fileInput, { target: { files } });
+
+    await waitFor(() => {
+      expect(screen.getByText("非当前画风")).toBeTruthy();
+      expect(screen.getByRole("button", { name: /重试/ })).toBeTruthy();
+      expect(
+        screen.getByRole("button", { name: /导入 2 张底图（跳过 1 张失败）/ }),
+      ).toBeTruthy();
+    });
+
+    // Enable "跳过非当前画风"
+    fireEvent.click(screen.getByLabelText(/跳过非当前画风/));
+    expect(screen.getByText("非当前画风，将跳过")).toBeTruthy();
+    expect(
+      screen.getByRole("button", { name: /导入 1 张底图（跳过 1 张非当前画风、1 张失败）/ }),
+    ).toBeTruthy();
+    expect(fetchSpy).toHaveBeenCalled();
+  });
+
+  it("imports cases directly from pasted local folder/file paths with space splitting, preview, and artist filter", async () => {
+    const requestBodies: Array<Record<string, unknown>> = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes("/compare/v2/index")) {
+        return new Response(JSON.stringify(mockIndex), { status: 200 });
+      }
+      if (url.includes("/compare/v2/experiments/exp_1/cases/import")) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        requestBodies.push(body);
+        if (body.dryRun) {
+          return new Response(
+            JSON.stringify({
+              experimentId: "exp_1",
+              source: "paths",
+              dryRun: true,
+              totalScanned: 3,
+              importedCount: 2,
+              skippedDuplicates: 1,
+              skippedArtistMismatch: 0,
+              artists: [
+                { name: "动画_电影感_nai4_改3", count: 2 },
+                { name: "other_artist", count: 1 },
+              ],
+              errors: [],
+              previewItems: [
+                {
+                  name: "dup",
+                  filename: "dup.png",
+                  path: "D:\\AI\\design\\dup.png",
+                  artist: "动画_电影感_nai4_改3",
+                  seed: 1001,
+                  scale: 6.0,
+                  vibeCount: 1,
+                  status: "duplicate",
+                },
+                {
+                  name: "single",
+                  filename: "single.png",
+                  path: "D:\\AI\\design\\single.png",
+                  artist: "动画_电影感_nai4_改3",
+                  seed: 1002,
+                  scale: 6.0,
+                  vibeCount: 0,
+                  status: "ready",
+                },
+                {
+                  name: "other",
+                  filename: "other.png",
+                  path: "D:\\AI\\design\\other.png",
+                  artist: "other_artist",
+                  seed: 1003,
+                  scale: 5.5,
+                  vibeCount: 0,
+                  status: "ready",
+                },
+              ],
+              hasMorePreview: false,
+              totalCases: 2,
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            experimentId: "exp_1",
+            source: "paths",
+            dryRun: false,
+            importedCount: 1,
+            skippedDuplicates: 1,
+            skippedArtistMismatch: 1,
+            errors: [],
+            totalCases: 3,
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/compare/v2/experiments/exp_1")) {
+        return new Response(JSON.stringify(mockExperiment), { status: 200 });
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    });
+
+    render(<CompareStudio />);
+    await waitFor(() => {
+      expect(screen.getByText("homura_01")).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /导入底图/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /粘贴本地路径/ }));
+
+    const textarea = screen.getByLabelText("本地路径列表");
+    fireEvent.change(textarea, {
+      target: {
+        value:
+          "D:\\AI\\design\\dup.png D:\\AI\\design\\single.png D:\\AI\\design\\other.png",
+      },
+    });
+    expect(screen.getByText(/已识别 3 条路径/)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: /扫描预览 \(3\)/ }));
+    await waitFor(() => {
+      expect(screen.getByText(/预览结果：共 3 张 · 将导入 2 张 · 重复跳过 1 张/)).toBeTruthy();
+      expect(screen.getByText("非当前画风")).toBeTruthy();
+      expect(screen.getByText("重复，将跳过")).toBeTruthy();
+    });
+
+    // Toggling 跳过非当前画风 dynamically updates preview counts & badges
+    fireEvent.click(screen.getByLabelText(/跳过非当前画风/));
+    expect(
+      screen.getByText(/预览结果：共 3 张 · 将导入 1 张 · 重复跳过 1 张 · 非当前画风跳过 1 张/),
+    ).toBeTruthy();
+    expect(screen.getByText("非当前画风，将跳过")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: /确认导入 1 张底图/ }));
+    await waitFor(() => {
+      expect(screen.getByText(/导入完成：新增 1 张 · 跳过重复 1 张 · 跳过非当前画风 1 张/)).toBeTruthy();
+    });
+
+    expect(requestBodies).toHaveLength(2);
+    expect(requestBodies[0].dryRun).toBe(true);
+    expect(requestBodies[0].paths).toEqual([
+      "D:\\AI\\design\\dup.png",
+      "D:\\AI\\design\\single.png",
+      "D:\\AI\\design\\other.png",
+    ]);
+    expect(requestBodies[1]).toEqual({
+      source: "paths",
+      paths: [
+        "D:\\AI\\design\\dup.png",
+        "D:\\AI\\design\\single.png",
+        "D:\\AI\\design\\other.png",
+      ],
+      recursive: true,
+      artistFilter: "动画_电影感_nai4_改3",
+      strictArtistMatch: true,
+      dedupe: true,
+      skipInvalid: true,
+      limit: 0,
+    });
   });
 });

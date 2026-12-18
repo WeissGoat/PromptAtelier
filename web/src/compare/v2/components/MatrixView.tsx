@@ -3,6 +3,7 @@ import {
   Columns,
   Eye,
   Loader2,
+  Maximize2,
   Play,
   Star,
   Trash2,
@@ -15,8 +16,11 @@ import type { ImageDetailItem, ImageDetailSeries } from "../../../components/Ima
 import {
   formatActualDiffBadges,
   formatActualDiffLabel,
+  formatSimilarityPercent,
   formatVariantBadges,
   getCaseDuplicateMap,
+  pickPrimarySimilarity,
+  similarityTone,
 } from "../diffEngine";
 import type {
   CellRating,
@@ -37,6 +41,7 @@ type MatrixViewProps = {
   onToggleVariantVisible: (variantId: string, visible: boolean) => void;
   onOpenDeepCompare: (items: ComparePairItem[], startIndex: number) => void;
   onOpenImageDetail: (payload: OpenCompareDetailPayload) => void;
+  onOpenPureGallery?: (target?: { caseId?: string; variantId?: string }) => void;
 };
 
 export function MatrixView({
@@ -48,8 +53,11 @@ export function MatrixView({
   onToggleVariantVisible,
   onOpenDeepCompare,
   onOpenImageDetail,
+  onOpenPureGallery,
 }: MatrixViewProps) {
   const [thumbSize, setThumbSize] = useState(200);
+  const dpr = typeof window !== "undefined" ? Math.min(2, window.devicePixelRatio || 1) : 1;
+  const thumbLongEdge = Math.min(960, Math.max(480, Math.round(thumbSize * dpr * 1.5)));
   const [stickyBaseline, setStickyBaseline] = useState(true);
   const [pageSize, setPageSize] = useState(20);
   const [page, setPage] = useState(0);
@@ -75,6 +83,11 @@ export function MatrixView({
     );
   }, [experiment.cases, searchQuery]);
 
+  const caseIndexMap = useMemo(
+    () => new Map(experiment.cases.map((c, idx) => [c.id, idx])),
+    [experiment.cases],
+  );
+
   const totalPages = pageSize <= 0 ? 1 : Math.max(1, Math.ceil(filteredCases.length / pageSize));
   const safePage = Math.min(page, totalPages - 1);
   const pagedCases = useMemo(() => {
@@ -85,10 +98,20 @@ export function MatrixView({
   const columnStats = useMemo(() => {
     const map = new Map<
       string,
-      { succeeded: number; runnable: number; star: number; pass: number; fail: number }
+      {
+        succeeded: number;
+        runnable: number;
+        star: number;
+        pass: number;
+        fail: number;
+        avgSimBase: number | null;
+        avgSimSrc: number | null;
+      }
     >();
+    const simBuckets = new Map<string, { base: number[]; src: number[] }>();
     for (const v of experiment.variants) {
-      map.set(v.id, { succeeded: 0, runnable: 0, star: 0, pass: 0, fail: 0 });
+      map.set(v.id, { succeeded: 0, runnable: 0, star: 0, pass: 0, fail: 0, avgSimBase: null, avgSimSrc: null });
+      simBuckets.set(v.id, { base: [], src: [] });
     }
     for (const sc of experiment.cases) {
       const row = experiment.cells[sc.id] ?? {};
@@ -100,7 +123,20 @@ export function MatrixView({
         const cell = row[v.id];
         if (cell?.status === "succeeded" && cell.resultImage?.path) entry.succeeded += 1;
         if (cell?.rating) entry[cell.rating] += 1;
+        const bucket = simBuckets.get(v.id)!;
+        if (typeof cell?.similarity?.vsBaseline?.similarity === "number") {
+          bucket.base.push(cell.similarity.vsBaseline.similarity);
+        }
+        if (typeof cell?.similarity?.vsSource?.similarity === "number") {
+          bucket.src.push(cell.similarity.vsSource.similarity);
+        }
       }
+    }
+    for (const v of experiment.variants) {
+      const entry = map.get(v.id)!;
+      const bucket = simBuckets.get(v.id)!;
+      entry.avgSimBase = bucket.base.length > 0 ? bucket.base.reduce((a, b) => a + b, 0) / bucket.base.length : null;
+      entry.avgSimSrc = bucket.src.length > 0 ? bucket.src.reduce((a, b) => a + b, 0) / bucket.src.length : null;
     }
     return map;
   }, [experiment.cases, experiment.cells, experiment.variants]);
@@ -213,6 +249,7 @@ export function MatrixView({
         },
         rating: rCell.rating,
         note: rCell.note,
+        similarity: rCell.similarity,
       });
     }
 
@@ -241,7 +278,7 @@ export function MatrixView({
           <label style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
             <span>缩略图</span>
             <input
-              max={340}
+              max={480}
               min={130}
               onChange={(e) => setThumbSize(Number(e.target.value))}
               step={10}
@@ -258,6 +295,16 @@ export function MatrixView({
             />
             <span>固定对照组列</span>
           </label>
+          {onOpenPureGallery ? (
+            <button
+              className="cv2-btn secondary compact"
+              onClick={() => onOpenPureGallery()}
+              title="全屏纯图大视图：只看高清大图、向下无缝滚动 (快捷键 F)"
+              type="button"
+            >
+              <Maximize2 size={13} /> 纯图大视图
+            </button>
+          ) : null}
         </div>
 
         <div className="cv2-view-bar-group">
@@ -370,6 +417,11 @@ export function MatrixView({
                         <div className="cv2-col-stats">
                           <span>
                             出图 {stats.succeeded}/{stats.runnable}
+                            {variant.role !== "baseline" && stats.avgSimBase != null
+                              ? ` · 基准 ${(stats.avgSimBase * 100).toFixed(1)}%`
+                              : stats.avgSimSrc != null
+                              ? ` · 原图 ${(stats.avgSimSrc * 100).toFixed(1)}%`
+                              : ""}
                           </span>
                           <span>
                             ★{stats.star} ✓{stats.pass} ✗{stats.fail}
@@ -389,6 +441,7 @@ export function MatrixView({
               const dupMap = getCaseDuplicateMap(sourceCase, experiment.variants, row);
               const sourcePath = sourceCase.template.sourceImage?.sourcePath;
               const vibeCount = sourceCase.template.vibeSummary?.count ?? 0;
+              const caseNum = (caseIndexMap.get(sourceCase.id) ?? 0) + 1;
 
               return (
                 <tr key={sourceCase.id}>
@@ -403,11 +456,14 @@ export function MatrixView({
                           <img
                             alt={sourceCase.name}
                             loading="lazy"
-                            src={thumbUrl(sourcePath, 240)}
+                            src={thumbUrl(sourcePath, thumbLongEdge)}
                           />
                         </div>
                       ) : null}
                       <div className="cv2-case-title-row">
+                        <span className="cv2-case-index" title={`第 ${caseNum} 组`}>
+                          #{caseNum}
+                        </span>
                         <span className="cv2-case-name" title={sourceCase.name}>
                           {sourceCase.name}
                         </span>
@@ -429,19 +485,32 @@ export function MatrixView({
                           </span>
                         ) : null}
                       </div>
-                      <button
-                        className="cv2-btn secondary compact"
-                        disabled={isRunning}
-                        onClick={() =>
-                          onRunCells(
-                            visibleVariants.map((v) => ({ caseId: sourceCase.id, variantId: v.id })),
-                            true,
-                          )
-                        }
-                        type="button"
-                      >
-                        <Play size={11} /> 跑本行未完成
-                      </button>
+                      <div style={{ display: "flex", gap: 4 }}>
+                        <button
+                          className="cv2-btn secondary compact"
+                          disabled={isRunning}
+                          onClick={() =>
+                            onRunCells(
+                              visibleVariants.map((v) => ({ caseId: sourceCase.id, variantId: v.id })),
+                              true,
+                            )
+                          }
+                          style={{ flex: 1 }}
+                          type="button"
+                        >
+                          <Play size={11} /> 跑本行未完成
+                        </button>
+                        {onOpenPureGallery ? (
+                          <button
+                            className="cv2-btn secondary compact"
+                            onClick={() => onOpenPureGallery({ caseId: sourceCase.id })}
+                            title={`在纯图大视图中定位到第 ${caseNum} 组`}
+                            type="button"
+                          >
+                            <Maximize2 size={11} /> 大视图
+                          </button>
+                        ) : null}
+                      </div>
                     </div>
                   </td>
 
@@ -477,7 +546,7 @@ export function MatrixView({
                                   alt={`${sourceCase.name} - ${variant.name}`}
                                   loading="lazy"
                                   onClick={() => openRowDetail(sourceCase.id, cell.resultImage!.path)}
-                                  src={thumbUrl(cell.resultImage.path, Math.min(480, Math.max(240, thumbSize * 2)))}
+                                  src={thumbUrl(cell.resultImage.path, thumbLongEdge)}
                                 />
                                 <div className="cv2-cell-overlay">
                                   {!isBaseline ? (
@@ -505,6 +574,18 @@ export function MatrixView({
                                   >
                                     <Eye size={11} /> 详情
                                   </button>
+                                  {onOpenPureGallery ? (
+                                    <button
+                                      className="cv2-overlay-btn"
+                                      onClick={() =>
+                                        onOpenPureGallery({ caseId: sourceCase.id, variantId: variant.id })
+                                      }
+                                      title="在纯图大视图中定位到此图"
+                                      type="button"
+                                    >
+                                      <Maximize2 size={11} /> 大视图
+                                    </button>
+                                  ) : null}
                                   <button
                                     className="cv2-overlay-btn"
                                     disabled={isRunning}
@@ -570,10 +651,29 @@ export function MatrixView({
                           </div>
 
                           <div className="cv2-cell-footer">
-                            <span className="cv2-hint">
+                            <span className="cv2-hint" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
                               {cell.resultImage?.durationMs
                                 ? `${(cell.resultImage.durationMs / 1000).toFixed(1)}s`
                                 : ""}
+                              {(() => {
+                                const primary = pickPrimarySimilarity(cell.similarity, isBaseline);
+                                const pct = formatSimilarityPercent(primary?.score);
+                                if (!primary || !pct) return null;
+                                const vsBasePct = formatSimilarityPercent(cell.similarity?.vsBaseline);
+                                const vsSrcPct = formatSimilarityPercent(cell.similarity?.vsSource);
+                                const tooltipParts = [
+                                  vsBasePct ? `vs 对照组: ${vsBasePct} (dHash ${cell.similarity?.vsBaseline?.dhashDistance ?? "-"})` : null,
+                                  vsSrcPct ? `vs 原图: ${vsSrcPct} (dHash ${cell.similarity?.vsSource?.dhashDistance ?? "-"})` : null,
+                                ].filter(Boolean);
+                                return (
+                                  <span
+                                    className={`cv2-sim-pill ${similarityTone(primary.score.similarity)}`}
+                                    title={tooltipParts.join(" · ")}
+                                  >
+                                    {primary.label} {pct}
+                                  </span>
+                                );
+                              })()}
                             </span>
                             <div className="cv2-rating-group">
                               {(

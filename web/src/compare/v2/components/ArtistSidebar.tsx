@@ -14,6 +14,8 @@ import { useMemo, useState } from "react";
 
 import type { CompareArtist, CompareExperimentSummary, CompareIndexV2 } from "../types";
 
+const experimentTagLabels = { prompt: "提示词", params: "参数", vibe: "Vibe" };
+
 type ArtistSidebarProps = {
   index: CompareIndexV2 | null;
   activeArtistId: string | null;
@@ -317,6 +319,16 @@ export function ArtistSidebar({
                     <span className="cv2-exp-name" title={exp.name}>
                       {exp.name}
                     </span>
+                    {exp.experimentTags && (
+                      <div className="cv2-exp-tags" aria-label="实验标签">
+                        {exp.experimentTags.map((tag) => (
+                          <span className={`cv2-badge ${tag}`} key={tag}>{experimentTagLabels[tag]}</span>
+                        ))}
+                        {!exp.experimentTags.length && (
+                          <span className="cv2-badge muted">{exp.caseCount ? "无差异" : "待配置"}</span>
+                        )}
+                      </div>
+                    )}
                     <span className="cv2-exp-sub">
                       {exp.caseCount}图 × {exp.variantCount}变体 · 已出 {exp.succeededCount}/{exp.runnableCount}
                     </span>

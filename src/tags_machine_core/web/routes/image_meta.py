@@ -28,6 +28,19 @@ def _clean_text(value: Any) -> str | None:
     return text or None
 
 
+def _compute_file_sha256(path: Path | None) -> str | None:
+    if path is None or not path.is_file():
+        return None
+    h = hashlib.sha256()
+    try:
+        with path.open("rb") as f:
+            for chunk in iter(lambda: f.read(65536), b""):
+                h.update(chunk)
+    except OSError:
+        return None
+    return h.hexdigest().lower()
+
+
 def _node_role_name(core_info: Any, role: str) -> str | None:
     if not isinstance(core_info, dict):
         return None
@@ -206,6 +219,7 @@ def _parse_meta_dict(
     return {
         "filename": filename,
         "source_path": str(target_path.resolve()) if target_path and target_path.exists() else None,
+        "source_hash": _compute_file_sha256(target_path) if target_path and target_path.exists() else None,
         "dimensions": dimensions,
         "prompt": str(prompt or ""),
         "negative_prompt": str(negative_prompt or ""),

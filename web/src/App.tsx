@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 
 import type { HistoryNodeFilter } from "./api/types";
 import { Layout, type PageKey } from "./components/Layout";
+import { useCustomHistory } from "./compare/v2/useCustomHistory";
 import { buildHistoryHash, parseHistoryHashNodes } from "./history/historyFilter";
 import { AgentStudio } from "./pages/AgentStudio";
 import { CompareStudio } from "./pages/CompareStudio";
@@ -41,6 +42,7 @@ function getInitialPage(): PageKey {
 }
 
 function AppContent() {
+  const customHistory = useCustomHistory();
   const [page, setPage] = useState<PageKey>(getInitialPage);
   const [historyFilterRequest, setHistoryFilterRequest] = useState<{ nodes: HistoryNodeFilter[]; seq: number } | null>(() => {
     if (typeof window === "undefined") return null;
@@ -99,7 +101,7 @@ function AppContent() {
         onOpenNode={openImageNodeInCustom}
       />
     ),
-    compare: <CompareStudio onOpenNode={openImageNodeInCustom} />,
+    compare: <CompareStudio onOpenNode={openImageNodeInCustom} history={customHistory} />,
     "style-lab": (
       <StyleLabErrorBoundary>
         <StyleLabPage onOpenCustom={() => handlePageChange("custom")} />
@@ -108,7 +110,7 @@ function AppContent() {
   }[page];
 
   return (
-    <Layout onPageChange={handlePageChange} page={page}>
+    <Layout onPageChange={handlePageChange} page={page} pendingCompareRuns={customHistory.listing?.pendingRuns}>
       {content}
     </Layout>
   );

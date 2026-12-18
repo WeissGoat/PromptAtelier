@@ -51,6 +51,7 @@ from .services.job_manager import JobManager, JobRecord
 from .services.node_workspace import NodeWorkspace
 from .services.novelai_tokens import NovelAITokenStore
 from .services.output_history import OutputHistory
+from .services.history_compare_import import HistoryCompareImport
 from .services.node_pool_service import NodePoolService
 from .services.node_save_preview_store import NodeSavePreviewStore
 from .services.result_index import ResultIndex
@@ -135,6 +136,7 @@ def create_app(
         root=compare_v2_dir or COMPARE_V2_ROOT,
         legacy_path=compare.AUTOSAVE_PATH,
     )
+    app.state.history_compare_import = HistoryCompareImport(app.state.compare_v2_store, config.runtime.output_dir)
     for ext_root in app.state.compare_v2_store.list_external_roots():
         app.state.result_index.add_root(ext_root)
     app.state.output_history = OutputHistory(
@@ -153,6 +155,8 @@ def create_app(
     app.router.on_startup.append(app.state.novelai_tokens.kick_login_queue)
     # 启动后在后台自动预热出图历史 SQLite 节点索引，进入出图历史页时直接秒开。
     app.router.on_startup.append(app.state.output_history.start_background_warmup)
+    # 启动后在后台自动为缺少相似度的 Compare v2 历史实验补算相似度。
+    app.router.on_startup.append(app.state.compare_v2_store.start_background_similarity_backfill)
     policy_provider = build_prompt_policy_provider(
         config,
         config_path=resolved_config_path,

@@ -10,7 +10,10 @@ import { DiffGroupView } from "../compare/v2/components/DiffGroupView";
 import { ExperimentBriefBanner } from "../compare/v2/components/ExperimentBriefBanner";
 import { ImportCasesModal } from "../compare/v2/components/ImportCasesModal";
 import { ImportFolderModal } from "../compare/v2/components/ImportFolderModal";
+import { HistoryImport } from "../compare/v2/components/HistoryImport";
+import type { HistoryController } from "../compare/v2/useCustomHistory";
 import { MatrixView } from "../compare/v2/components/MatrixView";
+import { PureGalleryView } from "../compare/v2/components/PureGalleryView";
 import { VariantRecipeDrawer } from "../compare/v2/components/VariantRecipeDrawer";
 import { getCaseDuplicateMap } from "../compare/v2/diffEngine";
 import { extractImageFilesFromDataTransfer } from "../compare/v2/dropFiles";
@@ -26,8 +29,9 @@ function hasDraggedFiles(dt: DataTransfer | null): boolean {
   return (dt.files?.length ?? 0) > 0;
 }
 
-export function CompareStudio({ onOpenNode }: { onOpenNode?: OpenImageNodeInCustom }) {
+export function CompareStudio({ onOpenNode, history }: { onOpenNode?: OpenImageNodeInCustom; history?: HistoryController }) {
   const ws = useCompareV2Workspace();
+  const [historyOpen, setHistoryOpen] = useState(false);
 
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [viewMode, setViewMode] = useState<CompareViewMode>(
@@ -75,6 +79,48 @@ export function CompareStudio({ onOpenNode }: { onOpenNode?: OpenImageNodeInCust
   }>({ isOpen: false, items: [], startIndex: 0 });
 
   const [detailState, setDetailState] = useState<OpenCompareDetailPayload | null>(null);
+  const [pureGalleryState, setPureGalleryState] = useState<{
+    isOpen: boolean;
+    initialCaseId?: string;
+    initialVariantId?: string;
+  }>({ isOpen: false });
+
+  const canOpenPureGallery = Boolean(ws.experiment && ws.experiment.cases.length > 0);
+  useEffect(() => {
+    if (!canOpenPureGallery && pureGalleryState.isOpen) {
+      setPureGalleryState({ isOpen: false });
+    }
+  }, [canOpenPureGallery, pureGalleryState.isOpen]);
+
+  useEffect(() => {
+    function onToggleGalleryKey(e: KeyboardEvent) {
+      if (e.key !== "f" && e.key !== "F") return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (!canOpenPureGallery) return;
+      if (historyOpen || importCasesOpen || importFolderState.isOpen || deepCompareState.isOpen || detailState) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      e.preventDefault();
+      setPureGalleryState((prev) => ({ isOpen: !prev.isOpen }));
+    }
+    window.addEventListener("keydown", onToggleGalleryKey);
+    return () => window.removeEventListener("keydown", onToggleGalleryKey);
+  }, [
+    canOpenPureGallery,
+    historyOpen,
+    deepCompareState.isOpen,
+    detailState,
+    importCasesOpen,
+    importFolderState.isOpen,
+  ]);
 
   const isRunning = Boolean(
     ws.activeJob && ["queued", "running", "cancelling"].includes(ws.activeJob.status),
@@ -134,6 +180,7 @@ export function CompareStudio({ onOpenNode }: { onOpenNode?: OpenImageNodeInCust
       e.preventDefault();
       dragDepthRef.current = 0;
       setIsGlobalDragging(false);
+      if (historyOpen) return;
       void extractImageFilesFromDataTransfer(e.dataTransfer).then((files) => {
         if (files.length > 0) {
           openDroppedFiles(files);
@@ -151,12 +198,12 @@ export function CompareStudio({ onOpenNode }: { onOpenNode?: OpenImageNodeInCust
       window.removeEventListener("dragleave", onDragLeave);
       window.removeEventListener("drop", onDrop);
     };
-  }, [openDroppedFiles]);
+  }, [openDroppedFiles, historyOpen]);
 
   // Global paste
   useEffect(() => {
     function onPaste(e: ClipboardEvent) {
-      if (importCasesOpen || importFolderState.isOpen || deepCompareState.isOpen) return;
+      if (historyOpen || importCasesOpen || importFolderState.isOpen || deepCompareState.isOpen) return;
       const items = e.clipboardData?.items;
       if (!items) return;
       const files: File[] = [];
@@ -172,7 +219,7 @@ export function CompareStudio({ onOpenNode }: { onOpenNode?: OpenImageNodeInCust
     }
     window.addEventListener("paste", onPaste);
     return () => window.removeEventListener("paste", onPaste);
-  }, [deepCompareState.isOpen, importCasesOpen, importFolderState.isOpen, openDroppedFiles]);
+  }, [historyOpen, deepCompareState.isOpen, importCasesOpen, importFolderState.isOpen, openDroppedFiles]);
 
   return (
     <div className="cv2-shell" data-testid="compare-studio-v2">
@@ -206,6 +253,11 @@ export function CompareStudio({ onOpenNode }: { onOpenNode?: OpenImageNodeInCust
       />
 
       <main className="cv2-main">
+        {history && <div className="cv2-history-entry"><button onClick={() => { setHistoryOpen(true); void history.refresh(); }}>
+          <FolderInput size={15} /> 从 Custom 历史导入{history.listing?.pendingRuns ? " · " + history.listing.pendingRuns + " 批待导入" : ""}
+        </button></div>}
+        {history && historyOpen && <HistoryImport history={history} onClose={() => setHistoryOpen(false)}
+          onOpen={async (artist, experiment) => { await ws.refreshIndex(artist, experiment); setHistoryOpen(false); }} />}
         <CompareToolbar
           activeJob={ws.activeJob}
           artist={ws.activeArtist}
@@ -219,6 +271,7 @@ export function CompareStudio({ onOpenNode }: { onOpenNode?: OpenImageNodeInCust
           onOpenImportFolderAppend={() =>
             setImportFolderState({ isOpen: true, mode: "append_current" })
           }
+          onOpenPureGallery={() => setPureGalleryState({ isOpen: true })}
           onOpenSweep={() => {
             setRecipeDrawerOpen(true);
             setSweepModalOpen(true);
@@ -330,6 +383,13 @@ export function CompareStudio({ onOpenNode }: { onOpenNode?: OpenImageNodeInCust
                 setDeepCompareState({ isOpen: true, items, startIndex })
               }
               onOpenImageDetail={setDetailState}
+              onOpenPureGallery={(target) =>
+                setPureGalleryState({
+                  isOpen: true,
+                  initialCaseId: target?.caseId,
+                  initialVariantId: target?.variantId,
+                })
+              }
               onRateCell={(cid, vid, rating) => void ws.rateCell(cid, vid, rating)}
               onRemoveCase={ws.removeCase}
               onRunCells={(cellKeys, skipCompleted) => {
@@ -370,6 +430,24 @@ export function CompareStudio({ onOpenNode }: { onOpenNode?: OpenImageNodeInCust
         </div>
       </main>
 
+      {pureGalleryState.isOpen && ws.experiment && ws.experiment.cases.length > 0 ? (
+        <PureGalleryView
+          experiment={ws.experiment}
+          hasActiveChildModal={Boolean(detailState || deepCompareState.isOpen)}
+          initialCaseId={pureGalleryState.initialCaseId}
+          initialVariantId={pureGalleryState.initialVariantId}
+          onClose={() => setPureGalleryState({ isOpen: false })}
+          onOpenDeepCompare={(items, startIndex) =>
+            setDeepCompareState({ isOpen: true, items, startIndex })
+          }
+          onOpenImageDetail={setDetailState}
+          onRateCell={(cid, vid, rating) => void ws.rateCell(cid, vid, rating)}
+          onToggleVariantVisible={(vid, visible) =>
+            ws.updateVariant(vid, { visible }, true)
+          }
+        />
+      ) : null}
+
       <DeepCompareModalV2
         initialIndex={deepCompareState.startIndex}
         isOpen={deepCompareState.isOpen}
@@ -399,6 +477,14 @@ export function CompareStudio({ onOpenNode }: { onOpenNode?: OpenImageNodeInCust
       />
 
       <ImportCasesModal
+        currentArtistName={ws.activeArtist?.name ?? null}
+        existingSourceHashes={
+          new Set(
+            (ws.experiment?.cases ?? [])
+              .map((c) => c.template.sourceImage?.sourceHash?.trim().toLowerCase())
+              .filter((h): h is string => Boolean(h)),
+          )
+        }
         hasActiveExperiment={Boolean(ws.experiment)}
         initialFiles={droppedFiles}
         isOpen={importCasesOpen}
@@ -407,6 +493,7 @@ export function CompareStudio({ onOpenNode }: { onOpenNode?: OpenImageNodeInCust
           setDroppedFiles(null);
         }}
         onCommit={ws.addInspectedCases}
+        onImportPaths={ws.importCasesFromPaths}
       />
 
       <ImportFolderModal

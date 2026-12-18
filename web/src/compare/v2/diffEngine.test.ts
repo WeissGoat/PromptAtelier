@@ -2,10 +2,14 @@ import { describe, expect, it } from "vitest";
 
 import {
   createParameterSweepVariants,
+  formatSimilarityPercent,
   groupExperimentCellsByDiff,
+  pickPrimarySimilarity,
   resolveCellEffective,
 } from "./diffEngine";
 import type { CompareExperiment, SourceCase, VariantSpec } from "./types";
+import { parsePastedPaths } from "./components/ImportCasesModal";
+import { filterDuplicateSourceCases } from "./useCompareV2Workspace";
 
 function makeCase(id: string, prompt: string, overrides: Partial<SourceCase["template"]> = {}): SourceCase {
   return {
@@ -35,6 +39,15 @@ function makeCase(id: string, prompt: string, overrides: Partial<SourceCase["tem
 }
 
 describe("Compare v2 diffEngine", () => {
+  it("uses the saved Vibe precision for both the diff label and the group key", () => {
+    const res = resolveCellEffective(makeCase("c", "sky"), {
+      id: "v", name: "Vibe", role: "variant", order: 1, visible: true,
+      vibeOverride: { mode: "image_vibe", paths: ["ref.bin"], strengths: [100 / 255] },
+    });
+    expect(res.actualDiff.vibeChange?.toSummary).toBe("ref.bin [0.3922]");
+    expect(res.actualDiffKey).toBe("vibe=img:ref.bin@0.3922#1");
+  });
+
   it("computes actual applied diff and marks absent-tag removal as no-op", () => {
     const caseA = makeCase("caseA", "1girl, solo, shiny skin");
     const caseB = makeCase("caseB", "1girl, solo");
@@ -208,5 +221,100 @@ describe("Compare v2 diffEngine", () => {
     });
     expect(vImg.effectiveVibe.mode).toBe("image_vibe");
     expect(vImg.actualDiff.vibeChange?.label).toContain("mood_ref.png");
+  });
+
+  it("formats similarity and computes diff-group average similarities", () => {
+    expect(formatSimilarityPercent({ similarity: 0.9425, dhashDistance: 3 })).toBe("94.3%");
+    const picked = pickPrimarySimilarity(
+      {
+        vsSource: { similarity: 0.88, dhashDistance: 6 },
+        vsBaseline: { similarity: 0.95, dhashDistance: 2 },
+      },
+      false,
+    );
+    expect(picked?.label).toBe("基准");
+    expect(picked?.score.similarity).toBe(0.95);
+
+    const exp: CompareExperiment = {
+      schema: "promptatelier.compare-experiment/v2",
+      id: "exp_sim",
+      artistId: "a1",
+      name: "相似度均值",
+      cases: [makeCase("c1", "1girl, shiny skin")],
+      variants: [
+        { id: "v0", name: "对照组", role: "baseline", order: 0, visible: true },
+        { id: "v1", name: "去高光", role: "variant", order: 1, visible: true, promptDiff: { added: [], removed: ["shiny skin"] } },
+      ],
+      cells: {
+        c1: {
+          v0: { status: "succeeded", resultImage: { path: "p0.png" }, similarity: { vsSource: { similarity: 0.99, dhashDistance: 0 } } },
+          v1: {
+            status: "succeeded",
+            resultImage: { path: "p1.png" },
+            similarity: { vsSource: { similarity: 0.9, dhashDistance: 4 }, vsBaseline: { similarity: 0.92, dhashDistance: 3 } },
+          },
+        },
+      },
+      createdAt: "",
+      updatedAt: "",
+    };
+    const groups = groupExperimentCellsByDiff(exp, "actual_diff");
+    const varGrp = groups.find((g) => !g.isBaseline);
+    expect(varGrp?.avgSimVsBaseline).toBe(0.92);
+    expect(varGrp?.avgSimVsSource).toBe(0.9);
+  });
+
+  it("deduplicates incoming cases within the same experiment by sourceHash and falls back to sourcePath", () => {
+    const existing: SourceCase[] = [
+      {
+        ...makeCase("c1", "1girl", {
+          sourceImage: { filename: "a.png", sourcePath: "D:/img/a.png", sourceHash: "aaa111" },
+        }),
+      },
+      {
+        ...makeCase("c2", "1boy", {
+          sourceImage: { filename: "legacy.png", sourcePath: "D:/img/legacy.png" },
+        }),
+      },
+    ];
+    const incoming: SourceCase[] = [
+      makeCase("n1", "1girl", {
+        sourceImage: { filename: "renamed.png", sourcePath: "D:/other/renamed.png", sourceHash: "AAA111" },
+      }),
+      makeCase("n2", "1girl", {
+        sourceImage: { filename: "fresh.png", sourcePath: "D:/img/fresh.png", sourceHash: "bbb222" },
+      }),
+      makeCase("n3", "1girl", {
+        sourceImage: { filename: "fresh_dup.png", sourcePath: "D:/other/fresh_dup.png", sourceHash: "bbb222" },
+      }),
+      makeCase("n4", "1boy", {
+        sourceImage: { filename: "legacy.png", sourcePath: "D:/img/legacy.png" },
+      }),
+    ];
+
+    const res = filterDuplicateSourceCases(existing, incoming);
+    expect(res.added).toHaveLength(1);
+    expect(res.added[0].id).toBe("n2");
+    expect(res.skippedCount).toBe(3);
+  });
+
+  it("splits space-separated, quoted, and multi-line Windows paths accurately", () => {
+    const sixPaths =
+      "d:\\AI\\design\\账号\\rp_one\\0317\\待投稿\\new\\blackboard_tags_machine_1788667236_31788667249_450375928_0.png " +
+      "d:\\AI\\design\\账号\\rp_one\\0317\\待投稿\\new\\blackboard_tags_machine_1788667236_31788667516_979688135_0.png " +
+      "d:\\AI\\design\\账号\\rp_one\\0317\\待投稿\\new\\blackboard_tags_machine_1788667236_31788667712_491464551_0.png " +
+      "d:\\AI\\design\\账号\\rp_one\\0317\\待投稿\\new\\blackboard_tags_machine_1788667236_31788668692_3681107283_0.png " +
+      "d:\\AI\\design\\账号\\rp_one\\0317\\待投稿\\new\\blackboard_tags_machine_1788673739_31788673848_3417671889_0.png " +
+      "d:\\AI\\design\\账号\\rp_one\\0317\\待投稿\\new\\blackboard_tags_machine_1788673739_31788673995_1852094668_0.png";
+    expect(parsePastedPaths(sixPaths)).toHaveLength(6);
+
+    expect(parsePastedPaths("D:\\My Art\\a.png D:\\My Art\\b.png")).toEqual([
+      "D:\\My Art\\a.png",
+      "D:\\My Art\\b.png",
+    ]);
+    expect(parsePastedPaths('"D:\\My Art\\folder a" "D:\\My Art\\folder b"')).toEqual([
+      "D:\\My Art\\folder a",
+      "D:\\My Art\\folder b",
+    ]);
   });
 });

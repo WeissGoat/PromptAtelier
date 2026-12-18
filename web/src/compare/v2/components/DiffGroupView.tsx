@@ -14,7 +14,14 @@ import { useEffect, useMemo, useState } from "react";
 import { thumbUrl } from "../../../api/client";
 import type { ImageDetailItem, ImageDetailSeries } from "../../../components/ImageDetailDialog";
 import { fetchArtistDiffGroups } from "../api";
-import { formatActualDiffBadges, formatActualDiffLabel, groupExperimentCellsByDiff } from "../diffEngine";
+import {
+  formatActualDiffBadges,
+  formatActualDiffLabel,
+  formatSimilarityPercent,
+  groupExperimentCellsByDiff,
+  pickPrimarySimilarity,
+  similarityTone,
+} from "../diffEngine";
 import type {
   CellRating,
   CompareExperiment,
@@ -48,6 +55,7 @@ export function DiffGroupView({
 }: DiffGroupViewProps) {
   const [scope, setScope] = useState<"experiment" | "artist">("experiment");
   const [groupBy, setGroupBy] = useState<"actual_diff" | "variant">("actual_diff");
+  const [sortBy, setSortBy] = useState<"default" | "impact">("default");
   const [displayMode, setDisplayMode] = useState<DiffGroupDisplayMode>("grid");
   const [kindFilter, setKindFilter] = useState<"all" | DiffKind | "baseline">("all");
   const [thumbSize, setThumbSize] = useState(210);
@@ -82,10 +90,22 @@ export function DiffGroupView({
         ? artistGroups
         : groupExperimentCellsByDiff(experiment, groupBy);
 
-    if (kindFilter === "all") return raw;
-    if (kindFilter === "baseline") return raw.filter((g) => g.isBaseline);
-    return raw.filter((g) => g.diffKinds.includes(kindFilter));
-  }, [artistGroups, experiment, groupBy, kindFilter, scope]);
+    const filtered =
+      kindFilter === "all"
+        ? raw
+        : kindFilter === "baseline"
+        ? raw.filter((g) => g.isBaseline)
+        : raw.filter((g) => g.diffKinds.includes(kindFilter));
+
+    if (sortBy !== "impact") return filtered;
+    return [...filtered].sort((a, b) => {
+      if (a.isBaseline !== b.isBaseline) return a.isBaseline ? -1 : 1;
+      const sa = a.avgSimVsBaseline ?? a.avgSimVsSource ?? 2;
+      const sb = b.avgSimVsBaseline ?? b.avgSimVsSource ?? 2;
+      if (sa !== sb) return sa - sb;
+      return b.totalCount - a.totalCount;
+    });
+  }, [artistGroups, experiment, groupBy, kindFilter, scope, sortBy]);
 
   function openGroupDeepCompare(group: DiffGroup, startItemIndex = 0) {
     const pairs: ComparePairItem[] = [];
@@ -115,6 +135,7 @@ export function DiffGroupView({
         },
         rating: item.rating,
         note: item.note,
+        similarity: item.similarity,
       });
     });
 
@@ -233,6 +254,24 @@ export function DiffGroupView({
               按变体列分组
             </button>
           </div>
+
+          <div className="cv2-segmented">
+            <button
+              className={sortBy === "default" ? "active" : ""}
+              onClick={() => setSortBy("default")}
+              type="button"
+            >
+              默认排序
+            </button>
+            <button
+              className={sortBy === "impact" ? "active" : ""}
+              onClick={() => setSortBy("impact")}
+              title="按基准相似度从低到高排序，画面变化最大、影响最明显的改动排在最前"
+              type="button"
+            >
+              按影响排序
+            </button>
+          </div>
         </div>
 
         <div className="cv2-view-bar-group">
@@ -349,7 +388,15 @@ export function DiffGroupView({
                     )}
                   </div>
                   <span className="cv2-hint">
-                    已出图 {group.succeededCount}/{group.totalCount} · ★{group.ratings.star} ✓{group.ratings.pass} ✗
+                    已出图 {group.succeededCount}/{group.totalCount}
+                    {group.isBaseline && group.avgSimVsSource != null
+                      ? ` · 原图均值 ${(group.avgSimVsSource * 100).toFixed(1)}%`
+                      : group.avgSimVsBaseline != null
+                      ? ` · 基准均值 ${(group.avgSimVsBaseline * 100).toFixed(1)}%`
+                      : group.avgSimVsSource != null
+                      ? ` · 原图均值 ${(group.avgSimVsSource * 100).toFixed(1)}%`
+                      : ""}{" "}
+                    · ★{group.ratings.star} ✓{group.ratings.pass} ✗
                     {group.ratings.fail}
                   </span>
                 </div>
@@ -466,7 +513,21 @@ export function DiffGroupView({
                             <span className="cv2-case-name" title={`${item.caseName} · ${item.experimentName}`}>
                               {item.caseName}
                             </span>
-                            <div className="cv2-rating-group">
+                            <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                              {(() => {
+                                const primary = pickPrimarySimilarity(item.similarity, group.isBaseline);
+                                const pct = formatSimilarityPercent(primary?.score);
+                                if (!primary || !pct) return null;
+                                return (
+                                  <span
+                                    className={`cv2-sim-pill ${similarityTone(primary.score.similarity)}`}
+                                    title={`${primary.label}相似度 ${pct} · dHash 距离 ${primary.score.dhashDistance ?? "-"}`}
+                                  >
+                                    {pct}
+                                  </span>
+                                );
+                              })()}
+                              <div className="cv2-rating-group">
                               {(
                                 [
                                   ["star", Star],
@@ -483,6 +544,7 @@ export function DiffGroupView({
                                   <IconComp size={10} />
                                 </button>
                               ))}
+                            </div>
                             </div>
                           </div>
                           {scope === "artist" ? (

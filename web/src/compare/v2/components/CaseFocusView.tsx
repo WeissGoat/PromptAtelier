@@ -3,7 +3,14 @@ import { useMemo, useState } from "react";
 
 import { thumbUrl } from "../../../api/client";
 import type { ImageDetailItem, ImageDetailSeries } from "../../../components/ImageDetailDialog";
-import { formatActualDiffBadges, formatActualDiffLabel, resolveCellEffective } from "../diffEngine";
+import {
+  formatActualDiffBadges,
+  formatActualDiffLabel,
+  formatSimilarityPercent,
+  pickPrimarySimilarity,
+  resolveCellEffective,
+  similarityTone,
+} from "../diffEngine";
 import type { CellRating, CompareExperiment, ComparePairItem, OpenCompareDetailPayload } from "../types";
 
 type CaseFocusViewProps = {
@@ -181,7 +188,22 @@ export function CaseFocusView({
           return (
             <div className="cv2-focus-card" key={variant.id}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
-                <strong style={{ fontSize: 13 }}>{variant.name}</strong>
+                <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                  <strong style={{ fontSize: 13 }}>{variant.name}</strong>
+                  {(() => {
+                    const primary = pickPrimarySimilarity(cell.similarity, variant.role === "baseline");
+                    const pct = formatSimilarityPercent(primary?.score);
+                    if (!primary || !pct) return null;
+                    return (
+                      <span
+                        className={`cv2-sim-pill ${similarityTone(primary.score.similarity)}`}
+                        title={`${primary.label}相似度 ${pct} · dHash ${primary.score.dhashDistance ?? "-"}`}
+                      >
+                        {primary.label} {pct}
+                      </span>
+                    );
+                  })()}
+                </div>
                 <div className="cv2-rating-group">
                   {(
                     [
@@ -237,6 +259,7 @@ export function CaseFocusView({
                                   },
                                   rating: cell.rating,
                                   note: cell.note,
+                                  similarity: cell.similarity,
                                 },
                               ],
                               0,

@@ -18,7 +18,7 @@ from tags_machine_core.verification.render_params import (
 )
 
 
-THUMBNAIL_SIZES = (160, 240, 320, 480, 640)
+THUMBNAIL_SIZES = (160, 240, 320, 480, 640, 960, 1280)
 
 
 def _generation_nodes(core_info: Any) -> list[dict[str, Any]]:
@@ -111,7 +111,7 @@ class ResultIndex:
                 image = image.convert("RGBA" if image.mode in {"RGBA", "LA", "P"} else "RGB")
                 image.thumbnail((size, size), Image.Resampling.LANCZOS)
                 temp = cached.with_suffix(".tmp")
-                image.save(temp, "WEBP", quality=82, method=4)
+                image.save(temp, "WEBP", quality=90 if size >= 960 else 82, method=4)
             temp.replace(cached)
         return cached
 

@@ -163,9 +163,21 @@ export async function resumeCompareJob(jobId: string): Promise<JobRecord> {
   return apiPost<JobRecord>(`/compare/v2/jobs/${encodeURIComponent(jobId)}/resume`, {});
 }
 
+export async function computeCompareSimilarity(
+  expId: string,
+  force = false,
+): Promise<{
+  experimentId: string;
+  updatedCells: number;
+  totalSucceededCells: number;
+}> {
+  return apiPost(`/compare/v2/experiments/${encodeURIComponent(expId)}/compute-similarity`, { force });
+}
+
 export type InspectedImagePayload = {
   filename: string;
   source_path?: string | null;
+  source_hash?: string | null;
   dimensions: { width: number; height: number };
   prompt: string;
   negative_prompt: string;
@@ -192,15 +204,69 @@ export type InspectedImagePayload = {
   notice?: string;
 };
 
+export type ImportPathPreviewItem = {
+  name: string;
+  filename: string;
+  path?: string | null;
+  artist?: string | null;
+  seed?: number | null;
+  scale?: number | null;
+  vibeCount?: number;
+  sourceHash?: string | null;
+  status: "ready" | "duplicate" | "artist_mismatch";
+};
+
+export type ImportCasesByPathsResult = {
+  experimentId: string;
+  source: string;
+  dryRun?: boolean;
+  totalScanned?: number;
+  importedCount: number;
+  skippedDuplicates: number;
+  skippedArtistMismatch?: number;
+  artists?: Array<{ name: string; count: number }>;
+  errors?: Array<{ path: string; error: string }>;
+  previewItems?: ImportPathPreviewItem[];
+  hasMorePreview?: boolean;
+  totalCases: number;
+};
+
+export async function importCompareCasesByPaths(
+  expId: string,
+  body: {
+    paths: string[];
+    recursive?: boolean;
+    dedupe?: boolean;
+    skipInvalid?: boolean;
+    dryRun?: boolean;
+    limit?: number;
+    artistFilter?: string;
+    strictArtistMatch?: boolean;
+  },
+): Promise<ImportCasesByPathsResult> {
+  return apiPost<ImportCasesByPathsResult>(
+    `/compare/v2/experiments/${encodeURIComponent(expId)}/cases/import`,
+    { source: "paths", ...body },
+  );
+}
+
 export async function inspectImageFile(file: File): Promise<InspectedImagePayload> {
-  const base64Data = await new Promise<string>((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result));
-    reader.onerror = () => reject(new Error("读取本地文件失败"));
-    reader.readAsDataURL(file);
+  const form = new FormData();
+  form.append("file", file, file.name);
+  const response = await fetch(`${apiGetPathPrefix()}/image-meta/inspect`, {
+    method: "POST",
+    body: form,
   });
-  return apiPost<InspectedImagePayload>("/image-meta/inspect", {
-    image_base64: base64Data,
-    filename: file.name,
-  });
+  if (!response.ok) {
+    const text = await response.text();
+    let msg = text || `HTTP ${response.status}`;
+    try {
+      const parsed = JSON.parse(text) as { error?: { message?: string }; detail?: string };
+      msg = parsed.error?.message || parsed.detail || msg;
+    } catch {
+      // keep raw text fallback
+    }
+    throw new Error(msg);
+  }
+  return response.json() as Promise<InspectedImagePayload>;
 }

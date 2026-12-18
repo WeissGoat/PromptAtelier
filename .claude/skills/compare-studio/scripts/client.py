@@ -280,6 +280,10 @@ def main(argv: list[str] | None = None) -> int:
     p_res.add_argument("--wait", action="store_true")
     p_res.add_argument("--timeout", type=bounded_timeout, default=180.0)
 
+    p_sim = sub.add_parser("compute-similarity", help="Compute/backfill grayscale + dHash similarity for experiment")
+    p_sim.add_argument("exp_id")
+    p_sim.add_argument("--force", action="store_true", help="Recompute even if similarity is already cached")
+
     p_api = sub.add_parser("api", help="Send raw API request relative to /api (or /compare/v2)")
     p_api.add_argument("method", choices=["GET", "POST", "PUT", "PATCH", "DELETE"])
     p_api.add_argument("path")
@@ -446,6 +450,13 @@ def main(argv: list[str] | None = None) -> int:
             elif cmd == "resume":
                 job = client.request("POST", f"/compare/v2/jobs/{quote(args.job_id, safe='')}/resume", body={})
                 result = client.wait_job(job["id"], timeout=args.timeout) if args.wait else job
+            elif cmd == "compute-similarity":
+                result = client.request(
+                    "POST",
+                    f"/compare/v2/experiments/{quote(args.exp_id, safe='')}/compute-similarity",
+                    body={"force": bool(args.force)},
+                    timeout=120,
+                )
             elif cmd == "api":
                 req_path = args.path
                 if not (

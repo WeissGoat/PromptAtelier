@@ -10,6 +10,7 @@ import {
   fetchCompareExperiment,
   fetchCompareIndex,
   fetchCompareJob,
+  importCompareCasesByPaths,
   migrateLegacyCompareWorkspace,
   patchCompareCell,
   resumeCompareJob,
@@ -113,6 +114,7 @@ export function inspectedToSourceCase(inspected: InspectedImagePayload): SourceC
     sourceImage: {
       filename: inspected.filename,
       sourcePath: inspected.source_path ?? undefined,
+      sourceHash: inspected.source_hash ?? undefined,
     },
   };
 
@@ -144,6 +146,50 @@ function recomputeExperimentLocally(exp: CompareExperiment): CompareExperiment {
     nextCells[sourceCase.id] = row;
   }
   return { ...exp, cells: nextCells };
+}
+
+export function filterDuplicateSourceCases(
+  existingCases: SourceCase[],
+  incomingCases: SourceCase[],
+): { added: SourceCase[]; skippedCount: number } {
+  const existingHashes = new Set<string>();
+  const existingPathsWithoutHash = new Set<string>();
+  for (const sc of existingCases) {
+    const h = sc.template.sourceImage?.sourceHash?.trim().toLowerCase();
+    if (h) {
+      existingHashes.add(h);
+      continue;
+    }
+    const p = sc.template.sourceImage?.sourcePath?.trim().toLowerCase();
+    if (p) {
+      existingPathsWithoutHash.add(p);
+    }
+  }
+
+  const added: SourceCase[] = [];
+  let skippedCount = 0;
+  for (const sc of incomingCases) {
+    const h = sc.template.sourceImage?.sourceHash?.trim().toLowerCase();
+    if (h) {
+      if (existingHashes.has(h)) {
+        skippedCount += 1;
+        continue;
+      }
+      existingHashes.add(h);
+      added.push(sc);
+      continue;
+    }
+    const p = sc.template.sourceImage?.sourcePath?.trim().toLowerCase();
+    if (p) {
+      if (existingPathsWithoutHash.has(p)) {
+        skippedCount += 1;
+        continue;
+      }
+      existingPathsWithoutHash.add(p);
+    }
+    added.push(sc);
+  }
+  return { added, skippedCount };
 }
 
 export function useCompareV2Workspace() {
@@ -444,11 +490,17 @@ export function useCompareV2Workspace() {
       const newCases = inspectedList.map(inspectedToSourceCase);
 
       if (mode === "current_experiment" && experiment) {
+        const { added } = filterDuplicateSourceCases(experiment.cases, newCases);
+        if (added.length === 0) return;
         mutateExperiment(
-          (prev) => ({
-            ...prev,
-            cases: [...prev.cases, ...newCases],
-          }),
+          (prev) => {
+            const deduped = filterDuplicateSourceCases(prev.cases, added).added;
+            if (deduped.length === 0) return prev;
+            return {
+              ...prev,
+              cases: [...prev.cases, ...deduped],
+            };
+          },
           true,
         );
         return;
@@ -480,30 +532,37 @@ export function useCompareV2Workspace() {
         lastArtistId = artist.id;
 
         if (experiment && experiment.artistId === artist.id) {
-          const updated = recomputeExperimentLocally({
-            ...experiment,
-            cases: [...experiment.cases, ...artistCases],
-          });
-          await saveCompareExperiment(updated.id, updated);
-          lastExpId = updated.id;
+          const { added } = filterDuplicateSourceCases(experiment.cases, artistCases);
+          if (added.length > 0) {
+            const updated = recomputeExperimentLocally({
+              ...experiment,
+              cases: [...experiment.cases, ...added],
+            });
+            await saveCompareExperiment(updated.id, updated);
+          }
+          lastExpId = experiment.id;
         } else {
           const existingExp = currentIdx.experiments.find((e) => e.artistId === artist!.id);
           if (existingExp) {
             const loaded = await fetchCompareExperiment(existingExp.id);
-            const updated = recomputeExperimentLocally({
-              ...loaded,
-              cases: [...loaded.cases, ...artistCases],
-            });
-            await saveCompareExperiment(updated.id, updated);
-            lastExpId = updated.id;
+            const { added } = filterDuplicateSourceCases(loaded.cases, artistCases);
+            if (added.length > 0) {
+              const updated = recomputeExperimentLocally({
+                ...loaded,
+                cases: [...loaded.cases, ...added],
+              });
+              await saveCompareExperiment(updated.id, updated);
+            }
+            lastExpId = loaded.id;
           } else {
+            const { added } = filterDuplicateSourceCases([], artistCases);
             const createdExp = await createCompareExperiment({
               artistId: artist.id,
               name: `${artistName} 对比实验`,
             });
             const updated = recomputeExperimentLocally({
               ...createdExp,
-              cases: artistCases,
+              cases: added,
             });
             await saveCompareExperiment(updated.id, updated);
             lastExpId = updated.id;
@@ -514,6 +573,33 @@ export function useCompareV2Workspace() {
       await refreshIndex(lastArtistId, lastExpId);
     },
     [activeArtistId, activeExperimentId, experiment, index, mutateExperiment, refreshIndex],
+  );
+
+  const importCasesFromPaths = useCallback(
+    async (options: {
+      paths: string[];
+      recursive?: boolean;
+      dryRun?: boolean;
+      artistFilter?: string;
+      strictArtistMatch?: boolean;
+    }) => {
+      if (!experiment) return null;
+      const res = await importCompareCasesByPaths(experiment.id, {
+        paths: options.paths,
+        recursive: options.recursive ?? true,
+        dryRun: options.dryRun,
+        artistFilter: options.artistFilter,
+        strictArtistMatch: options.strictArtistMatch,
+        dedupe: true,
+        skipInvalid: true,
+        limit: 0,
+      });
+      if (!options.dryRun) {
+        await refreshIndex(activeArtistId, experiment.id);
+      }
+      return res;
+    },
+    [activeArtistId, experiment, refreshIndex],
   );
 
   const removeCase = useCallback(
@@ -769,6 +855,7 @@ export function useCompareV2Workspace() {
     removeExperiment,
     migrateLegacy,
     addInspectedCases,
+    importCasesFromPaths,
     removeCase,
     addVariant,
     addSweepVariants,

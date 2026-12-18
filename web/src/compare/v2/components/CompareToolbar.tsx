@@ -5,6 +5,7 @@ import {
   ImagePlus,
   Layers,
   Loader2,
+  Maximize2,
   Play,
   RefreshCw,
   RotateCcw,
@@ -21,6 +22,7 @@ import type {
   CompareExperiment,
   CompareViewMode,
 } from "../types";
+import { ArtistTags } from "./ArtistTags";
 
 type CompareToolbarProps = {
   artist: CompareArtist | null;
@@ -39,6 +41,7 @@ type CompareToolbarProps = {
   onResumeRun: () => void;
   onRenameExperiment: (name: string) => void;
   onSyncNow?: () => void;
+  onOpenPureGallery?: () => void;
 };
 
 export function CompareToolbar({
@@ -58,6 +61,7 @@ export function CompareToolbar({
   onResumeRun,
   onRenameExperiment,
   onSyncNow,
+  onOpenPureGallery,
 }: CompareToolbarProps) {
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
@@ -74,7 +78,12 @@ export function CompareToolbar({
     <header className="cv2-toolbar">
       <div className="cv2-toolbar-top">
         <div className="cv2-toolbar-title-area">
-          {artist ? <span className="cv2-artist-chip">{artist.name}</span> : null}
+          {artist ? (
+            <>
+              <span className="cv2-artist-chip" title={artist.name}>{artist.name}</span>
+              <ArtistTags key={artist.id} artist={artist} variants={experiment?.variants} />
+            </>
+          ) : null}
           {experiment ? (
             editingTitle ? (
               <input
@@ -139,6 +148,17 @@ export function CompareToolbar({
               <Eye size={14} /> 单图精调
             </button>
           </div>
+
+          {experiment && onOpenPureGallery ? (
+            <button
+              className="cv2-btn secondary"
+              onClick={onOpenPureGallery}
+              title="全屏纯图大视图：只看高清大图、向下无缝滚动 (快捷键 F)"
+              type="button"
+            >
+              <Maximize2 size={14} /> 纯图大视图
+            </button>
+          ) : null}
 
           <button className="cv2-btn secondary" onClick={onOpenImportCases} type="button">
             <ImagePlus size={14} /> 导入底图

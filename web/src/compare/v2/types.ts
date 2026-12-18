@@ -46,6 +46,7 @@ export type CompareExperimentSummary = {
   name: string;
   description?: string;
   briefGoal?: string;
+  experimentTags?: Array<"prompt" | "params" | "vibe">;
   caseCount: number;
   variantCount: number;
   runnableCount: number;
@@ -192,6 +193,17 @@ export type CellOverride = {
   seed?: number;
 };
 
+export type ImageSimilarityScore = {
+  similarity: number | null;
+  dhashDistance: number | null;
+  error?: string;
+};
+
+export type CellSimilarity = {
+  vsSource?: ImageSimilarityScore | null;
+  vsBaseline?: ImageSimilarityScore | null;
+};
+
 export type CellResult = {
   status: "idle" | "queued" | "running" | "succeeded" | "failed";
   jobId?: string | null;
@@ -203,6 +215,7 @@ export type CellResult = {
   error?: string;
   rating?: CellRating;
   note?: string;
+  similarity?: CellSimilarity;
   cellOverride?: CellOverride;
   actualDiff?: ActualCellDiff;
   actualDiffKey?: string;
@@ -277,6 +290,7 @@ export type DiffGroupItem = {
   status: CellResult["status"];
   rating?: CellRating;
   note?: string;
+  similarity?: CellSimilarity;
   isNoOp: boolean;
   actualDiff: ActualCellDiff;
   actualDiffKey: string;
@@ -294,6 +308,8 @@ export type DiffGroup = {
   actualDiff: ActualCellDiff;
   totalCount: number;
   succeededCount: number;
+  avgSimVsBaseline?: number | null;
+  avgSimVsSource?: number | null;
   ratings: { star: number; pass: number; fail: number };
   items: DiffGroupItem[];
 };
@@ -364,4 +380,5 @@ export type ComparePairItem = {
   right: ComparePairSide;
   rating?: CellRating;
   note?: string;
+  similarity?: CellSimilarity;
 };

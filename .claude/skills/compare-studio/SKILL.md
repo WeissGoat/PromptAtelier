@@ -84,6 +84,7 @@ When the user says they finished reviewing/rating (`★` / `✓` / `✗`) or lef
 | Check/Wait/Cancel/Resume job | `client.py job-status|wait|cancel|resume <job_id>` |
 | Get Web UI jump URL | `client.py web-url <exp_id> [--view diff-group|matrix|case-focus]` |
 | Read compact summary / feedback | `client.py summary <exp_id>` / `client.py feedback <exp_id>` |
+| Backfill image similarity metrics | `client.py compute-similarity <exp_id> [--force]` |
 | Update experiment brief / conclusion | `client.py set-brief <exp_id> --goal ... --conclusion ...` |
 
 See [references/recipes.md](references/recipes.md) for full declarative plan examples (`matrix`, `ablate`, `sweep`, `regexReplaces`, `artist_vibe`, `image_vibe`, `seed_fanout`, and `★` chained derivation).

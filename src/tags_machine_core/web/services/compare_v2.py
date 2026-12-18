@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import itertools
 import json
 import random
@@ -10,12 +11,14 @@ import shutil
 import threading
 import time
 import uuid
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from tags_machine_core.clients.novelai import normalize_novelai_model
 from tags_machine_core.error_classification import fatal_generation_error_reason
+from tags_machine_core.style_lab.compare import image_similarity
 from tags_machine_core.verification.image_params import (
     is_png,
     read_image_parameters,
@@ -721,6 +724,87 @@ def format_actual_diff_label(actual_diff: dict[str, Any], is_baseline: bool = Fa
     return " · ".join(parts) if parts else "无实际变化"
 
 
+def _file_sha256(path: str | Path | None) -> str | None:
+    if not path:
+        return None
+    try:
+        p = Path(path)
+        if not p.is_file():
+            return None
+        h = hashlib.sha256()
+        with p.open("rb") as f:
+            for chunk in iter(lambda: f.read(65536), b""):
+                h.update(chunk)
+        return h.hexdigest().lower()
+    except OSError:
+        return None
+
+
+def _normalize_source_path(path: str | None) -> str | None:
+    if not path:
+        return None
+    try:
+        return str(Path(path).resolve()).lower()
+    except OSError:
+        return str(path).lower()
+
+
+def _case_source_hash(case: dict[str, Any], *, populate: bool = False) -> str | None:
+    tpl = case.get("template")
+    if not isinstance(tpl, dict):
+        return None
+    src = tpl.get("sourceImage")
+    if not isinstance(src, dict):
+        return None
+    existing = src.get("sourceHash")
+    if isinstance(existing, str) and existing.strip():
+        normalized = existing.strip().lower()
+        if populate and normalized != existing:
+            src["sourceHash"] = normalized
+        return normalized
+    sp = src.get("sourcePath")
+    computed = _file_sha256(sp)
+    if computed and populate:
+        src["sourceHash"] = computed
+    return computed
+
+
+def _build_existing_case_dedupe_sets(cases: list[dict[str, Any]]) -> tuple[set[str], set[str]]:
+    existing_hashes: set[str] = set()
+    existing_paths_without_hash: set[str] = set()
+    for c in cases:
+        h = _case_source_hash(c, populate=True)
+        if h:
+            existing_hashes.add(h)
+            continue
+        sp = ((c.get("template") or {}).get("sourceImage") or {}).get("sourcePath")
+        norm_sp = _normalize_source_path(sp)
+        if norm_sp:
+            existing_paths_without_hash.add(norm_sp)
+    return existing_hashes, existing_paths_without_hash
+
+
+def _is_duplicate_case(
+    case: dict[str, Any],
+    existing_hashes: set[str],
+    existing_paths_without_hash: set[str],
+) -> bool:
+    h = _case_source_hash(case, populate=True)
+    if h:
+        if h in existing_hashes:
+            return True
+        existing_hashes.add(h)
+        return False
+    sp = ((case.get("template") or {}).get("sourceImage") or {}).get("sourcePath")
+    norm_sp = _normalize_source_path(sp)
+    if norm_sp:
+        if norm_sp in existing_paths_without_hash:
+            return True
+        existing_paths_without_hash.add(norm_sp)
+        return False
+    return False
+
+
 def sanitize_template_for_storage(template: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(template, dict):
         return {}
@@ -737,11 +821,18 @@ def sanitize_template_for_storage(template: dict[str, Any]) -> dict[str, Any]:
         preview = src_copy.get("previewUrl")
         if isinstance(preview, str) and preview.startswith("data:"):
             src_copy.pop("previewUrl", None)
+        sh = src_copy.get("sourceHash")
+        if isinstance(sh, str) and sh.strip():
+            src_copy["sourceHash"] = sh.strip().lower()
+        elif src_copy.get("sourcePath"):
+            computed = _file_sha256(src_copy["sourcePath"])
+            if computed:
+                src_copy["sourceHash"] = computed
         cleaned["sourceImage"] = src_copy
     return cleaned
 
 
-def _template_from_image(path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+def _template_from_image(path: Path, *, metadata: dict | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
     """Read PNG metadata and build a standardized SourceCase template + extra artist info."""
     try:
         dims = read_png_dimensions(path)
@@ -751,7 +842,7 @@ def _template_from_image(path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
     png_text: dict[str, Any] = {}
     params: dict[str, Any] = {}
     try:
-        meta = read_image_parameters(path)
+        meta = metadata if metadata is not None else read_image_parameters(path)
         png_text = meta.get("png_text") or {}
         raw_params = meta.get("parameters") or {}
         if isinstance(raw_params, dict):
@@ -799,6 +890,7 @@ def _template_from_image(path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
             "sourceImage": {
                 "filename": path.name,
                 "sourcePath": str(path.resolve()),
+                "sourceHash": _file_sha256(path),
             },
         }
     )
@@ -1186,6 +1278,146 @@ def build_variant_specs(builder: dict[str, Any], *, start_order: int = 1) -> lis
     raise ValueError(f"Unsupported variant builder type: {b_type}")
 
 
+def _safe_image_similarity(left_path: str | Path | None, right_path: str | Path | None) -> dict[str, Any] | None:
+    if not left_path or not right_path:
+        return None
+    try:
+        lp = Path(str(left_path)).resolve()
+        rp = Path(str(right_path)).resolve()
+    except OSError:
+        return None
+    if not lp.is_file() or not rp.is_file():
+        return None
+    if str(lp).lower() == str(rp).lower():
+        return {"similarity": 1.0, "dhashDistance": 0}
+    try:
+        res = image_similarity(lp, rp)
+        return {
+            "similarity": res.get("similarity"),
+            "dhashDistance": res.get("dhash_distance"),
+        }
+    except Exception as exc:  # noqa: BLE001
+        return {"similarity": None, "dhashDistance": None, "error": str(exc)}
+
+
+def _compute_cell_similarity_unlocked(
+    exp: dict[str, Any],
+    case_id: str,
+    variant_id: str,
+    *,
+    force: bool = False,
+) -> bool:
+    cases = exp.get("cases") or []
+    variants = exp.get("variants") or []
+    case = next((c for c in cases if c.get("id") == case_id), None)
+    variant = next((v for v in variants if v.get("id") == variant_id), None)
+    if case is None or variant is None:
+        return False
+    row = (exp.get("cells") or {}).get(case_id) or {}
+    cell = row.get(variant_id)
+    if not isinstance(cell, dict) or cell.get("status") != "succeeded":
+        return False
+    result_path = (cell.get("resultImage") or {}).get("path")
+    if not result_path:
+        return False
+
+    existing = dict(cell.get("similarity") or {}) if isinstance(cell.get("similarity"), dict) else {}
+    changed = False
+
+    source_path = ((case.get("template") or {}).get("sourceImage") or {}).get("sourcePath")
+    if source_path and (force or "vsSource" not in existing):
+        vs_src = _safe_image_similarity(source_path, result_path)
+        if vs_src is not None:
+            existing["vsSource"] = vs_src
+            changed = True
+
+    baseline_var = next((v for v in variants if v.get("role") == "baseline"), variants[0] if variants else None)
+    if baseline_var and baseline_var.get("id") != variant_id:
+        base_cell = row.get(baseline_var["id"])
+        base_path = (
+            (base_cell.get("resultImage") or {}).get("path")
+            if isinstance(base_cell, dict) and base_cell.get("status") == "succeeded"
+            else None
+        )
+        if base_path and (force or "vsBaseline" not in existing):
+            vs_base = _safe_image_similarity(base_path, result_path)
+            if vs_base is not None:
+                existing["vsBaseline"] = vs_base
+                changed = True
+
+    if changed:
+        cell["similarity"] = existing
+    return changed
+
+
+def _experiment_needs_similarity_backfill(exp: dict[str, Any]) -> bool:
+    cases = exp.get("cases") or []
+    variants = exp.get("variants") or []
+    if not cases or not variants:
+        return False
+    cells = exp.get("cells") or {}
+    baseline_var = next((v for v in variants if v.get("role") == "baseline"), variants[0])
+    base_var_id = baseline_var.get("id")
+    for case in cases:
+        case_id = case.get("id")
+        if not case_id:
+            continue
+        row = cells.get(case_id) or {}
+        source_path = ((case.get("template") or {}).get("sourceImage") or {}).get("sourcePath")
+        has_source = bool(source_path and Path(str(source_path)).is_file())
+        base_cell = row.get(base_var_id) if base_var_id else None
+        base_path = (
+            (base_cell.get("resultImage") or {}).get("path")
+            if isinstance(base_cell, dict) and base_cell.get("status") == "succeeded"
+            else None
+        )
+        has_base = bool(base_path and Path(str(base_path)).is_file())
+        for var in variants:
+            var_id = var.get("id")
+            if not var_id:
+                continue
+            cell = row.get(var_id)
+            if not isinstance(cell, dict) or cell.get("status") != "succeeded":
+                continue
+            result_path = (cell.get("resultImage") or {}).get("path")
+            if not result_path or not Path(str(result_path)).is_file():
+                continue
+            sim = cell.get("similarity") if isinstance(cell.get("similarity"), dict) else {}
+            if has_source and "vsSource" not in sim:
+                return True
+            if base_var_id and var_id != base_var_id and has_base and "vsBaseline" not in sim:
+                return True
+    return False
+
+
+def _summarize_similarity(sim_entries: list[dict[str, Any]]) -> dict[str, Any]:
+    vs_base_vals: list[float] = []
+    vs_src_vals: list[float] = []
+    dhash_base_vals: list[int] = []
+    dhash_src_vals: list[int] = []
+    for sim in sim_entries:
+        if not isinstance(sim, dict):
+            continue
+        vb = sim.get("vsBaseline")
+        if isinstance(vb, dict):
+            if isinstance(vb.get("similarity"), (int, float)):
+                vs_base_vals.append(float(vb["similarity"]))
+            if isinstance(vb.get("dhashDistance"), (int, float)):
+                dhash_base_vals.append(int(vb["dhashDistance"]))
+        vs = sim.get("vsSource")
+        if isinstance(vs, dict):
+            if isinstance(vs.get("similarity"), (int, float)):
+                vs_src_vals.append(float(vs["similarity"]))
+            if isinstance(vs.get("dhashDistance"), (int, float)):
+                dhash_src_vals.append(int(vs["dhashDistance"]))
+    return {
+        "avgSimVsBaseline": round(sum(vs_base_vals) / len(vs_base_vals), 4) if vs_base_vals else None,
+        "avgSimVsSource": round(sum(vs_src_vals) / len(vs_src_vals), 4) if vs_src_vals else None,
+        "avgDhashVsBaseline": round(sum(dhash_base_vals) / len(dhash_base_vals), 2) if dhash_base_vals else None,
+        "avgDhashVsSource": round(sum(dhash_src_vals) / len(dhash_src_vals), 2) if dhash_src_vals else None,
+    }
+
+
 def _recompute_experiment_diffs(experiment: dict[str, Any]) -> dict[str, Any]:
     """Ensure all cells in experiment have fresh actualDiff, actualDiffKey, diffKinds, isNoOp."""
     cases = {c["id"]: c for c in experiment.get("cases") or []}
@@ -1204,6 +1436,37 @@ def _recompute_experiment_diffs(experiment: dict[str, Any]) -> dict[str, Any]:
             cell["diffKinds"] = resolved["diffKinds"]
             cell["isNoOp"] = resolved["isNoOp"]
     return experiment
+
+
+def _experiment_tags(experiment: dict[str, Any]) -> list[str]:
+    """Summarize actual variant differences, using recipes for experiments without cases."""
+    kinds: set[str] = set()
+    cases = experiment.get("cases") or []
+    cells = experiment.get("cells") or {}
+    for variant in experiment.get("variants") or []:
+        if variant.get("role") == "baseline":
+            continue
+        if not cases:
+            if _normalize_diff_dict(variant.get("promptDiff")) or _normalize_diff_dict(variant.get("negativeDiff")):
+                kinds.add("prompt")
+            if variant.get("paramOverrides"):
+                kinds.add("params")
+            if (variant.get("vibeOverride") or {}).get("mode", "inherit") != "inherit" or variant.get("importedVibeSignature"):
+                kinds.add("vibe")
+        for case in cases:
+            cell = (cells.get(case["id"]) or {}).get(variant["id"]) or {}
+            diff_kinds = cell.get("diffKinds")
+            if diff_kinds is None:
+                diff_kinds = resolve_cell_effective(case, variant, cell.get("cellOverride"))["diffKinds"]
+            kinds.update(diff_kinds)
+    tags = []
+    if kinds & {"prompt", "negative"}:
+        tags.append("prompt")
+    if kinds & {"cfg", "params"}:
+        tags.append("params")
+    if "vibe" in kinds:
+        tags.append("vibe")
+    return tags
 
 
 def _build_experiment_summary(experiment: dict[str, Any]) -> dict[str, Any]:
@@ -1232,6 +1495,9 @@ def _build_experiment_summary(experiment: dict[str, Any]) -> dict[str, Any]:
         "name": experiment["name"],
         "description": experiment.get("description") or "",
         "briefGoal": str(brief.get("goal") or ""),
+        "experimentTags": _experiment_tags(experiment),
+        **({"historyRuns": dict(Counter(c["historyRun"] for c in cases if c.get("historyRun")))}
+           if experiment.get("historyDirection") else {}),
         "caseCount": len(cases),
         "variantCount": len(variants),
         "runnableCount": runnable,
@@ -1261,6 +1527,51 @@ def _count_batch_items(items: list[dict[str, Any]]) -> dict[str, int]:
     return counts
 
 
+_QUOTED_PATH_TOKEN_RE = re.compile(r'"([^"]+)"|(?:^|\s)\'([^\']+)\'(?=\s|$)')
+_UNQUOTED_PATH_SPLIT_RE = re.compile(
+    r"\s+(?=(?:[A-Za-z]:[\\/]|\\\\))|(?<=\.png)\s+|(?<=\.jpg)\s+|(?<=\.webp)\s+|(?<=\.jpeg)\s+",
+    re.IGNORECASE,
+)
+
+
+def _split_unquoted_paths(segment: str) -> list[str]:
+    cleaned = segment.strip()
+    if not cleaned:
+        return []
+    out: list[str] = []
+    for part in _UNQUOTED_PATH_SPLIT_RE.split(cleaned):
+        val = part.strip().strip('"').strip("'").strip()
+        if val:
+            out.append(val)
+    return out
+
+
+def _split_pasted_paths(raw_items: Any) -> list[str]:
+    if isinstance(raw_items, str):
+        raw_list = [raw_items]
+    elif isinstance(raw_items, list):
+        raw_list = [str(x) for x in raw_items if x is not None]
+    else:
+        return []
+    out: list[str] = []
+    for raw in raw_list:
+        for raw_line in raw.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            cursor = 0
+            for m in _QUOTED_PATH_TOKEN_RE.finditer(line):
+                if m.start() > cursor:
+                    out.extend(_split_unquoted_paths(line[cursor:m.start()]))
+                quoted = (m.group(1) if m.group(1) is not None else m.group(2) or "").strip()
+                if quoted:
+                    out.append(quoted)
+                cursor = m.end()
+            if cursor < len(line):
+                out.extend(_split_unquoted_paths(line[cursor:]))
+    return out
+
+
 class CompareV2Store:
     def __init__(
         self,
@@ -1273,6 +1584,41 @@ class CompareV2Store:
         self.index_path = self.root / "index.json"
         self.legacy_path = Path(legacy_path)
         self._lock = threading.RLock()
+        self._backfill_lock = threading.Lock()
+        self._backfill_active: set[str] = set()
+
+    def start_background_similarity_backfill(self, exp_ids: list[str] | None = None) -> None:
+        """Compute missing cell similarity scores in a daemon thread without blocking callers."""
+        if exp_ids is None:
+            if not self.index_path.is_file():
+                return
+            with self._lock:
+                index = self._load_index_unlocked()
+                candidates = [str(e["id"]) for e in (index.get("experiments") or []) if e.get("id")]
+        else:
+            candidates = [str(eid) for eid in exp_ids if eid]
+        if not candidates:
+            return
+        with self._backfill_lock:
+            to_run: list[str] = []
+            for eid in candidates:
+                if eid not in self._backfill_active:
+                    self._backfill_active.add(eid)
+                    to_run.append(eid)
+        if not to_run:
+            return
+
+        def _run() -> None:
+            for eid in to_run:
+                try:
+                    self.compute_experiment_similarity(eid, force=False)
+                except Exception:  # noqa: BLE001
+                    pass
+                finally:
+                    with self._backfill_lock:
+                        self._backfill_active.discard(eid)
+
+        threading.Thread(target=_run, daemon=True, name="compare-v2-similarity-backfill").start()
 
     # ------------------------------------------------------------------
     # Low-level JSON I/O
@@ -1350,6 +1696,19 @@ class CompareV2Store:
     def get_index(self) -> dict[str, Any]:
         with self._lock:
             index = self._load_index_unlocked()
+            # Backfill only the index so older experiments keep their timestamps and order.
+            changed = False
+            for summary in index["experiments"]:
+                if "experimentTags" in summary:
+                    continue
+                try:
+                    experiment = self._load_experiment_unlocked(summary["id"])
+                    summary["experimentTags"] = _experiment_tags(experiment)
+                except (OSError, ValueError, KeyError, TypeError):
+                    continue
+                changed = True
+            if changed:
+                self._save_index_unlocked(index)
             return {
                 **index,
                 "legacy_available": self.legacy_path.is_file(),
@@ -1477,7 +1836,18 @@ class CompareV2Store:
 
     def get_experiment(self, exp_id: str) -> dict[str, Any]:
         with self._lock:
-            return self._load_experiment_unlocked(exp_id)
+            exp = self._load_experiment_unlocked(exp_id)
+            cases_updated = False
+            for case in exp.get("cases") or []:
+                src = (case.get("template") or {}).get("sourceImage")
+                if isinstance(src, dict) and not src.get("sourceHash") and src.get("sourcePath"):
+                    if _case_source_hash(case, populate=True):
+                        cases_updated = True
+            if cases_updated:
+                self._save_experiment_unlocked(exp, update_index=False)
+        if _experiment_needs_similarity_backfill(exp):
+            self.start_background_similarity_backfill([exp_id])
+        return exp
 
     def save_experiment(self, exp_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
@@ -1911,11 +2281,7 @@ class CompareV2Store:
                 existing_variants: list[dict[str, Any]] = list(experiment.get("variants") or [])
                 existing_cells: dict[str, dict[str, Any]] = dict(experiment.get("cells") or {})
 
-                existing_source_paths: set[str] = set()
-                for c in existing_cases:
-                    sp = ((c.get("template") or {}).get("sourceImage") or {}).get("sourcePath")
-                    if sp:
-                        existing_source_paths.add(str(Path(sp).resolve()).lower())
+                existing_hashes, existing_paths_without_hash = _build_existing_case_dedupe_sets(existing_cases)
 
                 variant_by_key: dict[tuple[str, int], dict[str, Any]] = {}
                 occ_seen: dict[str, int] = {}
@@ -1936,11 +2302,9 @@ class CompareV2Store:
                     base_tpl = entry["base_tpl"]
                     base_extra = entry["base_extra"]
 
-                    base_resolved = str(pngs[0].resolve()).lower()
-                    if base_resolved in existing_source_paths:
+                    if _is_duplicate_case({"template": base_tpl}, existing_hashes, existing_paths_without_hash):
                         skipped_duplicates += 1
                         continue
-                    existing_source_paths.add(base_resolved)
 
                     case_id = _make_id("case")
                     existing_cases.append(
@@ -2002,6 +2366,10 @@ class CompareV2Store:
                 experiment["cases"] = existing_cases
                 experiment["variants"] = existing_variants
                 experiment["cells"] = existing_cells
+                for sc_id, sc_row in existing_cells.items():
+                    if isinstance(sc_row, dict):
+                        for v_id in list(sc_row.keys()):
+                            _compute_cell_similarity_unlocked(experiment, sc_id, v_id, force=False)
                 self._save_index_unlocked(index)
                 saved = self._save_experiment_unlocked(experiment)
                 summary = _build_experiment_summary(saved)
@@ -2029,12 +2397,17 @@ class CompareV2Store:
                 variant_by_key: dict[tuple[str, int], dict[str, Any]] = {}
                 cases: list[dict[str, Any]] = []
                 cells: dict[str, dict[str, Any]] = {}
+                seen_hashes: set[str] = set()
+                seen_paths_without_hash: set[str] = set()
 
                 for entry in items:
                     cdir: Path = entry["dir"]
                     pngs: list[Path] = entry["pngs"]
                     base_tpl: dict[str, Any] = entry["base_tpl"]
                     base_extra: dict[str, Any] = entry["base_extra"]
+
+                    if _is_duplicate_case({"template": base_tpl}, seen_hashes, seen_paths_without_hash):
+                        continue
 
                     case_id = _make_id("case")
                     case_obj = {
@@ -2104,6 +2477,10 @@ class CompareV2Store:
                     "createdAt": _now_iso(),
                     "updatedAt": _now_iso(),
                 }
+                for sc_id, sc_row in cells.items():
+                    if isinstance(sc_row, dict):
+                        for v_id in list(sc_row.keys()):
+                            _compute_cell_similarity_unlocked(experiment, sc_id, v_id, force=False)
                 _recompute_experiment_diffs(experiment)
                 self._write_json(self._experiment_path(exp_id), experiment)
                 summary = _build_experiment_summary(experiment)
@@ -2216,6 +2593,7 @@ class CompareV2Store:
                             "effectiveParams": resolved["effectiveParams"],
                             "effectiveVibe": resolved["effectiveVibe"],
                             "effectivePrompt": resolved["effectivePrompt"],
+                            **({"similarity": cell["similarity"]} if isinstance(cell.get("similarity"), dict) else {}),
                         }
                     )
 
@@ -2223,6 +2601,10 @@ class CompareV2Store:
             groups_map.values(),
             key=lambda g: (0 if g["isBaseline"] else 1, -g["totalCount"], g["label"]),
         )
+        for grp in groups:
+            sim_summary = _summarize_similarity([it.get("similarity") for it in grp["items"] if it.get("similarity")])
+            grp["avgSimVsBaseline"] = sim_summary["avgSimVsBaseline"]
+            grp["avgSimVsSource"] = sim_summary["avgSimVsSource"]
         return {
             "artistId": artist_id,
             "experimentId": experiment_id,
@@ -2324,23 +2706,19 @@ class CompareV2Store:
         opts = dict(options or {})
         src_kind = str(source or "").strip().lower()
         dedupe = bool(opts.get("dedupe", True))
+        dry_run = bool(opts.get("dryRun", False))
         if src_kind not in ("paths", "folder", "history", "experiment"):
             raise ValueError(f"Unsupported case import source: {source}")
 
         with self._lock:
-            exp = self._load_experiment_unlocked(exp_id)
-            existing_cases = list(exp.get("cases") or [])
-            existing_paths: set[str] = set()
-            for c in existing_cases:
-                sp = ((c.get("template") or {}).get("sourceImage") or {}).get("sourcePath")
-                if sp:
-                    try:
-                        existing_paths.add(str(Path(sp).resolve()).lower())
-                    except OSError:
-                        existing_paths.add(str(sp).lower())
+            self._load_experiment_unlocked(exp_id)
 
         candidate_cases: list[dict[str, Any]] = []
+        mismatched_cases: list[dict[str, Any]] = []
         roots_to_register: list[Path] = []
+        skipped_artist_mismatch = 0
+        total_scanned = 0
+        errors: list[dict[str, str]] = []
 
         def _make_case_from_path(p: Path, *, name_override: str | None = None, origin: dict[str, Any] | None = None) -> dict[str, Any]:
             resolved_p = p.resolve()
@@ -2359,16 +2737,65 @@ class CompareV2Store:
             return case_obj
 
         if src_kind == "paths":
-            raw_paths = opts.get("paths") or []
-            if isinstance(raw_paths, str):
-                raw_paths = [raw_paths]
-            for raw_p in raw_paths:
-                p = Path(str(raw_p).strip().strip('"'))
-                if not p.is_file():
-                    raise FileNotFoundError(f"Case image not found: {raw_p}")
-                if not is_png(p):
-                    raise ValueError(f"Case image must be a PNG: {raw_p}")
-                candidate_cases.append(_make_case_from_path(p))
+            raw_paths = _split_pasted_paths(opts.get("paths") or [])
+            recursive = bool(opts.get("recursive", True))
+            skip_invalid = bool(opts.get("skipInvalid", False))
+            limit = int(opts.get("limit") or 0)
+            strict_artist = bool(opts.get("strictArtistMatch", False))
+            raw_af = opts.get("artistFilter")
+            artist_filters: list[str] = []
+            if isinstance(raw_af, str) and raw_af.strip():
+                artist_filters = [raw_af.strip().lower()]
+            elif isinstance(raw_af, list):
+                artist_filters = [str(x).strip().lower() for x in raw_af if str(x).strip()]
+
+            resolved_files: list[Path] = []
+            for cleaned in raw_paths:
+                p = Path(cleaned)
+                if p.is_dir():
+                    resolved_dir = p.resolve()
+                    roots_to_register.append(resolved_dir)
+                    dir_pngs = self._collect_pngs_recursive(resolved_dir, recursive=recursive)
+                    if not dir_pngs and skip_invalid:
+                        errors.append({"path": cleaned, "error": "目录中未找到 PNG 图片"})
+                    resolved_files.extend(dir_pngs)
+                elif p.is_file():
+                    if not is_png(p):
+                        if skip_invalid:
+                            errors.append({"path": cleaned, "error": "仅支持 PNG 图片"})
+                            continue
+                        raise ValueError(f"Case image must be a PNG: {cleaned}")
+                    resolved_files.append(p)
+                else:
+                    if skip_invalid:
+                        errors.append({"path": cleaned, "error": "路径不存在或无法访问"})
+                        continue
+                    raise FileNotFoundError(f"Case image not found: {cleaned}")
+
+            total_scanned = len(resolved_files)
+            for fp in resolved_files:
+                try:
+                    case_obj = _make_case_from_path(fp)
+                except Exception as exc:  # noqa: BLE001
+                    if skip_invalid:
+                        errors.append({"path": str(fp), "error": str(exc)})
+                        continue
+                    raise
+                if artist_filters:
+                    art = str(case_obj.get("artist") or "").strip().lower()
+                    matched = (
+                        art in artist_filters
+                        if strict_artist
+                        else bool(art) and any(af == art or af in art for af in artist_filters)
+                    )
+                    if not matched:
+                        skipped_artist_mismatch += 1
+                        if dry_run:
+                            mismatched_cases.append(case_obj)
+                        continue
+                candidate_cases.append(case_obj)
+                if limit > 0 and len(candidate_cases) >= limit:
+                    break
 
         elif src_kind == "folder":
             raw_folder = str(opts.get("path") or "").strip().strip('"')
@@ -2565,6 +2992,85 @@ class CompareV2Store:
                 if limit_val and len(candidate_cases) >= limit_val:
                     break
 
+        if dry_run:
+            with self._lock:
+                latest_exp = self._load_experiment_unlocked(exp_id)
+                cases_list = list(latest_exp.get("cases") or [])
+
+            existing_hashes: set[str] = set()
+            existing_paths_without_hash: set[str] = set()
+            if dedupe:
+                for existing_c in cases_list:
+                    eh = _case_source_hash(existing_c, populate=False)
+                    if eh:
+                        existing_hashes.add(eh)
+                    else:
+                        esp = ((existing_c.get("template") or {}).get("sourceImage") or {}).get("sourcePath")
+                        norm_esp = _normalize_source_path(esp)
+                        if norm_esp:
+                            existing_paths_without_hash.add(norm_esp)
+
+            preview_limit = 200
+            preview_items: list[dict[str, Any]] = []
+            artist_counts: dict[str, int] = {}
+            ready_count = 0
+            skipped_dups = 0
+            total_preview_candidates = 0
+
+            def _preview_entry(c: dict[str, Any], status: str) -> dict[str, Any]:
+                tpl = c.get("template") or {}
+                src_img = tpl.get("sourceImage") or {}
+                return {
+                    "name": c.get("name"),
+                    "filename": src_img.get("filename") or c.get("name"),
+                    "path": src_img.get("sourcePath"),
+                    "artist": c.get("artist"),
+                    "seed": tpl.get("seed"),
+                    "scale": tpl.get("scale"),
+                    "vibeCount": ((tpl.get("vibeSummary") or {}).get("count") or 0),
+                    "sourceHash": src_img.get("sourceHash"),
+                    "status": status,
+                }
+
+            for cand in candidate_cases:
+                art_label = str(cand.get("artist") or "").strip() or "未识别"
+                artist_counts[art_label] = artist_counts.get(art_label, 0) + 1
+                is_dup = dedupe and _is_duplicate_case(cand, existing_hashes, existing_paths_without_hash)
+                if is_dup:
+                    skipped_dups += 1
+                    item_status = "duplicate"
+                else:
+                    ready_count += 1
+                    item_status = "ready"
+                total_preview_candidates += 1
+                if len(preview_items) < preview_limit:
+                    preview_items.append(_preview_entry(cand, item_status))
+
+            for mm in mismatched_cases:
+                art_label = str(mm.get("artist") or "").strip() or "未识别"
+                artist_counts[art_label] = artist_counts.get(art_label, 0) + 1
+                total_preview_candidates += 1
+                if len(preview_items) < preview_limit:
+                    preview_items.append(_preview_entry(mm, "artist_mismatch"))
+
+            return {
+                "experimentId": exp_id,
+                "source": src_kind,
+                "dryRun": True,
+                "totalScanned": total_scanned or (len(candidate_cases) + len(mismatched_cases)),
+                "importedCount": ready_count,
+                "skippedDuplicates": skipped_dups,
+                "skippedArtistMismatch": skipped_artist_mismatch,
+                "artists": [
+                    {"name": k, "count": v}
+                    for k, v in sorted(artist_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+                ],
+                "errors": errors,
+                "previewItems": preview_items,
+                "hasMorePreview": total_preview_candidates > preview_limit,
+                "totalCases": len(cases_list),
+            }
+
         unique_roots: list[str] = []
         seen_roots: set[str] = set()
         for r in roots_to_register:
@@ -2589,28 +3095,14 @@ class CompareV2Store:
 
             latest_exp = self._load_experiment_unlocked(exp_id)
             cases_list = list(latest_exp.get("cases") or [])
-            if dedupe:
-                for c in cases_list:
-                    sp = ((c.get("template") or {}).get("sourceImage") or {}).get("sourcePath")
-                    if sp:
-                        try:
-                            existing_paths.add(str(Path(sp).resolve()).lower())
-                        except OSError:
-                            existing_paths.add(str(sp).lower())
+            existing_hashes, existing_paths_without_hash = (
+                _build_existing_case_dedupe_sets(cases_list) if dedupe else (set(), set())
+            )
 
             for cand in candidate_cases:
-                sp = ((cand.get("template") or {}).get("sourceImage") or {}).get("sourcePath")
-                norm_sp = None
-                if sp:
-                    try:
-                        norm_sp = str(Path(sp).resolve()).lower()
-                    except OSError:
-                        norm_sp = str(sp).lower()
-                if dedupe and norm_sp and norm_sp in existing_paths:
+                if dedupe and _is_duplicate_case(cand, existing_hashes, existing_paths_without_hash):
                     skipped_dups += 1
                     continue
-                if norm_sp:
-                    existing_paths.add(norm_sp)
                 cases_list.append(cand)
                 imported.append(cand)
 
@@ -2620,8 +3112,11 @@ class CompareV2Store:
         return {
             "experimentId": exp_id,
             "source": src_kind,
+            "dryRun": False,
             "importedCount": len(imported),
             "skippedDuplicates": skipped_dups,
+            "skippedArtistMismatch": skipped_artist_mismatch,
+            "errors": errors,
             "totalCases": len(cases_list),
             "importedCases": [
                 {
@@ -2838,6 +3333,9 @@ class CompareV2Store:
 
         diff_rollup: dict[str, dict[str, Any]] = {}
 
+        diff_sims: dict[str, list[dict[str, Any]]] = {}
+        variant_sims: dict[str, list[dict[str, Any]]] = {v["id"]: [] for v in variants}
+
         for case in cases:
             row = cells.get(case["id"]) or {}
             for var in variants:
@@ -2857,6 +3355,8 @@ class CompareV2Store:
                     vs["failed"] += 1
                 else:
                     vs["idle"] += 1
+                if isinstance(cell.get("similarity"), dict):
+                    variant_sims[vid].append(cell["similarity"])
 
                 rating = cell.get("rating")
                 if rating in ("star", "pass", "fail"):
@@ -2883,16 +3383,25 @@ class CompareV2Store:
                         "ratings": {"star": 0, "pass": 0, "fail": 0},
                     }
                     diff_rollup[gkey] = d_grp
+                    diff_sims[gkey] = []
+                if isinstance(cell.get("similarity"), dict):
+                    diff_sims[gkey].append(cell["similarity"])
                 d_grp["totalCount"] += 1
                 if st == "succeeded" and (cell.get("resultImage") or {}).get("path"):
                     d_grp["succeededCount"] += 1
                 if rating in ("star", "pass", "fail"):
                     d_grp["ratings"][rating] += 1
 
-        for vs in variant_stats.values():
+        for vid, vs in variant_stats.items():
             rated = vs["ratings"]["star"] + vs["ratings"]["pass"] + vs["ratings"]["fail"]
             vs["positiveRate"] = round((vs["ratings"]["star"] + vs["ratings"]["pass"]) / rated, 3) if rated else None
             vs["starRate"] = round(vs["ratings"]["star"] / rated, 3) if rated else None
+            vs.update(_summarize_similarity(variant_sims[vid]))
+
+        for gkey, d_grp in diff_rollup.items():
+            grp_sim = _summarize_similarity(diff_sims.get(gkey) or [])
+            d_grp["avgSimVsBaseline"] = grp_sim["avgSimVsBaseline"]
+            d_grp["avgSimVsSource"] = grp_sim["avgSimVsSource"]
 
         active_job_info = None
         active_job_id = exp.get("activeJobId")
@@ -2955,6 +3464,7 @@ class CompareV2Store:
                     "status": (row.get(v["id"]) or {}).get("status") or "idle",
                     "rating": (row.get(v["id"]) or {}).get("rating"),
                     **({"note": (row.get(v["id"]) or {}).get("note")} if (row.get(v["id"]) or {}).get("note") else {}),
+                    **({"similarity": (row.get(v["id"]) or {}).get("similarity")} if isinstance((row.get(v["id"]) or {}).get("similarity"), dict) else {}),
                     "isNoOp": (row.get(v["id"]) or {}).get("isNoOp"),
                 }
                 for v in variants
@@ -3626,6 +4136,54 @@ class CompareV2Store:
             raise RuntimeError(aborted_reason)
         return final
 
+    def compute_experiment_similarity(self, exp_id: str, *, force: bool = False) -> dict[str, Any]:
+        with self._lock:
+            exp = self._load_experiment_unlocked(exp_id)
+            cases = exp.get("cases") or []
+            variants = exp.get("variants") or []
+            cells = exp.get("cells") or {}
+
+            updated_cells = 0
+            total_succeeded = 0
+            variant_sims: dict[str, list[dict[str, Any]]] = {v["id"]: [] for v in variants}
+
+            for case in cases:
+                cid = case["id"]
+                row = cells.get(cid) or {}
+                for var in variants:
+                    vid = var["id"]
+                    cell = row.get(vid)
+                    if isinstance(cell, dict) and cell.get("status") == "succeeded" and (cell.get("resultImage") or {}).get("path"):
+                        total_succeeded += 1
+                        if _compute_cell_similarity_unlocked(exp, cid, vid, force=force):
+                            updated_cells += 1
+                        if isinstance(cell.get("similarity"), dict):
+                            variant_sims[vid].append(cell["similarity"])
+
+            if updated_cells > 0:
+                self._save_experiment_unlocked(exp)
+
+            by_variant: list[dict[str, Any]] = []
+            for var in variants:
+                vid = var["id"]
+                sims = variant_sims[vid]
+                by_variant.append(
+                    {
+                        "variantId": vid,
+                        "variantName": var.get("name") or vid,
+                        "role": var.get("role") or "variant",
+                        "count": len(sims),
+                        **_summarize_similarity(sims),
+                    }
+                )
+
+            return {
+                "experimentId": exp_id,
+                "updatedCells": updated_cells,
+                "totalSucceededCells": total_succeeded,
+                "byVariant": by_variant,
+            }
+
     def _update_cell_status(
         self,
         exp_id: str,
@@ -3649,6 +4207,14 @@ class CompareV2Store:
                 cell["error"] = error
             else:
                 cell.pop("error", None)
+            if status == "succeeded" and (cell.get("resultImage") or {}).get("path"):
+                _compute_cell_similarity_unlocked(exp, case_id, variant_id, force=True)
+                variants = exp.get("variants") or []
+                baseline_var = next((v for v in variants if v.get("role") == "baseline"), variants[0] if variants else None)
+                if baseline_var and baseline_var.get("id") == variant_id:
+                    for other_vid in list(row.keys()):
+                        if other_vid != variant_id:
+                            _compute_cell_similarity_unlocked(exp, case_id, other_vid, force=True)
             self._save_experiment_unlocked(exp)
 
     def _mark_remaining_cells_idle(self, exp_id: str, remaining_items: list[dict[str, Any]]) -> None:

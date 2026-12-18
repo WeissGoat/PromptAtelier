@@ -9,6 +9,7 @@ export type PageKey = "custom" | "agent" | "results" | "compare" | "style-lab";
 
 type LayoutProps = {
   page: PageKey;
+  pendingCompareRuns?: number;
   onPageChange: (page: PageKey) => void;
   children: ReactNode;
 };
@@ -37,7 +38,7 @@ function initialCollapsed(): boolean {
   }
 }
 
-export function Layout({ page, onPageChange, children }: LayoutProps) {
+export function Layout({ page, onPageChange, children, pendingCompareRuns = 0 }: LayoutProps) {
   const [theme, setTheme] = useThemePreference();
   const [collapsed, setCollapsed] = useState(initialCollapsed);
 
@@ -72,11 +73,12 @@ export function Layout({ page, onPageChange, children }: LayoutProps) {
                 className={active ? "active" : ""}
                 key={item.key}
                 onClick={() => onPageChange(item.key)}
-                title={collapsed ? item.label : item.hint}
+                title={item.key === "compare" && pendingCompareRuns ? pendingCompareRuns + " 个历史批次待导入" : collapsed ? item.label : item.hint}
                 type="button"
               >
                 <Icon size={17} />
                 <span className="nav-label">{item.label}</span>
+                {item.key === "compare" && pendingCompareRuns > 0 && <small className="cv2-history-badge" aria-label={pendingCompareRuns + " 个历史批次待导入"}>{pendingCompareRuns}</small>}
               </button>
             );
           })}

@@ -30,11 +30,13 @@ export function ImportFolderModal({
   const [artistMode, setArtistMode] = useState<"auto_split" | "single_artist">("auto_split");
   const [customArtistName, setCustomArtistName] = useState("");
   const [experimentName, setExperimentName] = useState("");
+  const [skipDifferentArtist, setSkipDifferentArtist] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (isOpen) {
       setImportTargetMode(defaultMode === "append_current" && currentExperiment ? "append_current" : "create_new");
+      setSkipDifferentArtist(false);
       setError(null);
     }
   }, [currentExperiment, defaultMode, isOpen]);
@@ -73,7 +75,15 @@ export function ImportFolderModal({
         limit,
         offset,
         ...(importTargetMode === "append_current" && currentExperiment
-          ? { targetExperimentId: currentExperiment.id }
+          ? {
+              targetExperimentId: currentExperiment.id,
+              ...(skipDifferentArtist &&
+              currentExperiment.artistName &&
+              currentExperiment.artistName.trim() &&
+              currentExperiment.artistName.trim() !== "未分类"
+                ? { includeArtists: [currentExperiment.artistName.trim()] }
+                : {}),
+            }
           : {}),
       });
       const firstExp = res.experiments[0];
@@ -126,6 +136,30 @@ export function ImportFolderModal({
                 <span>新建独立实验</span>
               </label>
             </div>
+          ) : null}
+
+          {currentExperiment &&
+          importTargetMode === "append_current" &&
+          currentExperiment.artistName &&
+          currentExperiment.artistName.trim() &&
+          currentExperiment.artistName.trim() !== "未分类" ? (
+            <label
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 5,
+                fontSize: 12,
+                cursor: "pointer",
+                color: "#475569",
+              }}
+            >
+              <input
+                checked={skipDifferentArtist}
+                onChange={(e) => setSkipDifferentArtist(e.target.checked)}
+                type="checkbox"
+              />
+              <span>只追加当前画风「{currentExperiment.artistName}」（跳过其他画风）</span>
+            </label>
           ) : null}
 
           <label className="cv2-field">

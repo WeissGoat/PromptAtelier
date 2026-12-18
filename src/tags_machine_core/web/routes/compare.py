@@ -97,6 +97,27 @@ def get_compare_v2_index(request: Request) -> dict[str, Any]:
     return _store(request).get_index()
 
 
+@router.get("/compare/v2/custom-history")
+def list_custom_compare_history(request: Request):
+    return request.app.state.history_compare_import.listing()
+
+
+@router.post("/compare/v2/custom-history/{key}/preview")
+def preview_custom_compare_history(key: str, request: Request):
+    try:
+        return request.app.state.history_compare_import.preview(key)
+    except (OSError, ValueError) as exc:
+        raise ApiError(code="history_preview_failed", message=str(exc), status_code=409) from exc
+
+
+@router.post("/compare/v2/custom-history/commit")
+def commit_custom_compare_history(payload: dict[str, Any], request: Request):
+    try:
+        return request.app.state.history_compare_import.commit(str(payload.get("token") or ""))
+    except (OSError, ValueError) as exc:
+        raise ApiError(code="history_commit_failed", message=str(exc), status_code=409) from exc
+
+
 @router.post("/compare/v2/migrate-legacy")
 def migrate_compare_legacy(request: Request) -> dict[str, Any]:
     try:
@@ -395,6 +416,24 @@ def preview_compare_experiment_run(exp_id: str, payload: dict[str, Any], request
         raise ApiError(code="experiment_not_found", message=str(exc), status_code=404) from exc
     except ValueError as exc:
         raise ApiError(code="invalid_preview", message=str(exc), status_code=400) from exc
+
+
+@router.post("/compare/v2/experiments/{exp_id}/compute-similarity")
+def compute_compare_experiment_similarity(
+    exp_id: str,
+    request: Request,
+    payload: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    body = payload or {}
+    try:
+        return _store(request).compute_experiment_similarity(
+            exp_id,
+            force=bool(body.get("force", False)),
+        )
+    except FileNotFoundError as exc:
+        raise ApiError(code="experiment_not_found", message=str(exc), status_code=404) from exc
+    except ValueError as exc:
+        raise ApiError(code="invalid_experiment_id", message=str(exc), status_code=400) from exc
 
 
 @router.post("/compare/v2/plan/apply")
