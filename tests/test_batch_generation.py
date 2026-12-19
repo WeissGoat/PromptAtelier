@@ -2780,6 +2780,57 @@ class BatchCircuitBreakerTests(unittest.TestCase):
                 )
             self.assertEqual(sleeps, [19.5, 34.5])
 
+    def test_numeric_ids_in_local_missing_paths_do_not_trigger_http_retry_or_cooldown(self):
+        from tags_machine_core.batch.models import FailureCooldownConfig, RetryConfig
+
+        class MissingPathExecutor:
+            def __init__(self):
+                self.calls = 0
+                self.errors = [
+                    FileNotFoundError(
+                        "No node.yaml, meta.yaml, or tags.txt found under "
+                        "/root/project/tags_machine/design/动作改2/pn_group/01_pre_2026-10-02_150355020_demo"
+                    ),
+                    RuntimeError(
+                        "No node.yaml, meta.yaml, or tags.txt found under "
+                        "/root/project/tags_machine/design/动作改2/pn_group/02_core_2026-09-25_150068508_demo"
+                    ),
+                    ValueError("invalid prompt path /tmp/action_503/tags.txt (contains 500 and 502)"),
+                ]
+
+            def execute(self, task, *, config, output_dir=None, mock=False, retry_sample=None):
+                self.calls += 1
+                raise self.errors.pop(0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sleeps: list[float] = []
+            ex = MissingPathExecutor()
+            run_cfg = RunConfig(
+                max_consecutive_failures=None,
+                retry=RetryConfig(
+                    max_attempts=6,
+                    retry_on=["429", "500", "502", "503", "504", "timeout"],
+                    backoff_seconds=[15.0, 30.0, 60.0],
+                ),
+                failure_cooldown=FailureCooldownConfig(
+                    enabled=True,
+                    backoff_seconds=[180.0, 360.0],
+                    jitter_seconds=0.0,
+                ),
+            )
+            with patch("tags_machine_core.batch.runner.time.sleep", side_effect=sleeps.append):
+                result = BatchRunner(executor=ex).run_tasks(
+                    run_dir=root / "run_missing_ids",
+                    tasks=self._tasks(root, 3),
+                    config=_config(root),
+                    run_config=run_cfg,
+                )
+            # 3 个本地错误各执行 1 次，0 次重试、0 次故障长冷却
+            self.assertEqual(ex.calls, 3)
+            self.assertEqual(sleeps, [])
+            self.assertEqual(result["counts"], {"failed": 3})
+
     def test_runner_prevents_double_retry_multiplication(self):
         class InspectingExecutor:
             def __init__(self):

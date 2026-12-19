@@ -14,6 +14,7 @@ from tags_machine_core.config import AppConfig
 from tags_machine_core.error_classification import (
     fatal_generation_error_reason,
     is_fatal_generation_error,
+    matches_retry_rule,
     transport_retries_exhausted,
 )
 from tags_machine_core.logging_config import emit_console_record, get_logger
@@ -648,10 +649,10 @@ def _resume_task_snapshot(task: BatchTask) -> BatchTask:
 
 
 def _is_transient_error_text(error: Any, retry_on: list[str]) -> bool:
-    text = str(error or "").lower()
+    text = str(error or "").strip()
     if not text or fatal_generation_error_reason(text):
         return False
-    return any(str(item).lower() in text for item in retry_on)
+    return matches_retry_rule(text, retry_on)
 
 
 def _retryable(exc: Exception, retry_on: list[str]) -> bool:
@@ -659,8 +660,7 @@ def _retryable(exc: Exception, retry_on: list[str]) -> bool:
         return False
     if transport_retries_exhausted(exc):
         return False
-    text = f"{type(exc).__name__}: {exc}".lower()
-    return any(str(item).lower() in text for item in retry_on)
+    return matches_retry_rule(exc, retry_on)
 
 
 def _retry_delay(values: list[float], attempt: int) -> float:
