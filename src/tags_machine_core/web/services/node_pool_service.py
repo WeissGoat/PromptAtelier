@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from tags_machine_core import background
+
 import hashlib
 import json
 import time
@@ -152,10 +154,13 @@ class NodePoolService:
                 return None
             return entry.result
 
-    @staticmethod
-    def _cache_key(role: str, spec: NodePoolSpec) -> str:
+    def _cache_key(self, role: str, spec: NodePoolSpec) -> str:
+        version = None
+        if role == "background":
+            data = background.catalog(self.workspace.design_root / "背景")
+            version = data.version if data else None
         payload = json.dumps(
-            {"role": role, "spec": spec.model_dump(mode="json")},
+            {"role": role, "spec": spec.model_dump(mode="json"), "views": version},
             ensure_ascii=False,
             sort_keys=True,
             separators=(",", ":"),

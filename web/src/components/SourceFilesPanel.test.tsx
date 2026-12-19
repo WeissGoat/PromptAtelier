@@ -13,6 +13,27 @@ describe("SourceFilesPanel", () => {
     vi.restoreAllMocks();
   });
 
+  it("defaults to one background entry and submits the selected scope with its version", async () => {
+    const requests: Array<{ scope: string; version: string }> = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      if (String(input).includes("/nodes/source-files")) {
+        return response({ files: [{ name: "tags.txt", text: "old", sha256: "v1" }],
+          background: { version: "collection-v1", background_id: "bg_0001", affected: ["first/a", "second/b"] } });
+      }
+      requests.push(JSON.parse(String(init?.body)));
+      return response({ files: [], warnings: ["修改共享背景，影响 2 个入口"] });
+    });
+    render(<SourceFilesPanel hasUnsavedDraft={false} nodeRef="/n" onSaved={vi.fn()} role="background" />);
+    const editor = await screen.findByLabelText("源文件 tags.txt");
+    expect((screen.getByRole("radio", { name: /仅此位置/ }) as HTMLInputElement).checked).toBe(true);
+    fireEvent.click(screen.getByRole("radio", { name: /修改共享背景/ }));
+    expect(screen.getByText("second/b")).toBeTruthy();
+    fireEvent.change(editor, { target: { value: "new" } });
+    fireEvent.click(screen.getByRole("button", { name: /保存源文件/ }));
+    expect(await screen.findByText(/影响 2 个入口/)).toBeTruthy();
+    expect(requests[0]).toMatchObject({ scope: "shared", version: "collection-v1", files: [{ sha256: "v1" }] });
+  });
+
   it("edits a raw source file and saves it through the diff preview", async () => {
     const saved = { schema: "tags-machine-core.web.node/v2", ref: "/n", node: { id: "n" }, form: {} };
     const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {

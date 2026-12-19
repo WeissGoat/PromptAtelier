@@ -6,6 +6,9 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT"
 
 uv sync --frozen
+if [[ -f "$ROOT/../design/背景/background_view_manifest.json" ]]; then
+    uv run --frozen python -m tags_machine_core.background_views sync "$ROOT/../design/背景"
+fi
 (cd web && npm ci && npm run build)
 systemctl restart promptatelier-web
 

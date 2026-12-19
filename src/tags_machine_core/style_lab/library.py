@@ -9,6 +9,8 @@
 
 from __future__ import annotations
 
+from tags_machine_core import background
+
 import hashlib
 import json
 import os
@@ -241,7 +243,8 @@ def iter_node_dirs(root: Path) -> Iterator[tuple[Path, tuple]]:
         for item in items:
             try:
                 if item.is_dir():
-                    subdirs.append(item.path)
+                    if background.visible(Path(item.path)):
+                        subdirs.append(item.path)
                 elif item.name in _WATCHED_FILES:
                     stat = item.stat()
                     files.append((item.name, stat.st_mtime_ns, stat.st_size))

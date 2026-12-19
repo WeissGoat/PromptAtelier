@@ -188,6 +188,7 @@ class BatchDefaults(BaseModel):
 
 class SelectorSpec(BaseModel):
     selector: str
+    unique_backgrounds: bool = False
     refs: list[Any] = Field(default_factory=list)
     clothing_map: list[str] = Field(default_factory=list)
     root: str | None = None

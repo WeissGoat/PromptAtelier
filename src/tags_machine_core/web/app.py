@@ -91,6 +91,10 @@ def create_app(
     sanitize_proxy_env()
     resolved_config_path = resolve_web_config_path(config_path)
     config = load_config(resolved_config_path)
+    design_root = node_workspace.design_root if node_workspace else config.legacy.design_root
+    if design_root:
+        from tags_machine_core.background_views import sync
+        sync(Path(design_root) / "背景")
     app = FastAPI(title="PromptAtelier Web Console", version="0.1.0")
     web_data_dir = Path(config.runtime.output_dir) / ".web"
 

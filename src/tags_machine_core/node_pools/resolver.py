@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from tags_machine_core import background
+
 import random
 from pathlib import Path
 from typing import Any, Callable
@@ -95,6 +97,9 @@ class NodePoolResolver:
                 relative=self._relative(path, root=relative_root),
             ))
         candidates = self._apply_selection(candidates, spec, stats)
+        if role == "background" and spec.unique_backgrounds:
+            by_ref = {candidate.ref: candidate for candidate in candidates}
+            candidates = [by_ref[ref] for ref in background.unique_refs(list(by_ref))]
         stats.total = len(candidates)
         return NodePoolScanResult(
             candidates=candidates,
@@ -182,6 +187,7 @@ class NodePoolResolver:
         contained = contained_path(self.design_root, path)
         if contained is None:
             raise ValueError("node pool candidate must be inside design_root")
+        background.entry(contained)
         return str(contained)
 
     def _relative(self, path: Path, *, root: Path | None = None) -> str | None:
@@ -189,7 +195,8 @@ class NodePoolResolver:
 
 
 def _normalized_ref(ref: str) -> str:
-    return str(Path(ref).resolve())
+    path = Path(ref)
+    return str(path.absolute()) if background.locate(path) else str(path.resolve())
 
 
 def _matches_classify(classify: dict[str, set[str]], spec: NodePoolSpec) -> bool:

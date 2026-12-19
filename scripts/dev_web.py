@@ -32,6 +32,7 @@ def build_parser() -> argparse.ArgumentParser:
     reload_group.add_argument("--no-reload-backend", dest="reload_backend", action="store_false", help="关闭后端 uvicorn reload")
     parser.set_defaults(reload_backend=True)
     parser.add_argument("--no-install", action="store_true", help="跳过 node_modules 自动安装检查")
+    parser.add_argument("--skip-category-view", action="store_true", help="仅重启服务，跳过动作拉取和服装导出")
     return parser
 
 
@@ -64,9 +65,9 @@ def main(argv: list[str] | None = None) -> int:
         args.host,
         "--port",
         str(args.backend_port),
-        # 与服务器一致：先 git pull --ff-only 拿最新 manifest，再按 manifest 增量补链
-        "--refresh-category-view",
     ]
+    if not args.skip_category_view:
+        backend_cmd.append("--refresh-category-view")
     if args.config:
         backend_cmd.extend(["--config", args.config])
     if args.reload_backend:

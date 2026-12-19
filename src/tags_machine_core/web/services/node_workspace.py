@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from tags_machine_core import background
+
 import difflib
 import os
 import uuid
@@ -16,7 +18,7 @@ from tags_machine_core.nodes.role_paths import role_roots
 from tags_machine_core.web.node_editing import FileMutation, NodeSourceAdapterRegistry, create_default_registry
 from tags_machine_core.web.node_editing.text_utils import source_hash
 from tags_machine_core.web.services.node_previews import NodePreviewIndex
-from tags_machine_core.web.services.node_save_preview_store import SourceChangedError
+from tags_machine_core.web.services.node_save_preview_store import NodeSavePreview, SourceChangedError
 
 
 SOURCE_FILE_SUFFIXES = {".txt", ".yaml", ".yml", ".json", ".md"}
@@ -140,8 +142,9 @@ class NodeWorkspace:
         return ["novelai"] if (path / "tags.txt").exists() else []
 
     def read_node(self, ref: str | Path, *, role: str | None = None) -> dict[str, Any]:
-        path = Path(ref).resolve()
-        node = self.read_runtime_node(path, role=role)
+        member = background.entry(Path(ref))
+        path = Path(os.path.abspath(ref)) if member else Path(ref).resolve()
+        node = self._read_node_document(path, role=role)
         effective_role = role or node.kind
         try:
             adapter = self.adapter_registry.resolve(path, effective_role)
@@ -153,6 +156,7 @@ class NodeWorkspace:
         return {
             "schema": "tags-machine-core.web.node/v2",
             "ref": str(path),
+            **({"background_id": member[1]["node_id"]} if member else {}),
             "node": node.model_dump(mode="json"),
             "form": self.to_form(node),
             "raw": self._raw_file(path),
@@ -161,7 +165,7 @@ class NodeWorkspace:
 
     def read_runtime_node(self, ref: str | Path, *, role: str | None = None) -> NodeDocument:
         """读取生图链路使用的节点，不要求源文件具备 Web 编辑适配器。"""
-        path = Path(ref).resolve()
+        path = background.public_path(Path(ref))
         return self._read_node_document(path, role=role)
 
     def preview_editor(self, ref: str | Path, *, role: str, values: dict[str, Any]) -> dict[str, Any]:
@@ -181,7 +185,7 @@ class NodeWorkspace:
         role: str,
         values: dict[str, Any],
     ) -> tuple[NodeDocument, list[FileMutation]]:
-        path = self.resolve_node_path(ref)
+        path = self._resolve_save_path(ref)
         adapter = self.adapter_registry.resolve(path, role)
         return adapter.build_runtime_node(path, values), adapter.preview_mutations(path, values)
 
@@ -204,6 +208,29 @@ class NodeWorkspace:
             "diff": diff,
             "after_text": mutation.after_text,
         }
+
+    def commit_preview(self, preview: NodeSavePreview) -> None:
+        path = Path(preview.ref)
+        match = background.entry(path)
+        if not match and not preview.background:
+            self.commit_file_mutations(preview.mutations)
+            return
+        if not match or not preview.background or preview.scope not in ("shared", "entry"):
+            raise SourceChangedError("背景库已变更，请重新预览")
+        from tags_machine_core.background_views import _sync, fork, lock
+
+        root, _, _ = match
+        with lock(root):
+            if background.edit_info(path) != preview.background:
+                raise SourceChangedError("背景引用已变更，请重新预览")
+            mutation, = preview.mutations
+            if mutation.path != path / "tags.txt" or source_hash(mutation.path) != mutation.before_sha256:
+                raise SourceChangedError("背景源文件已变更，请重新预览")
+            if preview.scope == "entry" and len(preview.background["affected"]) > 1 and mutation.changed:
+                fork(root, background.entry(path)[1], mutation.after_text)
+            else:
+                _sync(root, "validate")
+                self.commit_file_mutations(preview.mutations)
 
     def commit_file_mutations(self, mutations: list[FileMutation]) -> None:
         changed = [mutation for mutation in mutations if mutation.changed]
@@ -281,6 +308,7 @@ class NodeWorkspace:
 
     def _source_dir(self, ref: str | Path) -> Path:
         node_dir = self.resolve_node_path(ref)
+        background.entry(node_dir)
         if not node_dir.is_dir() or not self._has_node_file(node_dir):
             raise ValueError(f"不是节点目录：{node_dir}")
         return node_dir
@@ -328,6 +356,8 @@ class NodeWorkspace:
         contained = contained_path(self.design_root, candidate)
         if contained is None:
             raise ValueError("node save target must be inside design_root")
+        if background.locate(contained) or background.locate(contained.resolve()):
+            raise ValueError("请在集合入口的源文件面板选择背景修改范围")
         return contained
 
     def to_form(self, node: NodeDocument) -> dict[str, Any]:
@@ -367,7 +397,8 @@ class NodeWorkspace:
             for entry in items:
                 try:
                     if entry.is_dir():
-                        subdirs.append(Path(entry.path))
+                        if background.visible(Path(entry.path)):
+                            subdirs.append(Path(entry.path))
                         continue
                     name = entry.name
                     if name in ("meta.yaml", "node.yaml", "tags.txt"):

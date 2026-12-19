@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from tags_machine_core import background
+
 import glob
 import re
 from dataclasses import dataclass
@@ -107,13 +109,15 @@ def _discover_nodes(root: Path, source: NodePoolSource) -> list[str]:
     if not root.exists():
         raise FileNotFoundError(f"Selector root not found: {root}")
     if root.is_file():
-        return [str(root.parent)]
+        return [str(root.parent)] if background.visible(root.parent) else []
     candidates = [root]
     candidates.extend(
         path for path in (root.rglob("*") if source.recursive else root.iterdir()) if path.is_dir()
     )
     result: list[str] = []
     for candidate in sorted(candidates, key=_natural_sort_key):
+        if not background.visible(candidate):
+            continue
         if _matches_any(candidate.name, source.exclude_names):
             continue
         if source.include_names and not _matches_any(candidate.name, source.include_names):
@@ -135,7 +139,7 @@ def _glob_nodes(pattern: str, base_dir: Path, source: NodePoolSource) -> list[st
     for value in sorted(glob.glob(resolved, recursive=True), key=_natural_sort_key):
         path = Path(value)
         candidate = path.parent if path.is_file() else path
-        if _has_node_file(candidate):
+        if background.visible(candidate) and _has_node_file(candidate):
             result.append(str(candidate))
     return _dedupe(result)
 

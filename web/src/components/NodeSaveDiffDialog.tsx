@@ -28,7 +28,7 @@ export function NodeSaveDiffDialog({
   return <div className="node-save-backdrop" role="presentation">
     <section aria-label="保存节点源文件 Diff" aria-modal="true" className="node-save-dialog" role="dialog">
       <SaveDiffContent files={preview.files} busy={busy} error={error} title="确认写入原数据源"
-        summary={`${count} 个文件发生变化`} confirmLabel={`确认写入 ${count} 个文件`} fullTextLabel="保存后的完整源文件"
+        summary={[`${count} 个文件发生变化`, ...(preview.warnings ?? [])].join(" · ")} confirmLabel={`确认写入 ${count} 个文件`} fullTextLabel="保存后的完整源文件"
         disabled={!count} onCancel={onCancel} onConfirm={onConfirm} />
     </section>
   </div>;

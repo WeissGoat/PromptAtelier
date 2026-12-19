@@ -5,6 +5,8 @@ import { apiGet, apiPost, apiPut, errorMessage } from "../api/client";
 import type { NodeReadResponse, NodeSavePreviewResponse, NodeSourceFilesResponse } from "../api/types";
 import { NodeSaveDiffDialog } from "./NodeSaveDiffDialog";
 
+type Background = { background_id: string; affected: string[]; version: string };
+
 type Props = {
   nodeRef: string;
   role: string;
@@ -24,6 +26,8 @@ export function SourceFilesPanel({ nodeRef, role, hasUnsavedDraft, onSaved }: Pr
   const [status, setStatus] = useState("");
   const [preview, setPreview] = useState<NodeSavePreviewResponse | null>(null);
   const requestId = useRef(0);
+  const [background, setBackground] = useState<Background | null>(null);
+  const [scope, setScope] = useState<"entry" | "shared">("entry");
 
   // 浏览器 textarea 只认 \n；比较和展示都按 \n，保存时后端会还原原文件的换行。
   const original = (name: string) => (files.find((file) => file.name === name)?.text ?? "").replace(/\r\n/g, "\n");
@@ -34,8 +38,10 @@ export function SourceFilesPanel({ nodeRef, role, hasUnsavedDraft, onSaved }: Pr
     setLoading(true);
     setError("");
     try {
-      const response = await apiGet<NodeSourceFilesResponse>(`/nodes/source-files?${new URLSearchParams({ ref: nodeRef })}`);
+      const response = await apiGet<NodeSourceFilesResponse & { background?: Background }>(`/nodes/source-files?${new URLSearchParams({ ref: nodeRef })}`);
       if (id !== requestId.current) return;
+      setBackground(response.background ?? null);
+      setScope("entry");
       setFiles(response.files);
       setTexts({});
       setActive((current) => (response.files.some((file) => file.name === current) ? current : response.files[0]?.name ?? ""));
@@ -63,7 +69,8 @@ export function SourceFilesPanel({ nodeRef, role, hasUnsavedDraft, onSaved }: Pr
       const response = await apiPost<NodeSavePreviewResponse>("/nodes/source-save-preview", {
         ref: nodeRef,
         role,
-        files: changed.map((file) => ({ name: file.name, text: texts[file.name] })),
+        ...(background ? { scope, version: background.version } : {}),
+        files: changed.map((file) => ({ name: file.name, text: texts[file.name], ...(background ? { sha256: file.sha256 } : {}) })),
       });
       setPreview(response);
     } catch (requestError) {
@@ -97,6 +104,17 @@ export function SourceFilesPanel({ nodeRef, role, hasUnsavedDraft, onSaved }: Pr
     <div className="source-files">
       {hasUnsavedDraft ? (
         <div className="inline-warning">表单 / JSON 里还有没保存的临时修改。直接保存源文件后，节点会按源文件重新读取，那些临时修改会被替换。</div>
+      ) : null}
+      {background && background.affected.length > 1 ? (
+        <fieldset disabled={busy || loading}>
+          <legend>背景 {background.background_id} 在 {background.affected.length} 个位置共用</legend>
+          <label><input type="radio" checked={scope === "entry"} onChange={() => setScope("entry")} />仅此位置（另存独立背景）</label>
+          <label><input type="radio" checked={scope === "shared"} onChange={() => setScope("shared")} />修改共享背景</label>
+          <details open={scope === "shared"}>
+            <summary>查看全部引用</summary>
+            <ul>{background.affected.map((path) => <li key={path}>{path}</li>)}</ul>
+          </details>
+        </fieldset>
       ) : null}
       <div className="source-files-tabs" role="tablist">
         {files.map((file) => {

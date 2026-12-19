@@ -79,6 +79,7 @@ class NodePoolSelection(BaseModel):
 
 class NodePoolSpec(BaseModel):
     source: NodePoolSource
+    unique_backgrounds: bool = False
     filters: NodePoolFilters = Field(default_factory=NodePoolFilters)
     selection: NodePoolSelection = Field(default_factory=NodePoolSelection)
 

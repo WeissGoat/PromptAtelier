@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+from tags_machine_core import background
+
+from pathlib import Path
+
 from fastapi import APIRouter, Request
 from fastapi.responses import FileResponse
 from pydantic import ValidationError
@@ -68,6 +72,8 @@ def list_nodes(
 def read_node(ref: str, request: Request, role: str | None = None) -> dict:
     try:
         return _workspace(request).read_node(ref, role=role)
+    except ValueError as exc:
+        raise ApiError(code="invalid_node_ref", message=str(exc), status_code=400) from exc
     except FileNotFoundError as exc:
         raise ApiError(code="node_not_found", message=str(exc), status_code=404) from exc
 
@@ -153,6 +159,7 @@ def read_source_files(ref: str, request: Request) -> dict:
             "schema": "tags-machine-core.web.node-source-files/v1",
             "ref": str(_workspace(request).resolve_node_path(ref)),
             "files": _workspace(request).source_files(ref),
+            "background": background.edit_info(_workspace(request).resolve_node_path(ref)),
         }
     except FileNotFoundError as exc:
         raise ApiError(code="node_not_found", message=str(exc), status_code=404) from exc
@@ -172,12 +179,26 @@ def preview_source_save(data: dict, request: Request) -> dict:
     try:
         mutations = workspace.preview_source_mutations(ref, [item for item in files if isinstance(item, dict)])
         node_dir = str(workspace.resolve_node_path(ref))
+        info = background.edit_info(Path(node_dir))
+        scope = data.get("scope", "")
+        warnings = []
+        if info:
+            if len(mutations) != 1 or mutations[0].path.name != "tags.txt":
+                raise ValueError("背景编辑仅支持 tags.txt")
+            if scope not in ("entry", "shared") or data.get("version") != info["version"]:
+                raise ValueError("请重新打开背景源文件并选择修改范围")
+            if files[0].get("sha256") != mutations[0].before_sha256:
+                raise ValueError("背景已更改，请重新读取")
+            count = len(info["affected"])
+            warnings = [f"修改共享背景，影响 {count} 个入口" if scope == "shared" else "仅修改当前入口"]
         preview = _save_previews(request).create(
             ref=node_dir,
             role=role,
             node=workspace.read_runtime_node(node_dir, role=role),
             mutations=mutations,
         )
+        preview.background = info
+        preview.scope = scope
     except FileNotFoundError as exc:
         raise ApiError(code="node_not_found", message=str(exc), status_code=404) from exc
     except (ValidationError, ValueError) as exc:
@@ -187,7 +208,7 @@ def preview_source_save(data: dict, request: Request) -> dict:
         "preview_id": preview.preview_id,
         "node": preview.node.model_dump(mode="json"),
         "files": [workspace.mutation_payload(mutation, node_dir=preview.ref) for mutation in mutations],
-        "warnings": [],
+        "warnings": warnings,
         "expires_at": preview.expires_at,
     }
 
@@ -199,12 +220,12 @@ def commit_node_save(data: dict, request: Request) -> dict:
         raise ApiError(code="save_preview_required", message="nodes/save-commit requires preview_id", status_code=400)
     try:
         preview = _save_previews(request).get(preview_id)
-        _workspace(request).commit_file_mutations(preview.mutations)
+        _workspace(request).commit_preview(preview)
         _save_previews(request).consume(preview_id)
         return _workspace(request).read_node(preview.ref, role=preview.role)
     except SavePreviewExpiredError as exc:
         raise ApiError(code="save_preview_expired", message=str(exc), status_code=409) from exc
-    except SourceChangedError as exc:
+    except (SourceChangedError, ValueError) as exc:
         raise ApiError(code="source_changed", message=str(exc), status_code=409) from exc
     except OSError as exc:
         raise ApiError(code="source_write_failed", message=str(exc), status_code=500) from exc

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from tags_machine_core import background
+
 import csv
 import glob
 import json
@@ -73,7 +75,12 @@ def expand_selector(
                     else:
                         items.append(ref_str)
             return items
-        return [str(resolve_ref(ref, context.base_dir)) for ref in spec.refs]
+        refs = [resolve_ref(ref, context.base_dir) for ref in spec.refs]
+        if role == "background":
+            for path in refs:
+                background.entry(path.parent if path.is_file() else path)
+        values = [str(path) for path in refs]
+        return background.unique_refs(values) if spec.unique_backgrounds else values
     if selector == "folder":
         if not spec.root:
             raise ValueError("folder selector requires root")
@@ -87,6 +94,8 @@ def expand_selector(
         return results
     if selector == "collection":
         results = _expand_collection(role=role, spec=spec, context=context, collection_stack=collection_stack)
+        if role == "background" and spec.unique_backgrounds:
+            results = background.unique_refs(results)
         if role == "character" and spec.clothing_map:
             mapped: list[Any] = []
             for r in results:
@@ -125,7 +134,7 @@ def matching_directories(root: Path, spec: SelectorSpec) -> list[Path]:
     if not root.is_dir():
         return []
     candidates = sorted((path for path in root.iterdir() if path.is_dir()), key=_natural_sort_key)
-    return [path for path in candidates if not _excluded(path, spec) and _included(path, spec)]
+    return [path for path in candidates if background.visible(path) and not _excluded(path, spec) and _included(path, spec)]
 
 
 def discover_nodes(root: Path, spec: SelectorSpec) -> list[str]:
@@ -194,7 +203,7 @@ def _discover_nodes(root: Path, spec: SelectorSpec) -> list[str]:
     if not root.exists():
         raise FileNotFoundError(f"Selector root not found: {root}")
     if root.is_file():
-        return [str(root)]
+        return [str(root)] if background.visible(root.parent) else []
 
     candidates = [root]
     if spec.recursive:
@@ -204,6 +213,8 @@ def _discover_nodes(root: Path, spec: SelectorSpec) -> list[str]:
 
     result: list[str] = []
     for candidate in sorted(candidates, key=_natural_sort_key):
+        if not background.visible(candidate):
+            continue
         if _excluded(candidate, spec):
             continue
         if not _included(candidate, spec):
@@ -214,6 +225,8 @@ def _discover_nodes(root: Path, spec: SelectorSpec) -> list[str]:
         if _has_node_file(candidate, spec.node_files):
             result.append(str(candidate))
 
+    if spec.unique_backgrounds:
+        result = background.unique_refs(result)
     if spec.shuffle:
         random.shuffle(result)
     if spec.limit is not None:
@@ -231,8 +244,11 @@ def _glob_nodes(pattern: str, base_dir: Path, spec: SelectorSpec) -> list[str]:
     result: list[str] = []
     for value in matches:
         path = Path(value)
-        result.append(str(path.parent if path.is_file() else path))
-    result = _dedupe(result)
+        candidate = path.parent if path.is_file() else path
+        found = background.locate(candidate)
+        if not found or found[1] in found[2].items:
+            result.append(str(candidate))
+    result = background.unique_refs(result) if spec.unique_backgrounds else _dedupe(result)
     if spec.limit is not None:
         result = result[: spec.limit]
     return result

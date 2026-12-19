@@ -24,6 +24,8 @@ class NodeSavePreview:
     mutations: list[FileMutation]
     created_at: float
     expires_at: float
+    background: dict | None = None
+    scope: str = ""
 
 
 class NodeSavePreviewStore:
