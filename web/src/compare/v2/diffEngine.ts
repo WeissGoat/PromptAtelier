@@ -18,10 +18,16 @@ import type {
   VariantSpec,
 } from "./types";
 
-function roundNum(value: unknown, digits = 4): number | null {
+function numericParam(value: unknown): number | null {
   if (value === null || value === undefined || typeof value === "boolean") return null;
+  if (typeof value !== "number" && (typeof value !== "string" || !value.trim())) return null;
   const parsed = Number(value);
-  if (!Number.isFinite(parsed)) return null;
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function roundNum(value: unknown, digits = 4): number | null {
+  const parsed = numericParam(value);
+  if (parsed === null) return null;
   const factor = 10 ** digits;
   return Math.round(parsed * factor) / factor;
 }
@@ -48,11 +54,11 @@ function stringArraysEqual(a: string[], b: string[]): boolean {
 
 function resolveNumericOverride(baseVal: number | null, spec?: NumericOverride | number | null): number | null {
   if (spec === null || spec === undefined) return baseVal;
-  if (typeof spec === "number") return roundNum(spec, 4);
-  const val = roundNum(spec.value, 4);
+  if (typeof spec === "number") return numericParam(spec) ?? baseVal;
+  const val = numericParam(spec.value);
   if (val === null) return baseVal;
   if (spec.mode === "delta") {
-    return roundNum((baseVal ?? 0) + val, 4);
+    return (baseVal ?? 0) + val;
   }
   return val;
 }
@@ -209,8 +215,8 @@ export function resolveCellEffective(
   const pDiff = computeTagDiff(basePrompt, effectivePrompt);
   const nDiff = computeTagDiff(baseNegative, effectiveNegative);
 
-  const baseScale = roundNum(tpl.scale, 4) ?? 5.0;
-  const baseRescale = roundNum(tpl.cfg_rescale ?? raw.cfg_rescale, 4);
+  const baseScale = numericParam(tpl.scale ?? raw.scale) ?? 5.0;
+  const baseRescale = numericParam(tpl.cfg_rescale ?? raw.cfg_rescale);
   const baseSteps = tpl.steps ?? 28;
   const baseSampler = tpl.sampler || String(raw.sampler || "k_euler");
   const baseNoise = tpl.noise_schedule ?? (raw.noise_schedule ? String(raw.noise_schedule) : null);
@@ -218,7 +224,7 @@ export function resolveCellEffective(
   const baseSeed = tpl.seed ?? -1;
   const baseSmea = tpl.smea ?? (typeof raw.sm === "boolean" ? raw.sm : null);
   const baseSmeaDyn = tpl.smea_dyn ?? (typeof raw.sm_dyn === "boolean" ? raw.sm_dyn : null);
-  const baseSkipCfg = roundNum(tpl.skip_cfg_above_sigma ?? raw.skip_cfg_above_sigma, 4);
+  const baseSkipCfg = numericParam(tpl.skip_cfg_above_sigma ?? raw.skip_cfg_above_sigma);
 
   const po = variant.paramOverrides ?? {};
   const effScale = resolveNumericOverride(baseScale, po.scale) ?? baseScale;
@@ -240,9 +246,7 @@ export function resolveCellEffective(
   const effSkipCfg =
     po.skip_cfg_above_sigma === null
       ? null
-      : po.skip_cfg_above_sigma !== undefined
-      ? roundNum(po.skip_cfg_above_sigma, 4)
-      : baseSkipCfg;
+      : resolveNumericOverride(baseSkipCfg, po.skip_cfg_above_sigma);
 
   const paramChanges: ActualCellDiff["paramChanges"] = [];
   if (effScale !== baseScale) {
@@ -654,9 +658,14 @@ export function formatActualDiffBadges(
   badges.push(...collapseTagBadges(actualDiff.negativeAdded, "N+", "added"));
   badges.push(...collapseTagBadges(actualDiff.negativeRemoved, "N-", "removed"));
   for (const pc of actualDiff.paramChanges) {
+    const cfg = ["scale", "cfg_rescale", "skip_cfg_above_sigma"].includes(pc.key);
+    const from = cfg && typeof pc.from === "number" ? roundNum(pc.from) : pc.from;
+    const to = cfg && typeof pc.to === "number" ? roundNum(pc.to) : pc.to;
+    // Show extra digits if rounding would hide the change.
+    const [left, right] = from === to ? [pc.from, pc.to] : [from, to];
     badges.push({
-      text: `${pc.label}: ${pc.from ?? "-"}→${pc.to ?? "-"}`,
-      tone: pc.key === "scale" || pc.key === "cfg_rescale" ? "cfg" : "params",
+      text: `${pc.label}: ${left ?? "-"}→${right ?? "-"}`,
+      tone: cfg ? "cfg" : "params",
     });
   }
   if (actualDiff.vibeChange) {

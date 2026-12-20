@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>少样本实验复核 · 历史对比</title>
+<style>
+__STYLE__
+.bar small{line-height:1.4}.grid{display:grid;grid-template-columns:1fr 1fr;gap:24px}
+.stat{display:grid;grid-template-columns:minmax(100px,1fr) 3em 30%;align-items:center;gap:10px;padding:5px 0}
+.stat a{font-weight:550}.stat span{text-align:right;font-variant-numeric:tabular-nums}
+meter{width:100%;height:14px;accent-color:var(--teal)}.filters{margin-top:12px}
+details.item>summary::after{margin-top:-20px}.row{padding:15px 0}.verify{padding:8px 12px;background:#f3f7f6;border-radius:8px;margin:6px 0}
+section.box>details{border-top:1px solid var(--line);margin-top:12px}
+section.box>details>summary{padding:10px 0;font-weight:600}
+a:focus-visible,summary:focus-visible{outline:2px solid var(--teal)}
+@media(max-width:850px){.grid{grid-template-columns:1fr;gap:8px}.stat{grid-template-columns:1fr 3em 18%}}
+</style>
+<main>
+<div class="header"><div><div class="over">COMPARE STUDIO　/　离线复核</div><h1>少样本实验复核</h1></div>
+<nav><a href="archive.html">全部历史实验 ↗</a> · <a href="archive_ready.json">优先候选</a> · <a href="sparse.json">复核明细</a></nav></div>
+<div class="cards" id="cards"></div>
+<section class="box">
+<div class="grid"><div><h2>本轮按原组统计</h2><p id="source"></p><div id="size"></div></div>
+<div><h2>留下的组还差在哪里</h2><p class="dim">每组按剩余批次最多的原因计一次。点击分类查看原组。</p><div id="causes"></div></div></div>
+<p id="results"></p>
+<details id="stats"><summary>查看剩余原因、两轮累计的废弃依据和原始任务</summary>
+<p id="history"></p>
+<div class="grid"><div><h2>剩余原组 · 按主要原因</h2><div id="reasons"></div></div>
+<div><h2>标记废弃 · 按批次</h2><div id="drops"></div></div></div>
+<h2>原组最多的任务</h2><p class="dim">同一实验可能跨任务。表中按任务分别计数，页首合计已去重。</p>
+<div class="scroll"><table><thead><tr><th>任务</th><th>并行</th><th>图号</th><th>原少样本组</th><th>同任务主实验</th></tr></thead><tbody id="top"></tbody></table></div>
+</details>
+<details><summary>如何判断误拆和废弃</summary>
+<p id="rule"></p>
+<p>先按画风、模型、有效图列、参数、Vibe、正负面词差找候选，再用原配方逐列重放。原词序、权重、重复词和实际执行结果都要对得上。归回保留必须无需手工修正，且只有一个主实验符合。</p>
+<p>归回时允许同一个词有一份额外副本。去掉重复后，所有其他改动须与两条正常对照一致。若没有同一任务的对照，须由两个不同的历史分组独立验证。原配方仍要直接还原带重复词的实际请求。</p>
+<p>废弃异常批次须有两个不同 seed 的直接对照，其中一个来自相同任务、并行编号和图号组合。动作词需有节点记录支持。额外的重复词和裁剪核对还要求同任务的前后两批均能作证。多个主实验都达到门槛且能独立证明同一处异常时，保留所有匹配，不指定唯一归属。</p>
+<p>相近示例用来说明还有哪些差异。先找同任务对照，再找其他任务。增删量按列相对首列计算，忽略下划线与空格的写法差异。位置与权重另行核对。仅有相近词差的批次不会因此被废弃。</p>
+<p>来源页中的画质词专项为早期记录，当前结果以本页和全量汇总为准。原图保留，未提交生图。</p>
+</details>
+</section>
+<div class="tabs" id="tabs"></div><div id="scopeLabel" class="dim"></div>
+<div class="filters"><input type="search" id="search" placeholder="搜实验编号、任务、画风、seed、提示词或异常原因"><select id="family" aria-label="归类"></select><select id="reason" aria-label="主要原因"></select><button id="clear">重置</button></div>
+<div class="pages"><span class="dim" id="caption"></span><div class="line"><button id="prev">上一页</button><span id="page"></span><button id="next">下一页</button></div></div>
+<div id="list"></div>
+</main>
+<script type="application/json" id="data">__DATA__</script>
+<script>
+'use strict';
+const $=id=>document.getElementById(id),d=JSON.parse($('data').textContent),s=d.summary,G=d.groups,R=d.rows;
+$('data').remove();
+const num=n=>Number(n).toLocaleString('en-US'),esc=x=>String(x??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;').replaceAll("'","&#39;");
+const link=(h,x)=>'<a href="'+esc(h)+'">'+esc(x)+'</a>',tag=(x,c='')=>'<span class="tag '+c+'">'+esc(x)+'</span>';
+const sorted=obj=>Object.entries(obj).sort((a,b)=>b[1]-a[1]);
+const card=(label,x,note,c='')=>'<div class="card '+c+'">'+esc(label)+'<strong>'+num(x)+'</strong><small>'+esc(note)+'</small></div>';
+const eg=k=>link('archive.html#e'+k,k.slice(0,8)+' ↗'),refs=r=>r.matches||[r.target].filter(Boolean);
+const sheet=(o,total,to='')=>sorted(o).map(([k,v])=>'<div class="stat">'+(to?link('#'+to+encodeURIComponent(k),k):'<div>'+esc(k)+'</div>')+'<span>'+num(v)+'</span><meter min="0" max="'+total+'" value="'+v+'"></meter></div>').join('');
+const labels={latest:'本轮变更',joined:'本轮归回',removed:'本轮废弃',remaining:'剩余少样本',mask:'上轮质量词组',all:'全部历史原组',changed:'两轮累计变更'};
+const t=s.round,amount=x=>t.statuses[x]||0;
+const masks=Object.values(t.masks).reduce((a,b)=>a+b,0);
+$('cards').innerHTML=card('本轮复核原组',t.before,num(t.checked)+' 批 · 对照 '+s.main+' 个主实验')+
+ card('本轮归回批次',t.batches['归回保留'],t.movedGroups+' 组归回 '+t.targets+' 个主实验','primary')+
+ card('本轮废弃批次',t.batches['标记废弃'],'涉及 '+t.discardedGroups+' 个原组 · 原图保留')+
+ card('剩余少样本组',s.remaining,num(s.kept)+' 批 · 减少 '+num(t.before-s.remaining)+' 组');
+$('source').textContent='按本轮开始时的原组统计。每组只计一次，点击分类逐批复查。';
+$('results').innerHTML=link('#mask','上轮 '+masks+' 个质量词或裁剪词组')+'中，'+(t.masks['整组归回']||0)+' 组归回，'+(t.masks['整组废弃']||0)+' 组废弃，'+(t.masks['部分废弃']||0)+' 组只剔除异常批次。'+link('#common','另查看 '+t.common+' 批由多个主实验独立证实的共同异常 ↗');
+$('history').textContent='最初 '+num(s.before)+' 组中，'+num(s.same)+' 组与主实验同任务、并行编号及图号组合。两轮累计归回 '+num(s.moved)+' 批，标记废弃 '+num(s.discarded)+' 批。';
+$('size').innerHTML=sheet(t.statuses,t.before,'round:');
+const families=Object.fromEntries(sorted(s.families).filter(([k])=>!['整组归回','整组废弃','归回及废弃'].includes(k)));
+$('causes').innerHTML=sheet(families,s.remaining,'f:')+'<p class="dim">相近组仍可能有误拆，保留组数不能直接视为独立实验数。</p>';
+$('reasons').innerHTML=sheet(s.reasons,s.remaining,'why:');
+$('drops').innerHTML=sheet(s.droppedReasons,s.discarded,'drop:');
+$('top').innerHTML=d.top.map(t=>'<tr><td>'+link('#g:'+t.ref,t.task)+'</td><td>'+esc(t.worker)+'</td><td>'+esc(t.slots.join(' / '))+'</td><td>'+t.small+'</td><td>'+t.main+'</td></tr>').join('');
+$('rule').textContent='本轮对照库从 '+num(s.controls)+' 批扩充至 '+num(t.controls)+' 批。主实验至少要有 '+d.scope.minimum+' 个独立正常 seed 才能废弃已证实的异常。此前因样本充足而移出的正常重复记录只作佐证，不增加正常样本数。归回样本不作为新对照。';
+const options=(label,obj)=>'<option value="">'+label+'</option>'+sorted(obj).map(([k,v])=>'<option value="'+esc(k)+'">'+esc(k)+' · '+num(v)+'</option>').join('');
+$('family').innerHTML=options('全部分类',families);
+$('reason').innerHTML=options('全部保留原因',s.reasons);
+
+function proof(ref){
+ const w=d.witnesses[ref],u=ref.startsWith('s')?w.file:ref.startsWith('q')?'quality.html#r'+ref.slice(1):'archive.html#'+ref;
+ return u&&/^(file:\/\/\/|quality\.html|archive\.html)/i.test(u)?link(u,'seed '+w.seed+' ↗'):esc(w.seed);
+}
+function operation(arr){
+ return arr.map(([j,w,n])=>esc(j)+' 号 '+(n>0?'＋':'−')+esc(w)+(Math.abs(n)>1?' × '+Math.abs(n):'')).join('，');
+}
+function evidence(hit){
+ const k=hit.target,t=d.main[k];
+ const detail=Object.entries(hit.evidence||{}).map(([j,a])=>'<p>第 '+(Number(j)+1)+' 列　'+esc(a.reason)+(a.word?' · '+esc(a.word):'')+(a.action?' · 动作 '+esc(a.action):'')+(a.context?' · '+esc(a.context.join(', ')):'')+(a.tokens?' · token '+esc([a.tokens].flat().join(' → ')):'')+'</p>').join('');
+ return '<div class="verify">主实验 '+eg(k)+'　'+num(t.seeds)+' 个正常 seed · '+esc(t.title)+
+ '<p>独立对照　'+hit.proof.map(proof).join('　')+(hit.between?'　同任务前后各一批':'')+'</p>'+
+ (hit.redundantProof?'<small>其中 '+hit.redundantProof.map(x=>'seed '+d.witnesses[x].seed).join('、')+' 属于此前因样本充足移出的正常重复记录，仅作为对照。</small>':'')+
+ (hit.repeatCounts?'<p>「'+esc(hit.repeat)+'」在各列出现的次数，按配方列序排列</p>'+hit.repeatCounts.map((xs,j)=>'<div>'+(j?'对照 '+j:'本批')+'　'+xs.join(' / ')+'</div>').join('')+'<small>对照时只消去多余的一份，原配方仍直接还原全部历史列。</small>':'')+
+ (hit.order.some((v,i)=>v!==i)?'<p>重排后各列对应历史列序（从 0 开始）　'+esc(hit.order.join(' → '))+'</p>':'')+detail+'</div>';
+}
+function row(i){
+ const r=R[i],n=r.near,source=i[0]==='q'?'quality.html#r'+i.slice(1):'archive.html#'+i;
+ let html='<div class="row '+(i===focus?'focus':'')+'"><div class="line">'+tag(r.state,r.state==='归回保留'?'ok':r.state==='标记废弃'?'drop':'')+
+ ' <b>'+esc(r.reason)+'</b>　'+link(source,'seed '+r.seed+' · '+(i[0]==='q'?'画质词原记录':'批次和原图')+' ↗')+' '+link('#'+i,'定位')+'</div><small>'+esc(r.stream)+'</small>';
+ if(r.context)html+='<p>'+tag('本轮变更','ok')+'　原判　'+esc(r.priorReason)+'</p>';
+ if(r.common)html+='<p>各个主实验都能证实的异常　'+operation(r.common)+'（历史图相对配方预测）。不指定唯一归属。</p>';
+ if(r.alternatives)html+=r.alternatives.map(evidence).join('');
+ else if(r.target)html+=evidence(r);
+ else if(r.matches)html+='<p>可能的主实验　'+r.matches.map(eg).join('　')+'</p>';
+ if(n){
+  html+='<div class="verify">相近示例　'+eg(n.k)+'　'+esc(d.main[n.k].title)+'<p class="dim">'+(n.local?'同一任务及并行编号':'跨任务或并行编号')+' · 按词的增删量比较，供复查</p>';
+  if(n.extra.length)html+='<p>原组独有的改动　'+operation(n.extra)+'</p>';
+  if(n.missing.length)html+='<p>示例独有的改动　'+operation(n.missing)+'</p>';
+  if(!n.distance)html+='<p>增删量相同，仍需核对词序、写法及配方能否重放。</p>';
+  if(n.distance>n.extra.length+n.missing.length)html+='<small>共 '+n.distance+' 条差异，每侧最多显示 8 条。</small>';
+  html+='</div>';
+ }
+ return html+'</div>';
+}
+let visible=[],page=0,mode='all',focus='',condition=null,only=null,limit=20;
+const owners=new Map(G.map(g=>[g.id,g]));
+const search=new Map(G.map(g=>[g.id,[g.id,g.artist,g.title,g.types,g.columns,g.reason,g.priorReason,...g.rows.map(i=>{const r=R[i];return [r.stream,r.seed,r.reason,r.repeat,r.common,r.target,r.matches,r.near?.k,r.near?.extra,r.near?.missing]})].join(' ').toLowerCase()]));
+function openGroup(el,x){
+ const area=el.querySelector('.detail');
+ if(area.hasChildNodes())return;
+ const g=x.g;
+ area.innerHTML='<div class="line">'+link('#e'+g.id,'原组 '+g.id.slice(0,8))+(g.counts['保留原组']?'　'+link('archive.html#e'+g.id,'当前保留配方 ↗'):'')+'　'+esc(g.model)+'</div>'+
+ g.columns.map(([j,t])=>'<div class="col"><strong>'+esc(j)+' 号　</strong>'+esc(t)+'</div>').join('')+'<section></section>';
+ const list=area.querySelector('section'),ids=x.ids;
+ function show(start){
+  list.innerHTML=(ids.length>12?'<div class="pages">'+(start?'<button data-to="'+(start-12)+'">上 12 批</button>':'')+'第 '+(start+1)+' – '+Math.min(start+12,ids.length)+' 批，共 '+ids.length+' 批'+(start+12<ids.length?'<button data-to="'+(start+12)+'">下 12 批</button>':'')+'</div>':'')+ids.slice(start,start+12).map(row).join('');
+ }
+ list.onclick=e=>{if(e.target.dataset.to!==undefined)show(Number(e.target.dataset.to))};
+ show(Math.max(0,Math.floor(ids.indexOf(focus)/12)*12));
+}
+function draw(){
+ const pages=Math.max(1,Math.ceil(visible.length/limit));
+ page=Math.max(0,Math.min(pages-1,page));
+ $('page').textContent=(page+1)+' / '+pages;
+ $('prev').disabled=!page;$('next').disabled=page+1===pages;
+ $('caption').textContent=num(visible.length)+' 个原组 · '+num(visible.reduce((n,x)=>n+x.ids.length,0))+' 批';
+ const current=visible.slice(page*limit,(page+1)*limit);
+ $('list').innerHTML=current.length?current.map(({g,ids})=>{
+  const state=(['latest','joined','removed','mask'].includes(mode)||location.hash.startsWith('#round:'))?g.roundStatus:g.status;
+  const counts={};for(const i of ids)counts[R[i].state]=(counts[R[i].state]||0)+1;
+  const why=ids.every(i=>R[i].reason===R[ids[0]].reason)?R[ids[0]].reason:g.reason;
+  return '<details class="item"><summary><div class="line">'+tag(state,state==='整组归回'?'ok':state==='整组废弃'?'drop':state.startsWith('部分')?'hold':'')+tag(why)+
+  ' <small>'+esc(g.artist)+' · '+g.id.slice(0,8)+' · 初始 '+g.seeds+' 个正常 seed · '+esc(sorted(counts).map(([x,v])=>x+' '+v+' 批').join(' / '))+'</small></div><span class="title">'+esc(g.title||g.types.join('、'))+'</span></summary><div class="detail"></div></details>'
+ }).join(''):'<div class="box">没有符合条件的记录，可重置筛选。</div>';
+ document.querySelectorAll('details.item').forEach((el,i)=>{el.ontoggle=()=>{if(el.open)openGroup(el,current[i])}});
+}
+function update(){
+ const q=$('search').value.trim().toLowerCase(),f=$('family').value,r=$('reason').value;
+ visible=[];page=0;
+ for(const g of G){
+  if(only&&g.id!==only||f&&f!==g.family||r&&(!g.counts['保留原组']||r!==g.reason)||q&&!search.get(g.id).includes(q))continue;
+  const ids=condition?g.rows.filter(i=>condition(i,R[i])):g.rows;
+  if(ids.length)visible.push({g,ids});
+ }
+ draw();
+}
+
+function navigate(){
+ const h=location.hash.slice(1)||'latest';
+ mode=Object.hasOwn(labels,h)?h:'all';only=condition=null;focus='';
+ $('search').value=$('family').value=$('reason').value='';
+ let label='每组显示原有批次和本轮处理结果。点击展开查看各列词差、相近主实验或核对依据。';
+ if(h==='latest'){label='仅列出本轮归回或标记废弃的批次。展开查看主实验、各列词差和两条对照。';condition=(i,r)=>r.context}
+ if(h==='joined'){label='本轮归回保留，按原组列出。';condition=(i,r)=>r.context&&r.state==='归回保留'}
+ if(h==='removed'){label='本轮新增废弃批次。';condition=(i,r)=>r.context&&r.state==='标记废弃'}
+ if(h==='remaining'||h.startsWith('f:')||h.startsWith('why:')){label='仅显示两轮复核后仍留在少样本组的批次。';condition=(i,r)=>r.state==='保留原组'}
+ if(h==='mask'){label='上轮以质量或裁剪词为主要差异的原组，显示本轮处理前的所有剩余批次。';condition=(i,r)=>r.priorReason&&owners.get(r.original).priorReason==='少量词差，仅涉及质量或裁剪词'}
+ if(h==='common'){label='多个主实验均能证实的共同异常。';condition=(i,r)=>r.context&&r.common}
+ if(h.startsWith('round:')){const x=decodeURIComponent(h.slice(6));label='本轮原组 · '+x;condition=(i,r)=>r.priorReason&&owners.get(r.original).roundStatus===x}
+ if(h==='changed'){label='两轮累计变更批次。';condition=(i,r)=>r.state!=='保留原组'}
+ if(h==='quality'){label='仅显示画质词专项中这两轮有变更的批次。';condition=(i,r)=>i[0]==='q'&&r.state!=='保留原组'}
+ if(h.startsWith('f:'))$('family').value=decodeURIComponent(h.slice(2));
+ if(h.startsWith('why:'))$('reason').value=decodeURIComponent(h.slice(4));
+ if(h.startsWith('drop:')){const reason=decodeURIComponent(h.slice(5));label='仅显示废弃原因符合「'+reason+'」的批次。';condition=(i,r)=>r.state==='标记废弃'&&r.reason===reason}
+ if(h.startsWith('g:')){const g=h.slice(2);condition=(i,r)=>r.group===g;label='仅显示所选任务分组的原有批次。'}
+ if(h[0]==='e'&&owners.has(h.slice(1)))only=h.slice(1);
+ if(/^[qr]\d+$/.test(h)&&R[h]){only=R[h].original;focus=h}
+ if(h[0]==='t'&&d.main[h.slice(1)]){
+  const k=h.slice(1);label='关联主实验 '+k.slice(0,8)+' · 包括相近示例及未确认归属的批次。';
+  condition=(i,r)=>refs(r).includes(k)||r.near?.k===k;
+ }
+ $('tabs').innerHTML=Object.entries(labels).map(([k,v])=>'<a class="'+(mode===k?'sel':'')+'" href="#'+k+'">'+v+(s.statuses[v]?' '+num(s.statuses[v]):'')+'</a>').join('');
+ $('scopeLabel').textContent=label;
+ update();
+ if(only&&visible.length){const el=document.querySelector('details.item');el.open=true;openGroup(el,visible[0])}
+ if(h)($('list').querySelector('.focus')||$('tabs')).scrollIntoView({block:'start'});
+}
+$('prev').onclick=()=>{page--;draw();$('tabs').scrollIntoView()};
+$('next').onclick=()=>{page++;draw();$('tabs').scrollIntoView()};
+$('clear').onclick=()=>{if(location.hash==='#all')navigate();else location.hash='all'};
+$('tabs').onclick=e=>{if(e.target.getAttribute('href')===location.hash)navigate()};
+$('family').onchange=$('reason').onchange=update;
+let timer;$('search').oninput=()=>{clearTimeout(timer);timer=setTimeout(update,120)};
+window.onhashchange=navigate;navigate();
+</script>
+</html>

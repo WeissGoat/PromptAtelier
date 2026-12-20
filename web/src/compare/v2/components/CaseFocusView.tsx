@@ -113,7 +113,7 @@ export function CaseFocusView({
           >
             {experiment.cases.map((c, idx) => (
               <option key={c.id} value={idx}>
-                {idx + 1}/{experiment.cases.length} · {c.name}
+                {(experiment.page?.offset ?? 0) + idx + 1}/{experiment.page?.total ?? experiment.cases.length} · {c.name}
               </option>
             ))}
           </select>

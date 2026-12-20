@@ -1,0 +1,314 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>画质词实验 · 全量复核</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f1f5f8;color:#153450;font:14px/1.7 system-ui,"Microsoft Yahei",sans-serif}
+main{max-width:1240px;margin:auto;padding:24px 18px 80px}
+header,article,nav,.panel{padding:18px;background:white;border:1px solid #d6e2ea;border-radius:12px;margin-bottom:12px}
+header{border-top:4px solid #0c766e}h1{font-size:26px;margin:8px 0}p{margin:7px 0}b{font-weight:650}
+a{text-decoration:none;color:#076899}a:hover{text-decoration:underline}
+.flex,nav,.metrics,.tabs,.controls{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.flex{justify-content:space-between}
+.metrics{margin:16px 0;align-items:stretch}.metric{padding:12px 16px;background:#eef4f8;border-radius:9px;flex:1;min-width:145px}
+.metric b{font:650 26px/1.25 system-ui;display:block;font-variant-numeric:tabular-nums}.metric small{display:block;margin-top:4px}
+.teal{background:#def5ee;color:#066456}.orange{background:#fff1dd;color:#974810}.blue{color:#225592;background:#eaf2ff}
+.dim,small{color:#586e80}.muted{color:#4c6377;background:#edf1f5}
+.badge{padding:3px 8px;border-radius:6px;font:600 13px/1.6 system-ui;display:inline-block;margin:2px 3px 2px 0}
+.hint{padding:8px 12px;border-left:3px solid #279a8c;background:#f2f9f8}
+button,input,select{font:inherit;border-radius:7px;background:white;color:inherit;border:1px solid #c6d7e1;padding:5px 10px;max-width:100%}
+input[type=search]{min-width:160px;flex:1}input[type=number]{width:98px}button,select,summary{cursor:pointer}
+button:hover:not(:disabled),button.on{background:#145c71;color:white;border-color:#145c71}button:disabled{opacity:.4;cursor:default}
+.tabs{margin:16px 0 10px}.tabs button{padding:7px 18px}.tabs strong{margin-left:auto}
+nav{position:sticky;top:3px;z-index:3;box-shadow:0 4px 12px #213e5812;padding:10px}
+article{padding:0;overflow-wrap:anywhere;scroll-margin-top:115px}summary{padding:12px 16px}
+summary:hover,details[open]>summary{background:#f5f9fb;border-radius:10px}
+.body{padding:8px 16px 16px;border-top:1px solid #e0e8ed}
+.body details{border-bottom:1px solid #dce6ec}.body summary{padding:8px 0;font-weight:600}
+.body pre{overflow:auto;white-space:pre-wrap;max-height:320px;font:12px/1.65 Consolas,monospace;background:#f4f8fa;padding:10px}
+.controls{padding:10px 0}.sample{border-top:1px solid #dbe5eb;padding-top:10px}
+.links{display:flex;align-items:center;gap:10px;flex-wrap:wrap}.links a{padding:4px 8px;background:#eef5fc;border-radius:6px}
+.images{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr));gap:8px;padding-top:5px}
+.images img{display:block;width:100%;height:auto;max-height:70vh;object-fit:contain;background:#e6eef4;border-radius:6px}
+.page{display:flex;gap:12px;align-items:center;justify-content:center;padding:6px}
+#empty{display:none}#list:empty+#empty{display:block}
+@media(max-width:810px){main{padding:10px}nav{position:static}article{scroll-margin-top:6px}.tabs strong{margin:0}h1{font-size:22px}header,.body{padding:11px}}
+</style>
+</head>
+<body><main>
+<header>
+<div class="flex"><b>COMPARE STUDIO　/　历史对比 · 独立复核</b>
+<div><a href="type_review.html">返回抽样分析</a>　<a href="quality_recipes.json">保留配方</a>　<a href="quality_discarded.json">废弃明细</a>　<a href="quality.json">批次索引</a></div></div>
+<h1>七个画质词 · 全量复核</h1>
+<div id="totals"></div><div class="metrics" id="metrics"></div><p id="result" class="hint"></p>
+<div id="singleReview"></div><div id="review"></div>
+<details><summary>统计口径与废弃条件</summary>
+<p>原分组取同一任务、并行编号和图号组合。按扫描时的种子逐批复核，跳过同批生成条件完全重复的列。保留的正常批次按一致的 Studio 配方归组。仅一个 seed 的结果单列为线索。已有实验、需要历史修正的批次都有标注。</p>
+<p>画质词包含 8K、Ultra Detail、Best Illustration、Ultra High Resolution、加权 Depth of Field、Realistic Lighting 和 Realistic Shadows。只有在指定列中保留完整七词的批次才用于拟合。30 个有效 seed 必须来自同一配方，排除逐格修正和有歧义的匹配。</p>
+<p>长度复核依据 ThreeState 34285dc。把缺失的七词放回 absurdres 与 dramatic lighting on characters 之间，去重后 CLIP 长度至少 225，按旧脚本处理须精确还原缺词列。还需匹配两批不同 seed 的正常对照，其中至少一批来自同一原分组。拼写未对齐、归属不明和正常样本不够的批次保留待查。</p>
+<p>小组复核使用本轮开始前已满足 30 个有效 seed 的主实验。核对画风、模型、图号、参数和每列生成请求，并对照两批不同 seed 的原始正常记录。直接通过且实际增删与移位一致的归回保留。仅有可验证的历史词差且至少一批对照来自同一原分组，才标记废弃。多套配方都能解释时，整组只有一个共同匹配才消除歧义。关联的长度异常另做逐列回放，不随小组自动处理。原始样本数和配方均可回查。</p>
+<p>单 seed 复核以小组复核后的保留清单为准，含清理后只剩一个 seed 的小组。逐批核对已有多样本实验，使用两个不同的原始正常 seed 作为对照。直接且唯一匹配的归回保留。异常还须验证词差、同一原分组的对照及至少 30 个有效 seed。样本不足或有多个匹配时保留原批次。新归回和需要历史修正的批次不计入门槛。</p>
+<p id="invalid"></p><p>旧实验在本轮之前已有足够样本，且确认可还原的重复批次沿用此前的排除规则。废弃只标记在独立清单内，所有历史文件均保留。这里展示历史图，不会发起生成。</p>
+</details>
+</header>
+<div class="tabs"><button id="experiments">按实验</button><button id="singles">单 seed 复核</button><button id="splits">小组复核</button><button id="groups">按原任务</button><button id="states">按处理结果</button><strong id="hits"></strong></div>
+<nav><input id="search" type="search" placeholder="搜索实验编号、任务时间戳、seed 或提示词">
+<select id="tier"><option value="">所有样本量</option><option value="large">至少 30 个有效 seed</option><option value="repeat">至少 2 个 seed</option><option value="small">多批但有效 seed 不足 30</option><option value="one">仅 1 个 seed</option><option value="old">匹配已有实验</option></select>
+<select id="status" aria-label="小组结论" hidden></select><select id="reason" aria-label="词差原因" hidden></select>
+<select id="state"></select><button id="reset">重置</button><button id="close">全部折叠</button></nav>
+<p id="note" class="dim"></p>
+<div id="list"></div><div id="empty" class="panel">没有匹配结果。可切换到「按原任务」查看未归组的批次。</div>
+<div class="page"><button id="prev">上一页</button><span id="page"></span><button id="next">下一页</button></div>
+</main>
+<script id="data" type="application/json">__DATA__</script>
+<script>
+'use strict';
+const $=id=>document.getElementById(id),num=n=>n.toLocaleString('zh-CN');
+const {summary:S,groups:G,states:C,experiments:E,rows:R,scope}=JSON.parse($('data').textContent);
+const min=scope.minimum, count=i=>S.states[C[i]]||0, A=S.splits, U=S.singleReview;
+const esc=x=>String(x).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
+const badge=(x,c='muted')=>'<span class="badge '+c+'">'+esc(x)+'</span>';
+const metric=(n,t,h,c='')=>'<div class="metric '+c+'"><b>'+num(n)+'</b>'+t+'<small>'+h+'</small></div>';
+$('totals').textContent=num(S.groups)+' 个原分组　/　'+num(S.total)+' 批已核对　/　'+num(S.images)+' 个图片位置　/　跳过 '+num(S.droppedColumns)+' 个重复列';
+$('metrics').innerHTML=metric(S.enough,'样本充足的主实验','复核前 '+num(S.enoughBatches)+' 批','teal')+
+ metric(A?A.remainingMulti:S.repeated,'多 seed 小组','复核后仍有多个 seed')+metric(E.filter(e=>e.retainedSeeds===1).length,'单 seed 线索','当前保留配方')+
+ metric(count(0),'保留正常批次',num(S.active)+' 套配方')+
+ metric(count(1),'因长度废弃',num(S.lengthTargets)+' 个实验','orange');
+$('result').textContent='另有 '+num(count(2))+' 批因旧实验样本充足、'+num(count(9))+' 批因偶发词差标记废弃。累计废弃 '+num(S.discarded)+' 批。另保留 '+num(S.total-S.discarded-count(0))+' 批待核或不完整的记录。';
+if(U){
+ $('singleReview').innerHTML='<p class="hint"><b>单 seed 复核</b>　'+num(U.groups)+' 组（含上轮清理后剩下的 '+num(U.fromSplit)+' 组），对照 '+num(U.compared)+' 个实验。归回保留 '+num(U.moved)+' 批，废弃异常 '+num(U.dropped)+' 批，暂留 '+num(U.retained)+' 批。 <a href="#singles">查看复核依据 ↗</a></p>';
+}else $('singles').hidden=true;
+if(A){
+ $('review').innerHTML='<p><b>小组复核</b>　'+num(A.groups)+' 组 · '+num(A.batches)+' 批，归回保留 '+num(A.moved)+' 批，废弃异常 '+num(A.dropped)+' 批，原组暂留 '+num(A.remaining)+' 批。<a href="#splits">查看逐组结论 ↗</a></p>'+
+ '<p class="dim">'+Object.entries(A.outcomes).map(([k,v])=>k+' '+num(v)+' 组').join('　')+'。另核查 '+num(A.short)+' 批关联长度异常，新增废弃 '+num(A.length)+' 批，已计入上方长度统计。</p>';
+}else $('splits').hidden=true;
+function filters(a,unit){
+ for(const [id,title,items,suffix] of [['status','全部结论',a.outcomes,unit],['reason','全部词差原因',a.reasons,'批']]){
+  $(id).replaceChildren(new Option(title,''),...Object.entries(items).sort((a,b)=>b[1]-a[1]).map(([k,v])=>new Option(k+' · '+num(v)+suffix,k)));
+ }
+}
+$('invalid').textContent='不完整记录包括 '+Object.entries(S.invalid||{}).map(([k,v])=>k+' '+v+' 批').join('、')+'。';
+const units={experiments:E,groups:G,states:C.map((state,c)=>({state,c})),splits:E.filter(e=>e.split).map(e=>({...e})),
+ singles:E.filter(e=>e.single).map(e=>({...e,...e.single}))};
+const sources=new Map(units.splits.map(e=>[e.id,e]));
+const origins=new Map(units.singles.map(e=>[e.id,e]));
+for(const list of Object.values(units))for(const [i,x] of list.entries()){x.n=i;x.rows=[]}
+for(const [n,r] of R.entries()){
+ G[r.g].rows.push(n);units.states[r.c].rows.push(n);
+ if(r.e!=null)E[r.e].rows.push(n);
+ if(r.split&&!r.split.length)sources.get(E[r.split.original].id).rows.push(n);
+ if(r.single)origins.get(E[r.single.original].id).rows.push(n);
+}
+const priority={'归回保留':0,'废弃异常':1,'暂留':2};
+units.singles.sort((a,b)=>priority[R[a.sample].single.state]-priority[R[b.sample].single.state]);
+for(const g of G)g.rows.sort((a,b)=>R[a].i-R[b].i);
+const rule={shape:'补回后各列的有序改动与正常样本一致',trimmed:'除旧脚本会删除的 blush 词外，各列改动一致',replay:'用正常配方预测，再执行旧版长度处理，逐列还原',splitDirect:'主配方逐列直接通过，归回并保留',splitCorrection:'按已验证的历史差异修正后整批通过',splitLength:'独立回放主配方，旧脚本能精确还原缺词列'};
+rule.singleDirect='用已有配方直接回放全部列，实际改动一致，归回保留';
+rule.singleCorrection='已有足够正常样本，按可验证的词差修正后整批通过';
+const stateNote=[
+ '指定列保留七词，整批请求已验证。','达到长度限制且有足够的正常对照。','原实验在本轮前已有足够样本，整批可还原。',
+ '已找到正常对照，但直接通过的 seed 不足。','能复现长度删词，未能唯一匹配有足够证据的正常配方。',
+ '达到长度限制，仍有下划线或空格差异。','缺词，但不能确认是长度限制。','画风等记录异常、文件问题或缺少有效差异。','正常样本未能唯一归组或配方未能完整还原。','主实验已有足够直接样本。偶发词差可解释，异常记录不再作为独立配方样本。'];
+const color=i=>i===0?'teal':[1,2,9].includes(i)?'orange':'muted';
+const menu=() => [new Option('全部处理结果',''),...C.map((c,i)=>new Option(c+' · '+num(count(i)),i))];
+const size=32;
+let mode='experiments',current=0,shown=[],needle='';
+function href(x){return mode==='singles'?'u'+x.id:mode==='splits'?'s'+x.id:mode==='experiments'?'e'+x.id:mode==='groups'?'g'+x.origin:'c'+x.c}
+function source(g){return esc(g.task)+' / '+esc(g.worker)}
+function label(e){return e.id.slice(0,8)+' · '+esc(e.title)}
+function matchTier(e,v){
+ if(v==='old')return e.old;
+ if(v==='large')return e.seeds>=min;
+ if(v==='repeat')return e.retainedSeeds>=2;
+ if(v==='small')return e.retainedSeeds>=2&&e.seeds<min;
+ return v!=='one'||e.retainedSeeds===1;
+}
+function heading(x,ids){
+ const kept=ids.filter(i=>R[i].c===0).length,removed=ids.filter(i=>[1,2,9].includes(R[i].c)).length;
+ let title='',note='';
+ if(mode==='singles'){
+  const r=R[ids[0]],s=r.single;
+  return badge(s.state,s.state==='归回保留'?'teal':s.state==='废弃异常'?'orange':'muted')+
+    ' <b>'+x.id.slice(0,8)+'</b> · seed '+r.s+'　'+badge(s.reason,'blue')+(x.split?badge('上轮剩余'):'')+
+    (s.target!=null?'　匹配 '+E[s.target].id.slice(0,8)+' · '+num(s.seeds)+' 个有效 seed':'')+
+    '<div class="dim">'+esc(x.title)+'</div>';
+ }
+ if(mode==='splits'){
+  const s=x.split;
+  return badge(s.state,s.state==='暂留'?'muted':s.state==='部分确认'?'blue':'teal')+' <b>'+x.id.slice(0,8)+'</b>　原 '+num(x.count)+' 批　'+
+    badge('归回 '+s.moved,'teal')+badge('废弃 '+s.dropped,'orange')+badge('当时暂留 '+(x.count-s.moved-s.dropped))+
+    '<div>'+esc(Object.entries(s.reasons).map(([k,v])=>k+' '+v+' 批').join(' · '))+'</div><div class="dim">'+esc(x.title)+'</div>';
+ }
+ if(mode==='experiments'){
+  title=badge(x.seeds>=min?'样本充足':x.retainedSeeds<2?'单 seed':'样本较少',x.seeds>=min?'teal':'muted')+
+    (x.old?badge('已有实验','blue'):'')+' <b>'+x.id.slice(0,8)+'</b>　'+num(x.retainedSeeds)+' 个保留 seed · 原 '+num(x.tasks)+' 个任务';
+  note=esc(x.title);
+ }else if(mode==='groups'){
+  title='<b>'+source(x)+'</b>　原图号 '+x.slots.join(' / ')+' · 检查 '+x.wanted.join('、')+' 号';
+  note=num(x.size)+' 批 · 涉及 '+new Set(x.rows.map(i=>R[i].e).filter(v=>v!=null)).size+' 套配方';
+ }else{
+  title=badge(x.state,color(x.c))+' <b>'+num(ids.length)+' 批</b>';note=stateNote[x.c];
+ }
+ return title+'　'+(mode==='states'?'':badge('保留正常 '+num(kept),'teal')+(removed?badge('废弃 '+num(removed),'orange'):'')+
+   (ids.length>kept+removed?badge('其他 '+num(ids.length-kept-removed)):''))+'<div class="dim">'+note+'</div>';
+}
+function intro(x){
+ if(mode==='groups')return '<a href="type_review.html#g'+x.origin+'">查看原抽样分析 ↗</a>';
+ if(mode==='states')return '';
+ const old=x.old?'<p><a href="curated.html#'+x.id+'">旧实验 '+esc(x.priorTitle)+' ↗</a> · 原有 '+num(x.priorSeeds)+' 个有效 seed</p>':'';
+ let trace='';
+ if(mode==='splits'){
+  const links=Object.entries(x.split.targets).map(([j,v])=>experiment(j)+' · '+v+' 批');
+  if(links.length)trace+='<p><b>确认归属</b>　'+links.join('　')+'</p>';
+ }else if(x.split)trace='<a href="#s'+x.id+'">查看上轮小组复核 ↗</a>　';
+ if(mode==='experiments'&&x.single)trace+='<a href="#u'+x.id+'">查看单 seed 复核 ↗</a>';
+ const d=mode==='splits'?x.split.compare:mode==='singles'?x.single.compare:null;
+ if(d)trace+='<div class="hint"><b>暂留样本的词差</b>　<a href="#r'+d.sample+'">本组样本 ↗</a>　<a href="#r'+d.reference+'">相近实验样本 ↗</a>　仅供核对'+
+    (d.extra.length?'<br>本组多出的操作　'+esc(d.extra.join('、')):'')+
+    (d.absent.length?'<br>本组少的操作　'+esc(d.absent.join('、')):'')+
+    (!d.extra.length&&!d.absent.length?'<br>增删和移动的词一致，仍需核对位置、拼写和配方。':'')+'</div>';
+ const before=mode==='singles'?'本轮核对 '+num(x.rows.length)+' 批 · 1 个 seed':'复核前完整七词 '+num(x.count)+' 批 · '+num(x.seeds)+' 个有效 seed · '+num(x.assisted)+' 批有历史修正';
+ return trace+old+'<p>'+esc(x.artist)+' · '+esc(x.model)+' · '+before+'</p>'+
+ '<details><summary>查看代表批次的差异与配方</summary>'+x.columns.map(([j,d])=>'<p><b>'+j+' 号</b>　'+esc(d)+'</p>').join('')+
+ '<a href="#r'+x.example+'">查看代表批次 ↗</a><pre>'+esc(JSON.stringify(x.plan,null,2))+'</pre></details>';
+}
+function experiment(i){
+ const e=E[i];
+ return '<a href="#'+(e.retained?'e':e.single?'u':'s')+e.id+'">实验 '+e.id.slice(0,8)+' ↗</a>';
+}
+function evidence(s){
+ return Object.entries(s.evidence||{}).map(([j,x])=>esc(j+' 号 '+x.reason+(x.word?'　'+x.word:'')+
+  (x.tokens?' · CLIP '+x.tokens.join(' → '):'')+(x.action?' · 动作节点 '+x.action:'')+
+  (x.fromPosition?' · 第 '+x.fromPosition+' 词 → 第 '+x.toPosition+' 词':'')));
+}
+function singleNote(r){
+ const s=r.single;if(!s)return '';
+ const e=E[s.original], info=evidence(s);
+ const held=s.state==='暂留'&&s.target!=null;
+ const targets=s.matches?s.matches.map(experiment).join('　'):'';
+ return '<p><a href="#u'+e.id+'">原单 seed 组 '+e.id.slice(0,8)+' ↗</a>　'+badge(s.state,s.state==='归回保留'?'teal':s.state==='废弃异常'?'orange':'muted')+
+  '　'+esc(s.reason)+(s.check?' · '+esc(s.check)+'一致':'')+(targets?'<br>匹配候选　'+targets:'')+
+  (held?'<br>'+experiment(s.target)+' 只有 '+num(s.seeds)+' 个有效 seed，保留原组。':'')+
+  (info.length?'<br>'+info.join('<br>'):'')+
+  (s.proof?'<br>'+s.proof.map(m=>'<a href="#r'+m+'">正常对照 · seed '+R[m].s+' ↗</a>').join('　'):'')+'</p>';
+}
+function splitNote(r){
+ const s=r.split;if(!s)return '';
+ const e=E[s.original], info=evidence(s);
+ return '<p><a href="#s'+e.id+'">原小组 '+e.id.slice(0,8)+' ↗</a>　'+badge(s.reason,s.check?'blue':'muted')+
+  (s.check?'　'+esc(s.check)+'一致':'　暂留')+(s.common?' · 整组唯一共同匹配':'')+
+  (s.matches?'　'+s.matches.map(experiment).join('　'):'')+(info.length?'<br>'+info.join('<br>'):'')+'</p>';
+}
+function sample(n){
+ const r=R[n],g=G[r.g],e=E[r.e];
+ const files=Array.isArray(r.u)?r.u:g.slots.map(s=>r.u+'_'+s+'.png');
+ const links=files.map((u,j)=>'<a href="'+esc(u)+'" target="_blank" rel="noopener">'+g.slots[j]+' 号原图 ↗</a>').join('');
+ const html=document.createElement('div');
+ const checks=Object.entries(r.checks||{}).map(([slot,v])=>slot+' 号'+(v?'补词后 '+v+' tokens':'未能按相同边界补回')).join(' · ');
+ const proof=(r.proof||[]).map((m,j)=>'<a href="#r'+m+'">正常对照 '+(j+1)+' · seed '+R[m].s+' ↗</a>').join('　');
+ html.className='sample';
+ html.innerHTML='<div class="flex"><div>'+badge(C[r.c],color(r.c))+'　<b>seed '+r.s+'</b>　<a href="#g'+g.origin+'">'+source(g)+'</a> · 第 '+(r.i+1)+' 批</div><a href="#r'+n+'">定位此批</a></div>'+
+ (e?'<div>'+experiment(r.e)+' · 复核前 '+e.seeds+' 个有效 seed</div>':'')+singleNote(r)+splitNote(r)+
+ (r.assisted?'<div>历史修正　'+esc(r.assisted.map(([j,v])=>j+' 号 '+v).join(' · '))+'</div>':'')+
+ (r.note?'<div>'+esc(r.note)+'</div>':'')+
+ (r.order?'<div>配方列对应原图顺序　'+r.order.join(' / ')+'</div>':'')+
+ (r.duplicates?'<div>跳过重复列　'+r.duplicates.map(([j,v])=>j+' 号同 '+v+' 号').join('，')+'</div>':'')+
+ '<p class="hint">'+esc(r.reason||stateNote[r.c])+(checks?'　'+esc(checks):'')+(r.rule?'<br>'+esc(rule[r.rule])+'　'+(r.c===3?'原小组参照　'+proof.replaceAll('正常对照','历史参照'):proof):'')+'</p>'+
+ '<div class="links"><button class="view">展开图片</button>'+links+'</div><div class="images"></div>';
+ const view=html.querySelector('.view'),images=html.querySelector('.images');
+ view.onclick=()=>{
+  if(images.childElementCount){images.replaceChildren();view.textContent='展开图片';return}
+  images.innerHTML=files.map((u,j)=>'<a href="'+esc(u)+'" target="_blank" rel="noopener">'+g.slots[j]+' 号<img alt="无法读取原图" src="'+esc(u)+'"></a>').join('');
+  view.textContent='收起图片';
+ };
+ return html;
+}
+function fill(body,x,ids,start){
+ body.innerHTML=intro(x)+'<div class="controls"><select></select><button class="back">上一批</button><input aria-label="跳转批次" type="number" min="1"><b></b><button class="forward">下一批</button></div><div class="slot"></div>';
+ const select=body.querySelector('select'),input=body.querySelector('input'),back=body.querySelector('.back'),next=body.querySelector('.forward');
+ const types=new Set(ids.map(n=>R[n].c));
+ select.replaceChildren(...menu().filter(o=>o.value===''||types.has(Number(o.value))));
+ for(const o of select.options)if(o.value!=='')o.textContent=C[o.value]+' · '+num(ids.filter(n=>R[n].c===Number(o.value)).length);
+ select.hidden=types.size===1;
+ let visible=ids,index=0;
+ function show(j){
+  index=Math.max(0,Math.min(visible.length-1,j));input.value=index+1;input.max=visible.length;
+  body.querySelector('.controls b').textContent='/ '+num(visible.length);
+  back.disabled=!index;next.disabled=index===visible.length-1;
+  body.querySelector('.slot').replaceChildren(sample(visible[index]));
+ }
+ select.onchange=()=>{visible=select.value===''?ids:ids.filter(n=>R[n].c===Number(select.value));show(0)};
+ back.onclick=()=>show(index-1);next.onclick=()=>show(index+1);input.onchange=()=>show(Number(input.value)-1);
+ show(ids.indexOf(start));
+}
+function draw(focus,start){
+ const list=$('list');list.replaceChildren();
+ for(const {x,ids} of shown.slice(current*size,(current+1)*size)){
+  const el=document.createElement('article'),details=document.createElement('details'),summary=document.createElement('summary');
+  el.id=href(x);summary.innerHTML=heading(x,ids);details.append(summary);el.append(details);list.append(el);
+  function show(){if(details.children.length===1){const body=document.createElement('div');body.className='body';fill(body,x,ids,start);details.append(body)}}
+  details.ontoggle=()=>{if(details.open)show()};
+  if(x===focus){show();details.open=true;el.scrollIntoView({block:'start'})}
+ }
+ $('page').textContent=(shown.length?current+1:0)+' / '+Math.ceil(shown.length/size);
+ $('prev').disabled=!current;$('next').disabled=(current+1)*size>=shown.length;
+}
+function apply(focus,start){
+ const term=$('search').value.trim().toLowerCase(),filter=$('state').value,tier=$('tier').value;
+ shown=[];let n=0;
+ for(const x of units[mode]){
+  if(mode==='experiments'&&(!matchTier(x,tier)||!x.retained))continue;
+  if(mode==='splits'&&$('status').value&&x.split.state!==$('status').value)continue;
+  const text=[x.task,x.title,x.id,x.state,x.artist].join(' ').toLowerCase();
+  const ids=x.rows.filter(id=>{
+   const r=R[id];if(filter!==''&&r.c!==Number(filter))return false;
+   if(mode==='splits'&&$('reason').value&&r.split.reason!==$('reason').value)return false;
+   if(mode==='singles'&&(($('status').value&&r.single.state!==$('status').value)||($('reason').value&&r.single.reason!==$('reason').value)))return false;
+   if(!term||text.includes(term))return true;
+   return String(r.s).includes(term)||G[r.g].task.includes(term)||(r.e!=null&&E[r.e].id.includes(term))||
+    (r.split&&(E[r.split.original].id.includes(term)||JSON.stringify(r.split.evidence||{}).toLowerCase().includes(term)))||
+    (r.single&&(E[r.single.original].id.includes(term)||JSON.stringify(r.single.evidence||{}).toLowerCase().includes(term)||
+     (r.single.target!=null&&E[r.single.target].id.includes(term))||r.single.matches?.some(j=>E[j].id.includes(term))));
+  });
+  if(ids.length){shown.push({x,ids});n+=ids.length}
+ }
+ if(mode==='groups')shown.sort((a,b)=>b.ids.length-a.ids.length);
+ current=Math.max(0,Math.floor(shown.findIndex(v=>v.x===focus)/size));
+ $('hits').textContent=num(shown.length)+(mode==='experiments'?' 套配方':mode==='groups'?' 个原分组':mode==='splits'?' 个小组':mode==='singles'?' 个单 seed 组':' 类')+' · '+num(n)+' 批';
+ draw(focus,start);
+}
+function switchTab(name,focus,start){
+ mode=name;for(const id of Object.keys(units))$(id).classList.toggle('on',id===mode);
+ $('tier').hidden=mode!=='experiments';$('search').value='';$('tier').value='';$('state').value='';
+ const audit=mode==='splits'||mode==='singles';
+ if(audit)filters(mode==='splits'?A:U,mode==='splits'?'组':'批');
+ for(const id of ['status','reason']){$(id).hidden=!audit;$(id).value=''}
+ $('state').hidden=audit;
+ $('note').textContent=mode==='singles'?'按原单 seed 组展示。可筛选归回保留、废弃异常或暂留。展开可查看原图、词差和匹配依据。':mode==='splits'?'按上轮复核前的小组查看完整七词批次。筛选时标题保留原组总数，展开后只展示命中记录。关联长度异常见「按处理结果」。':mode==='experiments'?'按复核前有效 seed 数排序。这里只展示仍有保留样本的配方，全部记录见「按处理结果」。':mode==='groups'?'原分组按任务、并行编号和原图号划分。点开后可切换不同处理结果。':'包含全部批次。原图按需加载。';
+ apply(focus,start);
+}
+function locate(){
+ const id=location.hash.slice(1),k=Number(id.slice(1));
+ if(id.startsWith('r')&&R[k]){switchTab('groups',G[R[k].g],k);return}
+ if(id.startsWith('u')&&origins.has(id.slice(1))){switchTab('singles',origins.get(id.slice(1)));return}
+ if(id.startsWith('s')&&sources.has(id.slice(1))){switchTab('splits',sources.get(id.slice(1)));return}
+ if(id.startsWith('e')&&id!=='experiments'){
+  const e=E.find(e=>e.id===id.slice(1));
+  if(e?.single&&!e.retained)switchTab('singles',origins.get(e.id));
+  else if(e?.split&&!e.retained)switchTab('splits',sources.get(e.id));else switchTab('experiments',e);return
+ }
+ if(id.startsWith('g')&&id!=='groups'){switchTab('groups',G.find(g=>g.origin===k));return}
+ if(id.startsWith('c')){switchTab('states',units.states[k]);return}
+ switchTab(Object.keys(units).includes(id)?id:'experiments');
+}
+for(const id of Object.keys(units))$(id).onclick=()=>{if(location.hash==='#'+id)switchTab(id);else location.hash=id};
+$('state').replaceChildren(...menu());$('tier').onchange=$('state').onchange=$('status').onchange=$('reason').onchange=()=>apply();
+let timer;
+$('search').oninput=()=>{clearTimeout(timer);timer=setTimeout(()=>apply(),170)};
+$('close').onclick=()=>document.querySelectorAll('article details').forEach(x=>x.open=false);
+$('reset').onclick=()=>switchTab(mode);
+for(const [id,step] of [['prev',-1],['next',1]])$(id).onclick=()=>{current+=step;draw();$('note').scrollIntoView({block:'center'})};
+window.onhashchange=locate;locate();
+</script></body></html>

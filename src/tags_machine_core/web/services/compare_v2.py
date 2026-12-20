@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import itertools
 import json
+import math
 import random
 import re
 import shutil
@@ -27,6 +28,7 @@ from tags_machine_core.verification.image_params import (
 from tags_machine_core.web.routes.image_meta import extract_artist_metadata
 from tags_machine_core.web.services.generate_batch import MAX_CONSECUTIVE_FAILURES, run_generate
 from tags_machine_core.web.services.history_index import NodeFilterSpec
+from tags_machine_core.web.services import compare_v2_rows as row_store
 from tags_machine_core.web.services.job_manager import JobContext, JobManager, JobRecord
 from tags_machine_core.web.services.output_paths import resolve_output_dir
 
@@ -216,29 +218,38 @@ def apply_tag_diff(
     return ", ".join(kept)
 
 
-def _round_num(value: Any, digits: int = 4) -> float | None:
+def _numeric_param(value: Any) -> float | None:
+    """Preserve the full generation value for requests, comparisons and deduplication."""
     if value is None or isinstance(value, bool):
         return None
     try:
-        return round(float(value), digits)
-    except (TypeError, ValueError):
+        parsed = float(value)
+    except (TypeError, ValueError, OverflowError):
         return None
+    return parsed if math.isfinite(parsed) else None
+
+
+def _round_num(value: Any, digits: int = 4) -> float | None:
+    parsed = _numeric_param(value)
+    return None if parsed is None else round(parsed, digits)
+
+
+def _template_param(template: dict[str, Any], key: str) -> float | None:
+    value = template.get(key)
+    if value is None and isinstance(template.get("raw_parameters"), dict):
+        value = template["raw_parameters"].get(key)
+    return _numeric_param(value)
 
 
 def _resolve_numeric_override(base_val: float | None, spec: Any) -> float | None:
     if spec is None:
         return base_val
-    if isinstance(spec, (int, float)) and not isinstance(spec, bool):
-        return round(float(spec), 4)
-    if isinstance(spec, dict):
-        mode = spec.get("mode", "set")
-        val = _round_num(spec.get("value"))
-        if val is None:
-            return base_val
-        if mode == "delta":
-            return round((base_val or 0.0) + val, 4)
-        return val
-    return base_val
+    val = _numeric_param(spec.get("value") if isinstance(spec, dict) else spec)
+    if val is None:
+        return base_val
+    if isinstance(spec, dict) and spec.get("mode") == "delta":
+        return (base_val or 0.0) + val
+    return val
 
 
 def _vibe_summary_from_template(template: dict[str, Any]) -> dict[str, Any]:
@@ -320,13 +331,10 @@ def resolve_cell_effective(
     n_diff = compute_tag_diff(base_negative, effective_negative)
 
     # 2. Effective scalar params
-    base_scale = _round_num(template.get("scale"), 4)
+    base_scale = _template_param(template, "scale")
     if base_scale is None:
         base_scale = 5.0
-    base_rescale = _round_num(
-        template.get("cfg_rescale") if template.get("cfg_rescale") is not None else raw_params.get("cfg_rescale"),
-        4,
-    )
+    base_rescale = _template_param(template, "cfg_rescale")
     base_steps = int(template.get("steps") or 28)
     base_sampler = str(template.get("sampler") or raw_params.get("sampler") or "k_euler")
     base_noise = template.get("noise_schedule") or raw_params.get("noise_schedule")
@@ -342,12 +350,7 @@ def resolve_cell_effective(
         if template.get("smea_dyn") is not None
         else (bool(raw_params["sm_dyn"]) if raw_params.get("sm_dyn") is not None else None)
     )
-    base_skip_cfg = _round_num(
-        template.get("skip_cfg_above_sigma")
-        if template.get("skip_cfg_above_sigma") is not None
-        else raw_params.get("skip_cfg_above_sigma"),
-        4,
-    )
+    base_skip_cfg = _template_param(template, "skip_cfg_above_sigma")
 
     overrides = dict(variant.get("paramOverrides") or {})
     eff_scale = _resolve_numeric_override(base_scale, overrides.get("scale"))
@@ -717,7 +720,12 @@ def format_actual_diff_label(actual_diff: dict[str, Any], is_baseline: bool = Fa
     for t in actual_diff.get("negativeRemoved") or []:
         parts.append(f"N-{t}")
     for pc in actual_diff.get("paramChanges") or []:
-        parts.append(f"{pc['label']}: {pc['from']}→{pc['to']}")
+        before, after = pc["from"], pc["to"]
+        if pc["key"] in ("scale", "cfg_rescale", "skip_cfg_above_sigma"):
+            short = _round_num(before), _round_num(after)
+            if short[0] != short[1]:
+                before, after = short
+        parts.append(f"{pc['label']}: {before}→{after}")
     vc = actual_diff.get("vibeChange")
     if isinstance(vc, dict) and vc.get("label"):
         parts.append(str(vc["label"]))
@@ -769,16 +777,17 @@ def _case_source_hash(case: dict[str, Any], *, populate: bool = False) -> str | 
     return computed
 
 
-def _build_existing_case_dedupe_sets(cases: list[dict[str, Any]]) -> tuple[set[str], set[str]]:
+def _build_existing_case_dedupe_sets(cases: list[dict[str, Any]], *, cached=False) -> tuple[set[str], set[str]]:
     existing_hashes: set[str] = set()
     existing_paths_without_hash: set[str] = set()
     for c in cases:
-        h = _case_source_hash(c, populate=True)
+        image = (c.get("template") or {}).get("sourceImage") or {}
+        h = image.get("sourceHash") if cached else _case_source_hash(c, populate=True)
         if h:
             existing_hashes.add(h)
             continue
         sp = ((c.get("template") or {}).get("sourceImage") or {}).get("sourcePath")
-        norm_sp = _normalize_source_path(sp)
+        norm_sp = str(sp).lower() if cached and sp else _normalize_source_path(sp)
         if norm_sp:
             existing_paths_without_hash.add(norm_sp)
     return existing_hashes, existing_paths_without_hash
@@ -791,7 +800,8 @@ def _is_duplicate_case(
 ) -> bool:
     h = _case_source_hash(case, populate=True)
     if h:
-        if h in existing_hashes:
+        image = (case.get("template") or {}).get("sourceImage") or {}
+        if h in existing_hashes or _normalize_source_path(image.get("sourcePath")) in existing_paths_without_hash:
             return True
         existing_hashes.add(h)
         return False
@@ -876,6 +886,7 @@ def _template_from_image(path: Path, *, metadata: dict | None = None) -> tuple[d
             "steps": int(params.get("steps") or 28),
             "scale": float(params.get("scale")) if params.get("scale") is not None else 5.0,
             "cfg_rescale": float(params["cfg_rescale"]) if params.get("cfg_rescale") is not None else None,
+            "skip_cfg_above_sigma": _numeric_param(params.get("skip_cfg_above_sigma")),
             "sampler": str(params.get("sampler") or "k_euler"),
             "noise_schedule": str(params["noise_schedule"]) if params.get("noise_schedule") else None,
             "model": model,
@@ -943,10 +954,10 @@ def _folder_variant_key(base_tpl: dict[str, Any], img_tpl: dict[str, Any]) -> tu
     }
 
     param_overrides: dict[str, Any] = {}
-    if _round_num(img_tpl.get("scale"), 4) != _round_num(base_tpl.get("scale"), 4):
-        param_overrides["scale"] = {"mode": "set", "value": img_tpl.get("scale")}
-    if _round_num(img_tpl.get("cfg_rescale"), 4) != _round_num(base_tpl.get("cfg_rescale"), 4):
-        param_overrides["cfg_rescale"] = {"mode": "set", "value": img_tpl.get("cfg_rescale")}
+    for field in ("scale", "cfg_rescale", "skip_cfg_above_sigma"):
+        value = _template_param(img_tpl, field)
+        if value != _template_param(base_tpl, field):
+            param_overrides[field] = value if field == "skip_cfg_above_sigma" else {"mode": "set", "value": value}
     if img_tpl.get("steps") != base_tpl.get("steps"):
         param_overrides["steps"] = img_tpl.get("steps")
     if img_tpl.get("sampler") != base_tpl.get("sampler"):
@@ -986,10 +997,10 @@ def _folder_variant_key(base_tpl: dict[str, Any], img_tpl: dict[str, Any]) -> tu
         else:
             s_text = _format_num_list(img_vibe["strengths"])
             label_parts.append(f"Vibe×{img_vibe['count']} [{s_text}]")
-    if "scale" in param_overrides:
-        label_parts.append(f"CFG {img_tpl.get('scale')}")
-    if "cfg_rescale" in param_overrides:
-        label_parts.append(f"Rescale {img_tpl.get('cfg_rescale')}")
+    for field, label in (("scale", "CFG"), ("cfg_rescale", "Rescale"), ("skip_cfg_above_sigma", "SkipCFG")):
+        if field in param_overrides:
+            value = _template_param(img_tpl, field)
+            label_parts.append(f"{label} {value if value is not None else 'Off'}")
     if prompt_diff:
         label_parts.append(f"Prompt +{len(prompt_diff['added'])}/-{len(prompt_diff['removed'])}")
 
@@ -1459,6 +1470,10 @@ def _experiment_tags(experiment: dict[str, Any]) -> list[str]:
             if diff_kinds is None:
                 diff_kinds = resolve_cell_effective(case, variant, cell.get("cellOverride"))["diffKinds"]
             kinds.update(diff_kinds)
+    return _tags_for_kinds(kinds)
+
+
+def _tags_for_kinds(kinds):
     tags = []
     if kinds & {"prompt", "negative"}:
         tags.append("prompt")
@@ -1469,13 +1484,12 @@ def _experiment_tags(experiment: dict[str, Any]) -> list[str]:
     return tags
 
 
-def _build_experiment_summary(experiment: dict[str, Any]) -> dict[str, Any]:
+def _build_experiment_summary(experiment: dict[str, Any], *, counts=None) -> dict[str, Any]:
     cases = experiment.get("cases") or []
     variants = experiment.get("variants") or []
     cells = experiment.get("cells") or {}
-    succeeded = 0
-    runnable = 0
-    for case in cases:
+    runnable, succeeded = counts or (0, 0)
+    for case in (() if counts is not None else cases):
         row = cells.get(case["id"]) or {}
         seen_sigs: set[str] = set()
         for var in variants:
@@ -1594,7 +1608,11 @@ class CompareV2Store:
                 return
             with self._lock:
                 index = self._load_index_unlocked()
-                candidates = [str(e["id"]) for e in (index.get("experiments") or []) if e.get("id")]
+                candidates = [
+                    str(e["id"]) for e in (index.get("experiments") or [])
+                    if e.get("id") and e.get("storage") != "sqlite"
+                    and not row_store.large_counts(e.get("caseCount", 0), e.get("variantCount", 0))
+                ]
         else:
             candidates = [str(eid) for eid in exp_ids if eid]
         if not candidates:
@@ -1602,6 +1620,8 @@ class CompareV2Store:
         with self._backfill_lock:
             to_run: list[str] = []
             for eid in candidates:
+                if self._rows(eid) is not None:
+                    continue  # Large experiments use explicit similarity jobs.
                 if eid not in self._backfill_active:
                     self._backfill_active.add(eid)
                     to_run.append(eid)
@@ -1659,30 +1679,55 @@ class CompareV2Store:
     def _experiment_path(self, exp_id: str) -> Path:
         if not re.fullmatch(r"[A-Za-z0-9_\-]+", exp_id):
             raise ValueError(f"Invalid experiment id: {exp_id}")
-        return self.experiments_dir / f"{exp_id}.json"
+        db = self.experiments_dir / f"{exp_id}.sqlite3"
+        return db if db.is_file() else self.experiments_dir / f"{exp_id}.json"
+
+    def _rows(self, exp_id: str):
+        path = self._experiment_path(exp_id)
+        return row_store.RowFile(path) if path.suffix == ".sqlite3" else None
+
+    def _index_summary(self, summary):
+        index = self._load_index_unlocked()
+        exps = index["experiments"]
+        for n, item in enumerate(exps):
+            if item["id"] == summary["id"]:
+                exps[n] = summary
+                break
+        else:
+            exps.append(summary)
+        self._save_index_unlocked(index)
 
     def _load_experiment_unlocked(self, exp_id: str) -> dict[str, Any]:
         path = self._experiment_path(exp_id)
         if not path.is_file():
             raise FileNotFoundError(f"Experiment not found: {exp_id}")
+        if path.suffix == ".sqlite3":
+            return row_store.RowFile(path).read()
         data = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             raise ValueError(f"Invalid experiment JSON: {exp_id}")
         return data
 
     def _save_experiment_unlocked(self, experiment: dict[str, Any], *, update_index: bool = True) -> dict[str, Any]:
-        experiment["schema"] = EXPERIMENT_SCHEMA
-        experiment["updatedAt"] = _now_iso()
-        _recompute_experiment_diffs(experiment)
-        self._write_json(self._experiment_path(experiment["id"]), experiment)
+        summary = self._store_and_summarize(experiment, need_summary=update_index)
         if update_index:
-            index = self._load_index_unlocked()
-            summary = _build_experiment_summary(experiment)
-            exps = [item for item in index["experiments"] if item.get("id") != experiment["id"]]
-            exps.append(summary)
-            index["experiments"] = exps
-            self._save_index_unlocked(index)
+            self._index_summary(summary)
         return experiment
+
+    def _store_and_summarize(self, experiment, *, need_summary=True, preserve_time=False):
+        experiment["schema"] = EXPERIMENT_SCHEMA
+        if not preserve_time or not experiment.get("updatedAt"):
+            experiment["updatedAt"] = _now_iso()
+        path = self._experiment_path(experiment["id"])
+        if path.suffix == ".sqlite3" or row_store.large(experiment) or experiment.get("storage") == "sqlite":
+            summary = row_store.RowFile(path.with_suffix(".sqlite3")).replace(experiment)
+            if path.suffix == ".json" and path.is_file():
+                path.replace(path.with_suffix(".json.bak"))
+        else:
+            _recompute_experiment_diffs(experiment)
+            self._write_json(path, experiment)
+            summary = _build_experiment_summary(experiment) if need_summary else None
+        return summary
 
     # ------------------------------------------------------------------
     # Index, Artists, Experiments
@@ -1834,9 +1879,19 @@ class CompareV2Store:
             }
             return self._save_experiment_unlocked(experiment)
 
-    def get_experiment(self, exp_id: str) -> dict[str, Any]:
+    def get_experiment(self, exp_id: str, *, offset=0, limit=None, query="", stats=False) -> dict[str, Any]:
         with self._lock:
-            exp = self._load_experiment_unlocked(exp_id)
+            rows = self._rows(exp_id)
+            if not rows:
+                exp = self._load_experiment_unlocked(exp_id)
+                if limit and row_store.large(exp):
+                    self._index_summary(self._store_and_summarize(exp, preserve_time=True))
+                    rows = self._rows(exp_id)
+            if rows:
+                page = rows.read(offset=offset, limit=limit, query=query)
+                if stats and limit:
+                    page["page"]["columns"] = rows.column_stats()
+                return page
             cases_updated = False
             for case in exp.get("cases") or []:
                 src = (case.get("template") or {}).get("sourceImage")
@@ -1849,8 +1904,72 @@ class CompareV2Store:
             self.start_background_similarity_backfill([exp_id])
         return exp
 
+    def _save_page_unlocked(self, rows, payload):
+        page = payload["page"]
+        with rows.connection() as db:
+            header, _ = rows.meta(db)
+        if not isinstance(page, dict) or payload.get("layoutRevision") != header.get("layoutRevision"):
+            raise ValueError("实验结构已变化，请刷新后再保存")
+        if (type(page.get("offset")) is not int or page["offset"] < 0
+                or type(page.get("limit")) is not int or not 1 <= page["limit"] <= row_store.MAX_PAGE
+                or not isinstance(page.get("query", ""), str)):
+            raise ValueError("分页参数无效")
+        previous = rows.read(offset=page["offset"], limit=page["limit"], query=page.get("query", ""))
+        if page.get("ids") != previous["page"]["ids"]:
+            raise ValueError("当前页已变化，请刷新后再保存")
+        ids = set(page["ids"])
+        removed = set(payload.get("removedCaseIds", []))
+        if not removed <= ids:
+            raise ValueError("只能删除当前页的样本")
+        patches = {k: payload[k] for k in ("name", "description", "brief") if k in payload}
+        variants = payload.get("variants", header["variants"])
+        additions = [case for case in payload.get("cases", []) if case["id"] not in ids]
+
+        def specs(seq):
+            return [{k: v for k, v in x.items() if k not in ("visible", "name")} for x in seq]
+
+        if specs(variants) == specs(header["variants"]):
+            if variants != header["variants"]:
+                patches.update(variants=variants, layoutRevision=uuid.uuid4().hex)
+            self._index_summary(rows.update_header(patches, removed=removed, additions=additions))
+        else:
+            # New recipes affect every case. Use the latest cells, including off-page feedback.
+            exp = rows.read()
+            exp.update(patches, variants=variants)
+            exp["cases"] = [c for c in exp["cases"] if c["id"] not in removed]
+            existing = {c["id"] for c in exp["cases"]}
+            if additions:
+                paths = {str((c["template"].get("sourceImage") or {}).get("sourcePath") or "").lower()
+                         for c in exp["cases"]}
+                hashes = {(c["template"].get("sourceImage") or {}).get("sourceHash") for c in exp["cases"]}
+                for case in additions:
+                    image = case["template"].get("sourceImage") or {}
+                    path = str(image.get("sourcePath") or "").lower()
+                    digest = image.get("sourceHash")
+                    if case["id"] in existing or (path and path in paths) or (digest and digest in hashes):
+                        continue
+                    exp["cases"].append(dict(case, template=sanitize_template_for_storage(case["template"])))
+                    paths.add(path)
+                    hashes.add(digest)
+                    existing.add(case["id"])
+            self._save_experiment_unlocked(exp)
+        result = rows.read(offset=page["offset"], limit=page["limit"], query=page.get("query", ""))
+        result["page"]["columns"] = rows.column_stats()
+        return result
+
     def save_experiment(self, exp_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
+            rows = self._rows(exp_id)
+            if "page" in payload:
+                if not rows:
+                    raise ValueError("实验未启用分页")
+                return self._save_page_unlocked(rows, payload)
+            if rows and ("cells" in payload or "cases" in payload):
+                with rows.connection() as db:
+                    header, summary = rows.meta(db)
+                if (payload.get("layoutRevision") != header.get("layoutRevision")
+                        or len(payload.get("cases", [])) < summary["caseCount"]):
+                    raise ValueError("不完整或已过期的实验，不能覆盖全部样本")
             existing = self._load_experiment_unlocked(exp_id)
             updated = {
                 **existing,
@@ -1889,6 +2008,13 @@ class CompareV2Store:
         patch: dict[str, Any],
     ) -> dict[str, Any]:
         with self._lock:
+            rows = self._rows(exp_id)
+            if rows:
+                updates = {k: v for k, v in patch.items()
+                           if k in ("rating", "note", "cellOverride", "status", "error", "resultImage")}
+                cell, summary = rows.patch(case_id, variant_id, updates)
+                self._index_summary(summary)
+                return cell
             experiment = self._load_experiment_unlocked(exp_id)
             cells = experiment.setdefault("cells", {})
             row = cells.setdefault(case_id, {})
@@ -2115,9 +2241,7 @@ class CompareV2Store:
                     "createdAt": _now_iso(),
                     "updatedAt": _now_iso(),
                 }
-                _recompute_experiment_diffs(experiment)
-                self._write_json(self._experiment_path(exp_id), experiment)
-                index["experiments"].append(_build_experiment_summary(experiment))
+                index["experiments"].append(self._store_and_summarize(experiment))
                 experiments_created += 1
 
             index["legacy_migrated"] = True
@@ -2278,10 +2402,12 @@ class CompareV2Store:
             if target_experiment_id:
                 experiment = self._load_experiment_unlocked(target_experiment_id)
                 existing_cases: list[dict[str, Any]] = list(experiment.get("cases") or [])
+                original_ids = {case["id"] for case in existing_cases}
                 existing_variants: list[dict[str, Any]] = list(experiment.get("variants") or [])
                 existing_cells: dict[str, dict[str, Any]] = dict(experiment.get("cells") or {})
 
-                existing_hashes, existing_paths_without_hash = _build_existing_case_dedupe_sets(existing_cases)
+                existing_hashes, existing_paths_without_hash = _build_existing_case_dedupe_sets(
+                    existing_cases, cached=experiment.get("storage") == "sqlite")
 
                 variant_by_key: dict[tuple[str, int], dict[str, Any]] = {}
                 occ_seen: dict[str, int] = {}
@@ -2367,12 +2493,14 @@ class CompareV2Store:
                 experiment["variants"] = existing_variants
                 experiment["cells"] = existing_cells
                 for sc_id, sc_row in existing_cells.items():
+                    if experiment.get("storage") == "sqlite" and sc_id in original_ids:
+                        continue
                     if isinstance(sc_row, dict):
                         for v_id in list(sc_row.keys()):
                             _compute_cell_similarity_unlocked(experiment, sc_id, v_id, force=False)
                 self._save_index_unlocked(index)
-                saved = self._save_experiment_unlocked(experiment)
-                summary = _build_experiment_summary(saved)
+                summary = self._store_and_summarize(experiment)
+                self._index_summary(summary)
                 return {
                     "external_root": root_str,
                     "target_experiment_id": target_experiment_id,
@@ -2481,9 +2609,7 @@ class CompareV2Store:
                     if isinstance(sc_row, dict):
                         for v_id in list(sc_row.keys()):
                             _compute_cell_similarity_unlocked(experiment, sc_id, v_id, force=False)
-                _recompute_experiment_diffs(experiment)
-                self._write_json(self._experiment_path(exp_id), experiment)
-                summary = _build_experiment_summary(experiment)
+                summary = self._store_and_summarize(experiment)
                 index["experiments"].append(summary)
                 created_experiments.append(summary)
 
@@ -2504,6 +2630,7 @@ class CompareV2Store:
         *,
         experiment_id: str | None = None,
         group_by: str = "actual_diff",
+        paging: dict | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             index = self._load_index_unlocked()
@@ -2513,8 +2640,16 @@ class CompareV2Store:
                 exp_ids = [experiment_id]
             else:
                 exp_ids = [e["id"] for e in index["experiments"] if e.get("artistId") == artist_id]
+            if paging is not None:
+                return dict(row_store.grouped_page(self, artist_id, exp_ids, group_by, **paging),
+                            experimentId=experiment_id)
             experiments = [self._load_experiment_unlocked(eid) for eid in exp_ids if self._experiment_path(eid).is_file()]
 
+        return {"artistId": artist_id, "experimentId": experiment_id, "groupBy": group_by,
+                "groups": self._diff_groups(experiments, group_by)}
+
+    @staticmethod
+    def _diff_groups(experiments, group_by, wanted=None):
         groups_map: dict[str, dict[str, Any]] = {}
         for exp in experiments:
             variants = exp.get("variants") or []
@@ -2532,6 +2667,8 @@ class CompareV2Store:
                 source_path = ((case.get("template") or {}).get("sourceImage") or {}).get("sourcePath")
 
                 for var in variants:
+                    if wanted is not None and (case_id, var["id"]) not in wanted:
+                        continue
                     cell = row.get(var["id"]) or {"status": "idle"}
                     resolved = resolve_cell_effective(case, var, cell.get("cellOverride"))
                     is_baseline = var.get("role") == "baseline" and resolved["actualDiffKey"] == "baseline"
@@ -2605,12 +2742,7 @@ class CompareV2Store:
             sim_summary = _summarize_similarity([it.get("similarity") for it in grp["items"] if it.get("similarity")])
             grp["avgSimVsBaseline"] = sim_summary["avgSimVsBaseline"]
             grp["avgSimVsSource"] = sim_summary["avgSimVsSource"]
-        return {
-            "artistId": artist_id,
-            "experimentId": experiment_id,
-            "groupBy": group_by,
-            "groups": groups,
-        }
+        return groups
 
     # ------------------------------------------------------------------
     # Agent-First Workflows: Inspect, Multi-Source Import, Builders, Plan, Preview, Readback
@@ -2665,6 +2797,7 @@ class CompareV2Store:
             "seed": tpl.get("seed"),
             "scale": tpl.get("scale"),
             "cfg_rescale": tpl.get("cfg_rescale"),
+            "skip_cfg_above_sigma": tpl.get("skip_cfg_above_sigma"),
             "steps": tpl.get("steps"),
             "sampler": tpl.get("sampler"),
             "noise_schedule": tpl.get("noise_schedule"),
@@ -2997,18 +3130,10 @@ class CompareV2Store:
                 latest_exp = self._load_experiment_unlocked(exp_id)
                 cases_list = list(latest_exp.get("cases") or [])
 
-            existing_hashes: set[str] = set()
-            existing_paths_without_hash: set[str] = set()
-            if dedupe:
-                for existing_c in cases_list:
-                    eh = _case_source_hash(existing_c, populate=False)
-                    if eh:
-                        existing_hashes.add(eh)
-                    else:
-                        esp = ((existing_c.get("template") or {}).get("sourceImage") or {}).get("sourcePath")
-                        norm_esp = _normalize_source_path(esp)
-                        if norm_esp:
-                            existing_paths_without_hash.add(norm_esp)
+            existing_hashes, existing_paths_without_hash = (
+                _build_existing_case_dedupe_sets(cases_list, cached=latest_exp.get("storage") == "sqlite")
+                if dedupe else (set(), set())
+            )
 
             preview_limit = 200
             preview_items: list[dict[str, Any]] = []
@@ -3096,7 +3221,8 @@ class CompareV2Store:
             latest_exp = self._load_experiment_unlocked(exp_id)
             cases_list = list(latest_exp.get("cases") or [])
             existing_hashes, existing_paths_without_hash = (
-                _build_existing_case_dedupe_sets(cases_list) if dedupe else (set(), set())
+                _build_existing_case_dedupe_sets(cases_list, cached=latest_exp.get("storage") == "sqlite")
+                if dedupe else (set(), set())
             )
 
             for cand in candidate_cases:
@@ -3306,14 +3432,28 @@ class CompareV2Store:
 
     def get_experiment_summary(self, exp_id: str, *, job_manager: JobManager | None = None) -> dict[str, Any]:
         with self._lock:
+            rows = self._rows(exp_id)
+            if rows:
+                with rows.connection() as db:
+                    exp, summary = rows.meta(db)
+                    records = ((vid, cell, cell) for vid, cell in rows.summary_records(db))
+                    return self._summarize_experiment(exp, summary, records, job_manager)
             exp = self._load_experiment_unlocked(exp_id)
+        records = (
+            (var["id"], cell, resolve_cell_effective(case, var, cell.get("cellOverride")))
+            for case in exp.get("cases", []) for var in exp.get("variants", [])
+            for cell in [(exp.get("cells") or {}).get(case["id"], {}).get(var["id"]) or {}]
+        )
+        return self._summarize_experiment(exp, _build_experiment_summary(exp), records, job_manager)
+
+    def _summarize_experiment(self, exp, summary, records, job_manager):
+        exp_id = exp["id"]
+        with self._lock:
             index = self._load_index_unlocked()
             artist = next((a for a in index["artists"] if a["id"] == exp["artistId"]), None)
 
-        cases = exp.get("cases") or []
         variants = exp.get("variants") or []
-        cells = exp.get("cells") or {}
-
+        by_id = {v["id"]: v for v in variants}
         status_counts = {"idle": 0, "queued": 0, "running": 0, "succeeded": 0, "failed": 0}
         rating_counts = {"star": 0, "pass": 0, "fail": 0, "unrated": 0}
         variant_stats: dict[str, dict[str, Any]] = {
@@ -3336,61 +3476,57 @@ class CompareV2Store:
         diff_sims: dict[str, list[dict[str, Any]]] = {}
         variant_sims: dict[str, list[dict[str, Any]]] = {v["id"]: [] for v in variants}
 
-        for case in cases:
-            row = cells.get(case["id"]) or {}
-            for var in variants:
-                vid = var["id"]
-                cell = row.get(vid) or {"status": "idle"}
-                resolved = resolve_cell_effective(case, var, cell.get("cellOverride"))
-                st = str(cell.get("status") or "idle")
-                status_counts[st] = status_counts.get(st, 0) + 1
+        for vid, cell, resolved in records:
+            var = by_id[vid]
+            st = str(cell.get("status") or "idle")
+            status_counts[st] = status_counts.get(st, 0) + 1
 
-                vs = variant_stats[vid]
-                vs["total"] += 1
-                if resolved["isNoOp"]:
-                    vs["noop"] += 1
-                if st == "succeeded":
-                    vs["succeeded"] += 1
-                elif st == "failed":
-                    vs["failed"] += 1
-                else:
-                    vs["idle"] += 1
-                if isinstance(cell.get("similarity"), dict):
-                    variant_sims[vid].append(cell["similarity"])
+            vs = variant_stats[vid]
+            vs["total"] += 1
+            if resolved["isNoOp"]:
+                vs["noop"] += 1
+            if st == "succeeded":
+                vs["succeeded"] += 1
+            elif st == "failed":
+                vs["failed"] += 1
+            else:
+                vs["idle"] += 1
+            if isinstance(cell.get("similarity"), dict):
+                variant_sims[vid].append(cell["similarity"])
 
-                rating = cell.get("rating")
-                if rating in ("star", "pass", "fail"):
-                    rating_counts[rating] += 1
-                    vs["ratings"][rating] += 1
-                else:
-                    rating_counts["unrated"] += 1
+            rating = cell.get("rating")
+            if rating in ("star", "pass", "fail"):
+                rating_counts[rating] += 1
+                vs["ratings"][rating] += 1
+            else:
+                rating_counts["unrated"] += 1
 
-                is_base = var.get("role") == "baseline" and resolved["actualDiffKey"] == "baseline"
-                gkey = "__baseline__" if is_base else ("__noop__" if resolved["isNoOp"] else resolved["actualDiffKey"])
-                glabel = (
-                    format_actual_diff_label(resolved["actualDiff"], is_baseline=True)
-                    if is_base
-                    else ("无实际变化 (跳过)" if resolved["isNoOp"] else format_actual_diff_label(resolved["actualDiff"], False))
-                )
-                d_grp = diff_rollup.get(gkey)
-                if d_grp is None:
-                    d_grp = {
-                        "key": gkey,
-                        "label": glabel,
-                        "isBaseline": is_base,
-                        "totalCount": 0,
-                        "succeededCount": 0,
-                        "ratings": {"star": 0, "pass": 0, "fail": 0},
-                    }
-                    diff_rollup[gkey] = d_grp
-                    diff_sims[gkey] = []
-                if isinstance(cell.get("similarity"), dict):
-                    diff_sims[gkey].append(cell["similarity"])
-                d_grp["totalCount"] += 1
-                if st == "succeeded" and (cell.get("resultImage") or {}).get("path"):
-                    d_grp["succeededCount"] += 1
-                if rating in ("star", "pass", "fail"):
-                    d_grp["ratings"][rating] += 1
+            is_base = var.get("role") == "baseline" and resolved["actualDiffKey"] == "baseline"
+            gkey = "__baseline__" if is_base else ("__noop__" if resolved["isNoOp"] else resolved["actualDiffKey"])
+            glabel = (
+                format_actual_diff_label(resolved["actualDiff"], is_baseline=True)
+                if is_base
+                else ("无实际变化 (跳过)" if resolved["isNoOp"] else format_actual_diff_label(resolved["actualDiff"], False))
+            )
+            d_grp = diff_rollup.get(gkey)
+            if d_grp is None:
+                d_grp = {
+                    "key": gkey,
+                    "label": glabel,
+                    "isBaseline": is_base,
+                    "totalCount": 0,
+                    "succeededCount": 0,
+                    "ratings": {"star": 0, "pass": 0, "fail": 0},
+                }
+                diff_rollup[gkey] = d_grp
+                diff_sims[gkey] = []
+            if isinstance(cell.get("similarity"), dict):
+                diff_sims[gkey].append(cell["similarity"])
+            d_grp["totalCount"] += 1
+            if st == "succeeded" and (cell.get("resultImage") or {}).get("path"):
+                d_grp["succeededCount"] += 1
+            if rating in ("star", "pass", "fail"):
+                d_grp["ratings"][rating] += 1
 
         for vid, vs in variant_stats.items():
             rated = vs["ratings"]["star"] + vs["ratings"]["pass"] + vs["ratings"]["fail"]
@@ -3420,7 +3556,7 @@ class CompareV2Store:
                 active_job_info = None
 
         return {
-            **_build_experiment_summary(exp),
+            **summary,
             "artistName": artist["name"] if artist else None,
             "brief": exp.get("brief") or None,
             "statusCounts": status_counts,
@@ -3443,14 +3579,16 @@ class CompareV2Store:
         compact: bool = True,
     ) -> dict[str, Any]:
         with self._lock:
-            exp = self._load_experiment_unlocked(exp_id)
+            rows = self._rows(exp_id)
+            exp = (rows.read(offset=offset, limit=limit, compact_list=True)
+                   if rows and limit > 0 else self._load_experiment_unlocked(exp_id))
         cases = exp.get("cases") or []
         variants = exp.get("variants") or []
         cells = exp.get("cells") or {}
 
         start = max(0, int(offset))
         end = len(cases) if limit <= 0 else min(len(cases), start + int(limit))
-        page = cases[start:end]
+        page = cases if "page" in exp else cases[start:end]
 
         items: list[dict[str, Any]] = []
         for case in page:
@@ -3495,7 +3633,7 @@ class CompareV2Store:
 
         return {
             "experimentId": exp_id,
-            "total": len(cases),
+            "total": exp.get("page", {}).get("total", len(cases)),
             "offset": start,
             "limit": limit,
             "compact": compact,
@@ -3740,6 +3878,8 @@ class CompareV2Store:
         cell_keys: list[dict[str, str]] | None = None,
         skip_completed: bool = True,
         only_failed: bool = False,
+        preview_rows: row_store.RowFile | None = None,
+        sample_limit: int | None = None,
     ) -> dict[str, Any]:
         requested_pairs = (
             {(str(item["caseId"]), str(item["variantId"])) for item in cell_keys if item.get("caseId") and item.get("variantId")}
@@ -3768,53 +3908,74 @@ class CompareV2Store:
             for v in variants
         }
 
-        for case in cases:
-            cid = case["id"]
-            row = cells.get(cid) or {}
-            seen_sigs: set[str] = set()
-            for variant in variants:
-                vid = variant["id"]
-                counts["totalCells"] += 1
-                cell = row.get(vid) or {"status": "idle"}
-                resolved = resolve_cell_effective(case, variant, cell.get("cellOverride"))
-                is_dup = resolved["effectiveSignature"] in seen_sigs
-                if not is_dup:
-                    seen_sigs.add(resolved["effectiveSignature"])
+        def resolve_records():
+            for case in cases:
+                cid = case["id"]
+                row = cells.get(cid) or {}
+                seen_sigs: set[str] = set()
+                for variant in variants:
+                    vid = variant["id"]
+                    cell = row.get(vid) or {"status": "idle"}
+                    resolved = resolve_cell_effective(case, variant, cell.get("cellOverride"))
+                    is_dup = resolved["effectiveSignature"] in seen_sigs
+                    if not is_dup:
+                        seen_sigs.add(resolved["effectiveSignature"])
 
-                if resolved["isNoOp"]:
-                    counts["noopCount"] += 1
-                    by_variant[vid]["skippedNoOp"] += 1
-                    continue
-                if is_dup:
-                    counts["duplicateEffectiveCount"] += 1
-                    by_variant[vid]["skippedDup"] += 1
-                    continue
+                    done = cell.get("status") == "succeeded" and bool((cell.get("resultImage") or {}).get("path"))
+                    entry = dict(case=case, variant=variant, cell=cell, resolved=resolved)
+                    yield cid, vid, resolved["isNoOp"], is_dup, done, cell.get("status") == "failed", entry
 
-                pair = (cid, vid)
-                if requested_pairs is not None and pair not in requested_pairs:
-                    counts["filteredOutCount"] += 1
-                    continue
-                if case_filter is not None and cid not in case_filter:
-                    counts["filteredOutCount"] += 1
-                    continue
-                if variant_filter is not None and vid not in variant_filter:
-                    counts["filteredOutCount"] += 1
-                    continue
+        samples = []
+        records = preview_rows.plan_records() if preview_rows else resolve_records()
+        for cid, vid, noop, is_dup, is_done, failed, entry in records:
+            counts["totalCells"] += 1
+            if noop:
+                counts["noopCount"] += 1
+                by_variant[vid]["skippedNoOp"] += 1
+                continue
+            if is_dup:
+                counts["duplicateEffectiveCount"] += 1
+                by_variant[vid]["skippedDup"] += 1
+                continue
 
-                is_done = cell.get("status") == "succeeded" and bool(cell.get("resultImage"))
-                if cell.get("status") == "failed":
-                    counts["failedCount"] += 1
-                if only_failed and cell.get("status") != "failed":
-                    counts["filteredOutCount"] += 1
-                    continue
-                if skip_completed and is_done and not only_failed:
-                    counts["alreadyDoneCount"] += 1
-                    by_variant[vid]["alreadyDone"] += 1
-                    continue
+            pair = (cid, vid)
+            if requested_pairs is not None and pair not in requested_pairs:
+                counts["filteredOutCount"] += 1
+                continue
+            if case_filter is not None and cid not in case_filter:
+                counts["filteredOutCount"] += 1
+                continue
+            if variant_filter is not None and vid not in variant_filter:
+                counts["filteredOutCount"] += 1
+                continue
 
-                counts["runnableCount"] += 1
-                by_variant[vid]["runnable"] += 1
-                runnable.append({"case": case, "variant": variant, "cell": cell, "resolved": resolved})
+            if failed:
+                counts["failedCount"] += 1
+            if only_failed and not failed:
+                counts["filteredOutCount"] += 1
+                continue
+            if skip_completed and is_done and not only_failed:
+                counts["alreadyDoneCount"] += 1
+                by_variant[vid]["alreadyDone"] += 1
+                continue
+
+            counts["runnableCount"] += 1
+            by_variant[vid]["runnable"] += 1
+            if sample_limit is not None and counts["runnableCount"] > sample_limit:
+                continue
+            if preview_rows:
+                samples.append((cid, vid))
+            else:
+                runnable.append(entry)
+
+        if samples:
+            subset = preview_rows.read(ids={cid for cid, _ in samples})
+            sources = {c["id"]: c for c in subset["cases"]}
+            specs = {v["id"]: v for v in variants}
+            for cid, vid in samples:
+                cell = subset["cells"][cid][vid]
+                resolved = resolve_cell_effective(sources[cid], specs[vid], cell.get("cellOverride"))
+                runnable.append(dict(case=sources[cid], variant=specs[vid], cell=cell, resolved=resolved))
 
         return {
             **counts,
@@ -3834,18 +3995,22 @@ class CompareV2Store:
         sample_limit: int = 6,
         full_samples: bool = False,
     ) -> dict[str, Any]:
-        with self._lock:
-            exp = self._load_experiment_unlocked(exp_id)
-        planned = self._plan_run_cells(
-            exp,
-            case_ids=case_ids,
-            variant_ids=variant_ids,
-            cell_keys=cell_keys,
-            skip_completed=skip_completed,
-            only_failed=only_failed,
-        )
-        samples: list[dict[str, Any]] = []
         limit = max(0, int(sample_limit))
+        with self._lock:
+            rows = self._rows(exp_id)
+            if rows:
+                with rows.connection() as db:
+                    exp, summary = rows.meta(db)
+                count = summary["caseCount"]
+            else:
+                exp = self._load_experiment_unlocked(exp_id)
+                count = len(exp.get("cases") or [])
+            planned = self._plan_run_cells(
+                exp, case_ids=case_ids, variant_ids=variant_ids, cell_keys=cell_keys,
+                skip_completed=skip_completed, only_failed=only_failed,
+                preview_rows=rows, sample_limit=limit,
+            )
+        samples: list[dict[str, Any]] = []
         for entry in planned["runnable"][:limit]:
             res = entry["resolved"]
             eff_p = res["effectivePrompt"]
@@ -3864,7 +4029,7 @@ class CompareV2Store:
         return {
             "experimentId": exp_id,
             "experimentName": exp.get("name"),
-            "caseCount": len(exp.get("cases") or []),
+            "caseCount": count,
             "variantCount": len(exp.get("variants") or []),
             "totalCells": planned["totalCells"],
             "runnableCount": planned["runnableCount"],
@@ -3876,6 +4041,36 @@ class CompareV2Store:
             "byVariant": planned["byVariant"],
             "samples": samples,
         }
+
+    def _change_job_rows(self, exp_id, ids, change):
+        rows = self._rows(exp_id)
+        if rows:
+            self._index_summary(rows.update_rows(ids, change))
+        else:
+            exp = self._load_experiment_unlocked(exp_id)
+            for cid in dict.fromkeys(ids):
+                change(exp, cid)
+            self._save_experiment_unlocked(exp)
+
+    def _active_job(self, exp_id, value, *, expected=None):
+        rows = self._rows(exp_id)
+        if rows:
+            with rows.connection() as db:
+                exp, _ = rows.meta(db)
+            if expected is None or exp.get("activeJobId") == expected:
+                self._index_summary(rows.update_header(dict(activeJobId=value)))
+        else:
+            exp = self._load_experiment_unlocked(exp_id)
+            if expected is None or exp.get("activeJobId") == expected:
+                exp["activeJobId"] = value
+                self._save_experiment_unlocked(exp)
+
+    def _load_run_selection(self, exp_id, case_ids, cell_keys, skip_completed):
+        rows = self._rows(exp_id)
+        if not rows:
+            return self._load_experiment_unlocked(exp_id)
+        ids = case_ids or ([k["caseId"] for k in cell_keys if k.get("caseId")] if cell_keys else None)
+        return rows.read(ids=ids, pending=skip_completed and not ids)
 
     def start_experiment_run(
         self,
@@ -3893,7 +4088,7 @@ class CompareV2Store:
         frame_interval_jitter: float = 0.0,
     ) -> dict[str, Any]:
         with self._lock:
-            exp = self._load_experiment_unlocked(exp_id)
+            exp = self._load_run_selection(exp_id, case_ids, cell_keys, skip_completed)
             index = self._load_index_unlocked()
             artist = next((a for a in index["artists"] if a["id"] == exp["artistId"]), None)
             artist_slug = _safe_slug(artist["name"] if artist else exp["artistId"])
@@ -3935,16 +4130,19 @@ class CompareV2Store:
         if not items:
             raise ValueError("没有需要运行的待生成单元格（可能已全部完成或被自动跳过重复/无差异项）")
 
-        # Mark queued cells in experiment JSON
+        queued = {}
+        for item in items:
+            queued.setdefault(item["caseId"], []).append(item["variantId"])
+
+        def mark_queued(exp, cid):
+            row = exp.setdefault("cells", {}).setdefault(cid, {})
+            for vid in queued[cid]:
+                cell = row.setdefault(vid, {})
+                cell["status"] = "queued"
+                cell.pop("error", None)
+
         with self._lock:
-            latest_exp = self._load_experiment_unlocked(exp_id)
-            c_map = latest_exp.setdefault("cells", {})
-            for item in items:
-                c_row = c_map.setdefault(item["caseId"], {})
-                c_cell = c_row.setdefault(item["variantId"], {"status": "idle"})
-                c_cell["status"] = "queued"
-                c_cell.pop("error", None)
-            self._save_experiment_unlocked(latest_exp)
+            self._change_job_rows(exp_id, queued, mark_queued)
 
         batch_request = {
             "experimentId": exp_id,
@@ -3959,9 +4157,7 @@ class CompareV2Store:
 
         job = manager.submit(COMPARE_BATCH_JOB, worker, request=batch_request)
         with self._lock:
-            latest_exp = self._load_experiment_unlocked(exp_id)
-            latest_exp["activeJobId"] = job.id
-            self._save_experiment_unlocked(latest_exp)
+            self._active_job(exp_id, job.id)
         return job.to_dict()
 
     def resume_experiment_run(
@@ -3980,9 +4176,7 @@ class CompareV2Store:
         if exp_id:
             with self._lock:
                 if self._experiment_path(exp_id).is_file():
-                    exp = self._load_experiment_unlocked(exp_id)
-                    exp["activeJobId"] = job_id
-                    self._save_experiment_unlocked(exp)
+                    self._active_job(exp_id, job_id)
 
         def worker(ctx: JobContext) -> dict[str, Any]:
             return self._execute_batch_job(api, batch_request, ctx, previous=previous)
@@ -4126,10 +4320,7 @@ class CompareV2Store:
         finally:
             with self._lock:
                 if self._experiment_path(exp_id).is_file():
-                    exp = self._load_experiment_unlocked(exp_id)
-                    if exp.get("activeJobId") == ctx.job_id:
-                        exp["activeJobId"] = None
-                        self._save_experiment_unlocked(exp)
+                    self._active_job(exp_id, None, expected=ctx.job_id)
 
         final = snapshot()
         if aborted_reason is not None and not final["counts"]["succeeded"]:
@@ -4194,11 +4385,8 @@ class CompareV2Store:
         result_image: dict[str, Any] | None = None,
         error: str | None = None,
     ) -> None:
-        with self._lock:
-            if not self._experiment_path(exp_id).is_file():
-                return
-            exp = self._load_experiment_unlocked(exp_id)
-            row = exp.setdefault("cells", {}).setdefault(case_id, {})
+        def change(exp, cid):
+            row = exp.setdefault("cells", {}).setdefault(cid, {})
             cell = row.setdefault(variant_id, {"status": status})
             cell["status"] = status
             if result_image is not None:
@@ -4215,19 +4403,22 @@ class CompareV2Store:
                     for other_vid in list(row.keys()):
                         if other_vid != variant_id:
                             _compute_cell_similarity_unlocked(exp, case_id, other_vid, force=True)
-            self._save_experiment_unlocked(exp)
+        with self._lock:
+            if self._experiment_path(exp_id).is_file():
+                self._change_job_rows(exp_id, [case_id], change)
 
     def _mark_remaining_cells_idle(self, exp_id: str, remaining_items: list[dict[str, Any]]) -> None:
-        with self._lock:
-            if not self._experiment_path(exp_id).is_file():
-                return
-            exp = self._load_experiment_unlocked(exp_id)
-            cells = exp.setdefault("cells", {})
-            for item in remaining_items:
-                row = cells.get(item["caseId"])
-                if not isinstance(row, dict):
-                    continue
-                cell = row.get(item["variantId"])
-                if isinstance(cell, dict) and cell.get("status") in ("queued", "running"):
+        targets = {}
+        for item in remaining_items:
+            targets.setdefault(item["caseId"], []).append(item["variantId"])
+
+        def reset(exp, cid):
+            row = exp.get("cells", {}).get(cid, {})
+            for vid in targets[cid]:
+                cell = row.get(vid)
+                if cell and cell.get("status") in ("queued", "running"):
                     cell["status"] = "idle"
-            self._save_experiment_unlocked(exp)
+
+        with self._lock:
+            if self._experiment_path(exp_id).is_file():
+                self._change_job_rows(exp_id, targets, reset)

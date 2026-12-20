@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>历史对比 · 四阶段复核</title>
+<style>
+__STYLE__
+:root{--paper:#f3f6f6}
+.grid{display:grid;grid-template-columns:1.15fr 1fr;gap:12px}
+.box+.box{margin:0}
+.small{font-size:12px;font-weight:500}
+.bar{margin-bottom:9px}
+.meter{display:flex;height:9px;border-radius:7px;overflow:hidden;margin:11px 0}
+.meter span{background:#10776b}.meter span+span{background:#d98b6f}.meter span+span+span{background:#e7c06c}
+.hint{color:#50626c;font-size:13px;margin:.65em 0}
+.detail a,.links a{margin-right:10px}
+.chips{display:flex;gap:6px;flex-wrap:wrap;margin:9px 0}
+.chips a{background:#fff;border:1px solid var(--line);border-radius:6px;padding:3px 9px}
+.chips a.chosen{background:var(--soft);border-color:#70afa4}
+.em{color:var(--teal);font-weight:650}
+#note{font-size:13px;color:var(--dim)}
+#results{min-height:230px}
+details.item>summary{overflow-wrap:anywhere}
+#links{margin-bottom:12px}
+details .detail summary{padding:6px 0}
+@media(max-width:920px){.grid{grid-template-columns:1fr}}
+</style>
+<main>
+<header class="header">
+<div><div class="over">COMPARE STUDIO　/　历史批次</div><h1>四阶段离线复核</h1></div>
+<nav><span class="tag hold">未导入 Web</span><a href="archive.html">复核前总表 ↗</a><a href="sparse.html">少样本原记录 ↗</a></nav>
+</header>
+<div id="cards" class="cards"></div>
+<div class="grid">
+<section class="box"><div class="bar"><h2>原待核批次的去向</h2><span class="dim">点击数量看明细</span></div>
+<div id="matrix" class="scroll"></div><div class="meter" id="meter"></div><p class="hint" id="coverage"></p></section>
+<section class="box"><div class="bar"><h2>实验合并与配方检查</h2><span class="tag ok">离线校验</span></div><div id="audit"></div></section>
+</div>
+<p id="links" class="links"><a href="final_ready.json">主实验清单</a><a href="final_recipes.json">全部保留配方</a><a href="final_batches.jsonl">历史批次索引</a><a href="final_pending.json">未纳入批次</a><a href="final_discarded.json">废弃依据</a><a href="final.json">复核数据</a></p>
+<div class="tabs" id="tabs"></div>
+<div class="filters"><input id="search" type="search" placeholder="搜实验编号、画风、词差、任务、seed 或批次编号" aria-label="搜索"><select id="filter" aria-label="筛选"></select><button id="clear">清空</button></div>
+<div id="chips" class="chips"></div><p id="note"></p>
+<div class="pages"><div id="caption" class="dim"></div><div class="line"><button id="prev">上一页</button><span id="page"></span><button id="next">下一页</button></div></div>
+<div id="results"></div>
+</main>
+<script id="data" type="application/json">__DATA__</script>
+<script>
+'use strict';
+const D=JSON.parse(document.getElementById("data").textContent),S=D.summary,T=D.review,B=D.original;
+const $=x=>document.getElementById(x),num=x=>x.toLocaleString("zh-CN"),
+esc=x=>String(x??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])),
+a=(h,s)=>'<a href="'+esc(h)+'">'+esc(s)+'</a>',tag=(s,c='')=>'<span class="tag '+c+'">'+esc(s)+'</span>';
+const prefix={q:'画质词专项',r:'其他待核',s:'早期稳定实验'},modeTitle={main:'主实验',small:'少样本',merged:'已合并',separate:'保留分组',joined:'本轮归回',dropped:'本轮废弃',held:'暂留 / 跳过'},statuses={joined:'归回',dropped:'废弃',held:'暂留'};
+const G=new Map(D.groups.map(g=>[g.id,g])),C=new Map(D.cases.map(c=>[c.ref,c])),M=new Map(D.merges.map(r=>[r.id,r]));
+const canonical=k=>D.aliases[D.aliases[k]]||D.aliases[k]||k,group=k=>G.get(canonical(k)),groupLink=k=>a('#e'+canonical(k),canonical(k).slice(0,8)),old=k=>a('archive.html#e'+k,k.slice(0,8)+' ↗');
+const source=i=>i.startsWith('q')?'quality.html#r'+i.slice(1):i.startsWith('r')?'archive.html#'+i:'curated.html#'+i.slice(1).split('.')[0];
+const label=g=>g.ready?'主实验':'少样本';
+const card=(title,count,sub,c='')=>'<section class="card '+c+'"><small>'+title+'</small><strong>'+num(count)+'</strong><small>'+sub+'</small></section>';
+$('cards').innerHTML=card('主实验 · 组',S.ready,num(S.readyBatches)+' 批已通过','primary')+card('少样本 · 组',S.small,num(S.smallBatches)+' 批独立保留')+card('本轮确认归回 · 批',S.joined,'另标记废弃 '+num(S.dropped)+' 批')+card('暂留与跳过 · 批',S.pending,'未写入候选清单');
+const matrix=(id,name,x)=>'<tr><td>'+name+'</td><td>'+num(x.total)+'</td>'+Object.keys(statuses).map(k=>'<td>'+a('#'+k+(id?'/'+id:''),num(x[k]))+'</td>').join('')+'</tr>';
+$('matrix').innerHTML='<table><thead><tr><th>来源</th><th>复核</th><th>归回</th><th>废弃</th><th>暂留</th></tr></thead><tbody>'+Object.keys(prefix).map(p=>matrix(p,prefix[p],D.phases[p])).join('')+matrix('','合计',{total:B.pending,joined:S.joined,dropped:S.dropped,held:S.pending})+'</tbody></table>';
+$('meter').innerHTML=[S.joined,S.dropped,S.pending].map(n=>'<span style="width:'+100*n/B.pending+'%"></span>').join('');
+$('coverage').textContent='历史共 '+num(S.total)+' 批。累计保留 '+num(S.kept)+' 批，标记废弃 '+num(S.discarded)+' 批，暂留 '+num(S.pending)+' 批。所有原图均保留。';
+const countMerged=t=>D.merges.filter(x=>x.tier===t).length;
+$('audit').innerHTML='<p>检查 '+num(T.small.groups)+' 个少样本组，'+a('#merged/small',countMerged('small')+' 组合并')+'。其中重点复核 '+T.small.large+' 组，合并 '+T.small.mergedLarge+' 组。</p><p>'+B.ready+' 个主实验加上 '+a('#main/promoted',D.promoted.length+' 个达标组')+'，再'+a('#merged/main','合并 '+countMerged('main')+' 组')+'，保留 <b>'+S.ready+' 组</b>。</p><p>主实验共 <b>'+num(S.readyColumns)+'</b> 个图位通过请求校验，'+num(S.readyHistorical)+' 批沿用已有的历史词修正。</p><p class="hint">按同画风、同模型和实际词差筛选，只有一份配方能逐批还原时才整组合并。归回样本不计入 30 个独立正常 seed 的门槛。仅构造和校验请求，未生图。</p>';
+let mode='main',page=0,reason='',focus='',visible=[],data=[],timer=null;
+const size=20;
+const cases=Object.entries(statuses).reduce((x,[k,v])=>(x[k]=D.cases.filter(r=>r.state===v),x),{});
+const lists={main:D.groups.filter(g=>g.ready),small:D.groups.filter(g=>!g.ready),merged:D.merges,
+ separate:[...D.conflicts.map(x=>({...x,reason:'部分组可以互相还原，缺少覆盖全部成员的配方'})),...D.identical],...cases};
+const modeInfo={main:'原稳定实验沿用已有资格，其他主实验至少有 30 个独立正常 seed。展开查看变体、归回记录及历史修正。',small:'这部分单独保留，不在主实验清单中。少样本之间只接受相同列对应关系下的整组直接还原。',merged:'支持原图列换序，列号按去重后的相对位置计。先查少样本，再用加入本轮新批次的主实验复核。',separate:'以下情况保留各自归属。相同的变体指令可能从不同的原始条件出发。',joined:'每批都有单独的历史对照，归回只采用能直接还原完整请求的配方。',dropped:'只列本轮新增的废弃标记。样本充足的实验不重复纳入冗余记录，无法证实的异常留在暂留页。',held:'未能确认归属、缺图、无有效变化或同组未全部通过的批次都留在这里。点击原因进一步筛选。'};
+function title(x){
+ if(mode in statuses)return esc(x.reason);
+ if(mode==='separate')return esc(x.reason)+' · '+x.groups.map(k=>esc(k.slice(0,8))).join(' / ');
+ return esc(x.title||x.id.slice(0,8))
+}
+function summary(x){
+ if(mode in statuses)return tag(x.ref)+tag(prefix[x.ref[0]])+' <span class="dim">'+esc(x.task)+'　seed '+esc(x.seed)+'</span>';
+ if(mode==='separate')return tag(x.groups.length+' 组')+' '+esc(group(x.groups[0])?.artist);
+ if(mode==='merged')return tag(x.tier==='main'?'主实验':'少样本')+' '+tag(num(x.count)+' 批')+' '+esc(x.artist)+'　'+esc(x.id.slice(0,8))+' → '+esc(x.target.slice(0,8));
+ return tag(num(x.count)+' 批','ok')+' '+tag(num(x.seeds)+' 正常 seed')+' '+tag(x.types.join(' · '))+' '+esc(x.artist)+'　<span class="dim">'+x.id.slice(0,8)+'</span> '+(x.promoted?tag('新增主实验','ok'):'')+(x.merged.length?tag('并入 '+x.merged.length+' 组','ok'):'')+(x.corrections?tag('历史修正 '+x.corrections,'hold'):'')
+}
+function internal(i){return a('#'+i,i)}
+function caseDetail(x){
+ let h='<p>原记录　'+a(x.link,x.ref+' ↗')+'</p>';
+ if(x.destination)h+='<p>归回　'+groupLink(x.destination)+' '+esc(group(x.destination).title)+'</p>';
+ if(x.slot!==undefined)h+='<p>'+esc(x.slot)+' 号缺画风，同批其余列和两批独立对照均一致。</p>';
+ if(x.targets)h+=x.targets.map((k,i)=>'<div class="row">原实验 '+old(k)+'　独立对照 '+(x.proofs[i]||[]).map(u=>a(source(u),u.length>16?u.slice(0,9)+'…'+u.slice(-4):u)).join(' ')+'</div>').join('');
+ if(x.urls)h+='<p>'+x.urls.map((u,j)=>/^file:\/\//i.test(u)?a(u,j+' 号原图 ↗'):'').join(' ')+'</p>';
+ return h
+}
+function rowsOf(g){
+ const controls=g.joined;
+ if(!controls.length)return '';
+ return '<details><summary>本轮归回 '+num(controls.length)+' 批</summary><div class="joined" data-k="'+g.id+'"></div></details>'
+}
+function loadRefs(el){
+ const g=G.get(el.dataset.k),start=Number(el.dataset.start||0);
+ const refs=g.joined.slice(start,start+24);
+ el.innerHTML=refs.map(i=>'<div class="row">'+internal(i)+'　seed '+esc(C.get(i).seed)+'　'+esc(C.get(i).reason)+'</div>').join('')+
+ '<div class="line">'+(start?'<button class="mini" data-pos="'+(start-24)+'">上一页</button>':'')+'<span class="dim">'+(start+1)+'–'+(start+refs.length)+' / '+g.joined.length+'</span>'+(start+24<g.joined.length?'<button class="mini" data-pos="'+(start+24)+'">下一页</button>':'')+'</div>';
+}
+function detail(x){
+ if(mode in statuses)return caseDetail(x);
+ if(mode==='merged')return '<p>原组 '+old(x.id)+'　保留实验 '+groupLink(x.target)+'</p><p>目标配方对应的历史列顺序为 '+x.order.join('、')+'。这 '+num(x.count)+' 批逐行核对通过，无需新增历史修正。</p>';
+ if(mode==='separate')return x.groups.map(k=>{
+  const b=x.bases?.[k];
+  const example=b?'<p class="hint">样例 seed '+esc(b.seed)+'　起始强度 '+esc(b.strengths.join(' / '))+'　素材 '+esc(b.assets.map(h=>String(h).slice(0,10)).join(' / '))+(b.extraction.length?'　提取量 '+esc(b.extraction.join(' / ')):'')+'</p>':'';
+  return '<div class="row">'+groupLink(k)+'　'+esc(group(k).title)+'　'+old(k)+example+'</div>'
+ }).join('');
+ let h='<p>'+esc(x.model)+'　从 '+esc(x.plan[x.source].id)+' 号出发　原组 '+old(x.id)+'</p><p>'+Object.entries(x.sources).map(([k,n])=>prefix[k]+' '+num(n)+' 批').join('　')+'</p>';
+ h+='<p>无需历史词修正 '+num(x.count-x.corrections)+' 批　沿用历史词修正 '+num(x.corrections)+' 批　补全单列画风 '+num(x.inferred)+' 批</p>';
+ for(const c of x.columns)h+='<div class="col"><strong>'+esc(c[0])+' 号</strong>　'+esc(c[1])+'</div>';
+ if(x.merged.length)h+='<p>并入的原组　'+x.merged.map(old).join(' ')+'</p>';
+ return h+rowsOf(x)+'<details><summary>查看完整变体配方</summary><pre>'+esc(JSON.stringify(x.plan,null,2))+'</pre></details>'
+}
+function draw(){
+ const max=Math.max(1,Math.ceil(visible.length/size));page=Math.min(max-1,Math.max(page,0));
+ $('prev').disabled=page===0;$('next').disabled=page===max-1;$('page').textContent=(page+1)+' / '+max;
+ const isCase=mode in statuses;
+ $('caption').textContent=modeTitle[mode]+'　'+num(visible.length)+(isCase?' 批':mode==='separate'?' 项':' 组　'+num(visible.reduce((s,x)=>s+x.count,0))+' 批');
+ const pageRows=visible.slice(page*size,(page+1)*size);
+ $('results').innerHTML=pageRows.map((x,i)=>'<details class="item"><summary><div>'+summary(x)+'</div><span class="title">'+title(x)+'</span></summary><div class="detail"></div></details>').join('')||'<section class="box">没有符合条件的记录。</section>';
+ $('results').querySelectorAll('details.item').forEach((el,j)=>{
+  function fill(){if(!el.open||el.dataset.done)return;el.dataset.done="1";const box=el.querySelector('.detail');box.innerHTML=detail(pageRows[j]);box.querySelectorAll('.joined').forEach(loadRefs)}
+  el.ontoggle=fill;if(focus){el.open=true;fill()}
+ });
+}
+function apply(){
+ const v=$('filter').value,query=$('search').value.trim().toLowerCase();
+ let list=data;
+ if(focus)list=list.filter(x=>(x.id||x.ref)===focus);
+ if(v)list=list.filter(x=>{
+  if(mode in statuses)return x.ref[0]===v;
+  if(mode==='merged')return x.tier===v;
+  if(mode==='separate')return x.groups.some(k=>group(k).ready===(v==='main'));
+  if(v==='promoted')return x.promoted;if(v==='merged')return x.merged.length;if(v==='corrections')return x.corrections;if(v==='inferred')return x.inferred;
+  return x.types.includes(v)
+ });
+ if(query)list=list.filter(x=>{
+  const fields=[x.ref,x.seed,x.task,x.reason,x.title,x.artist,x.id,x.target,x.destination,x.model,x.columns,x.groups,x.targets,x.merged,x.joined];
+  return fields.join(' ').toLowerCase().includes(query)
+ });
+ $('chips').innerHTML='';
+ if(mode in statuses && !focus){
+  const counts=new Map();for(const x of list)counts.set(x.reason,(counts.get(x.reason)||0)+1);
+  $('chips').innerHTML=Array.from(counts).sort((a,b)=>b[1]-a[1]).map(([s,n])=>'<a href="#" class="'+(s===reason?'chosen':'')+'" data-reason="'+esc(s)+'">'+esc(s)+' '+num(n)+'</a>').join('');
+  if(reason)list=list.filter(x=>x.reason===reason);
+ }
+ visible=list;page=0;draw()
+}
+function navigate(){
+ let [k,v]=location.hash.slice(1).split('/');reason='';focus='';$('search').value='';
+ if(k.startsWith('e')&&group(k.slice(1))){focus=canonical(k.slice(1));mode=G.get(focus).ready?'main':'small'}
+ else if(C.has(k)){focus=k;mode=Object.keys(statuses).find(s=>statuses[s]===C.get(k).state)}
+ else mode=Object.hasOwn(lists,k)?k:'main';
+ $('search').placeholder=mode in statuses?'搜批次编号、seed、任务、复核原因或实验编号':'搜实验编号、画风或词差';
+ data=lists[mode];$('tabs').innerHTML=Object.keys(modeTitle).map(s=>'<a class="'+(mode===s?'sel':'')+'" href="#'+s+'">'+modeTitle[s]+' '+num(lists[s].length)+'</a>').join('');
+ const opts=mode in statuses?prefix:mode==='merged'||mode==='separate'?{main:'主实验',small:'少样本'}:{...(mode==='main'?{promoted:'新增主实验'}:{}),merged:'有其他组并入',corrections:'有历史词修正',inferred:'有画风补全',...Object.fromEntries([...new Set(data.flatMap(x=>x.types))].map(t=>[t,t]))};
+ $('filter').innerHTML='<option value="">全部</option>'+Object.entries(opts).map(([val,s])=>'<option value="'+esc(val)+'">'+esc(s)+'</option>').join('');
+ if(v&&Object.hasOwn(opts,v))$('filter').value=v;
+ $('note').textContent=focus?'正在查看指定记录。清空筛选可返回完整列表。':modeInfo[mode];
+ apply();if(location.hash)$('tabs').scrollIntoView({block:'start'})
+}
+$('results').onclick=e=>{const b=e.target.closest('button[data-pos]');if(b){const list=b.closest('.joined');list.dataset.start=b.dataset.pos;loadRefs(list);list.scrollIntoView({block:'start'})}};
+$('search').oninput=()=>{clearTimeout(timer);timer=setTimeout(()=>{focus='';reason='';apply()},180)};
+$('filter').onchange=()=>{focus='';reason='';apply()};
+$('chips').onclick=e=>{const el=e.target.closest('[data-reason]');if(el){e.preventDefault();reason=reason===el.dataset.reason?'':el.dataset.reason;apply()}};
+$('prev').onclick=()=>{page--;draw()};$('next').onclick=()=>{page++;draw()};
+$('clear').onclick=()=>{if(location.hash==='#'+mode)navigate();else location.hash=mode};
+$('tabs').onclick=e=>{if(e.target.getAttribute('href')===location.hash)navigate()};
+window.addEventListener('hashchange',navigate);navigate();
+</script>
+</html>

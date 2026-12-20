@@ -223,7 +223,23 @@ export type CellResult = {
   isNoOp?: boolean;
 };
 
+export type ExperimentPageRequest = { offset: number; limit: number; query: string };
+export type ExperimentPage = ExperimentPageRequest & {
+  ids: string[];
+  total: number;
+  caseCount: number;
+  pendingCount: number;
+  columns?: Record<string, {
+    succeeded: number; runnable: number; star: number; passCount: number; fail: number;
+    avgSimBase: number | null; avgSimSrc: number | null;
+  }>;
+};
+
 export type CompareExperiment = {
+  storage?: "sqlite";
+  layoutRevision?: string;
+  page?: ExperimentPage;
+  removedCaseIds?: string[];
   schema: string;
   id: string;
   artistId: string;

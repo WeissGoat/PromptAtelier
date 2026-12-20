@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>历史对比 · 同类型实验抽样复核</title>
+<style>
+*{box-sizing:border-box}body{background:#f2f5f7;color:#173452;margin:0;font:14px/1.65 system-ui,"Microsoft Yahei",sans-serif}
+main{max-width:1220px;margin:auto;padding:24px 16px 70px}h1{font-size:26px;margin:8px 0}h2{font-size:17px;margin:8px 0}
+a{color:#126089;text-decoration:none}a:hover{text-decoration:underline}p{margin:7px 0}
+header,.card,article,nav{background:white;border:1px solid #d8e1e7;border-radius:11px;margin-bottom:10px;padding:14px 18px}
+.line,nav,.stats{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.line{justify-content:space-between}
+.stats{margin:12px 0;align-items:stretch}.metric{flex:1;min-width:120px;padding:10px 14px;border-radius:8px;background:#f2f6fa}
+.metric b{display:block;font-size:23px;color:#113659}.ok{background:#def4ef;color:#09695d}.drop{background:#fff0df;color:#994711}
+.muted,small{color:#52697f}.pill{border-radius:6px;padding:3px 8px;display:inline-block;line-height:1.6;font-size:13px;font-weight:600}
+.info{background:#e9f1fa;color:#234b80}.plain{background:#eff2f5;color:#4e6376}
+input,button,select{font:inherit;padding:5px 9px;border:1px solid #cbd8e2;background:#fff;color:inherit;border-radius:6px;max-width:100%}
+button,select,summary{cursor:pointer}input{flex:1;min-width:175px}button:hover,button.active{background:#125b78;border-color:#125b78;color:white}
+nav{position:sticky;top:4px;z-index:2;background:#fbfdff;box-shadow:0 4px 10px #1734520a;padding:10px}
+article{padding:0;overflow-wrap:anywhere;scroll-margin-top:122px}summary{padding:11px 16px}summary:hover,details[open]>summary{background:#f6fafb}
+.body{padding:2px 16px 13px}.sample{border-top:1px solid #e1eaf1;padding:10px 0;scroll-margin-top:125px}
+.sample:target{background:#fffae9}.hint{border-left:3px solid #5b9da9;padding:6px 12px;background:#f2f8f8}
+pre{font:12px/1.6 Consolas,monospace;background:#f5f7fa;white-space:pre-wrap;padding:12px;max-height:340px;overflow:auto}
+#tabs{margin:14px 0}#status{font-size:13px;font-weight:600}#legend{font-size:13px}
+@media(max-width:740px){main{padding:10px}nav{position:static}header{padding:12px}article{scroll-margin-top:10px}h1{font-size:21px}}
+</style></head>
+<body><main>
+<header>
+<div class="line"><b>COMPARE STUDIO　/　历史对比 · 独立复核</b>
+<div><a href="curated.html">已保留的实验 ↗</a>　<a href="type_discarded.json">废弃明细 JSON</a>　<a href="type_review.json">全部数据</a></div></div>
+<h1>对比类型相同，为什么词差不同？</h1>
+<div class="stats" id="stats"></div>
+<div id="fullScan"></div><div id="legend"></div><p id="outcomes" class="hint"></p>
+<details><summary>查看判断依据</summary>
+<p>原分组取自同一任务、并行编号和图号组合。复用历史抽样位置，跳过生成条件完全重复的列。只比较画风、模型和变体数量相符的实验。先核对参数与 Vibe 变化，再尝试完整列映射，逐列核对 Studio 生成请求。只比较数据，不提交生图。</p>
+<p>一组样本要归到同一旧实验，所有批次必须共用同一个实验和列顺序。旧实验数量按不同 seed 统计，排除后合并的批次和历史单元格修正。未匹配或有多种解释的样本继续保留。废弃仅作用于这轮已抽到的批次，原图和已选实验不变。</p>
+<p>每组列出一个主要观察结果，可能同时存在多种变化。旧版长度处理依据 ThreeState 34285dc 的 tags_machine.py 和 nai.py。在同列观察到完整词段后，尝试在 absurdres 与 dramatic lighting on characters 之间补回七个词并计算 CLIP 长度。去重后仍达到 225 时再按旧规则删词。仅用来解释现象，不参与合并或废弃。</p>
+<p id="quality"></p>
+</details></header>
+<div id="tabs" class="line"><div><button id="byGroup">按原分组</button> <button id="byPool">跨任务共用配方</button></div><div id="status"></div></div>
+<nav><input id="q" type="search" placeholder="搜索任务、画风、实验、seed 或提示词">
+<select id="state"></select><select id="reason"></select><select id="kind"></select>
+<button id="reset">重置</button><button id="close">全部折叠</button></nav>
+<div id="intro" class="card"></div><div id="list"></div>
+</main><script type="application/json" id="data">__DATA__</script><script>
+const $=id=>document.getElementById(id),d=JSON.parse($('data').textContent),s=d.summary,G=d.groups,C=d.candidates,P=d.cross;
+const num=n=>n.toLocaleString('zh-CN'),esc=x=>String(x).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
+const pill=(x,c='plain')=>'<span class="pill '+c+'">'+esc(x)+'</span>';
+const recipe=f=>'<details><summary>查看配方</summary><pre>'+esc(JSON.stringify(f,null,2))+'</pre></details>';
+const old=k=>'<a href="curated.html#'+k+'" target="_blank" rel="noopener">'+k.slice(0,8)+' · '+esc(C[k].title)+' ↗</a>　'+num(C[k].seeds)+' 个有效 seed';
+const metric=(n,x,c='')=>'<div class="metric '+c+'"><b>'+num(n)+'</b>'+x+'</div>';
+const observations=G.flatMap(g=>g.quality);
+$('stats').innerHTML=metric(s.groups,'原分组')+metric(s.batches,'范围内全部批次')+metric(s.samples,'已抽查批次')+metric(s.discarded,'已标记废弃的样本','drop')+metric(s.cross,'跨任务试配方','ok');
+$('legend').innerHTML='已保留 '+Object.keys(C).length+' 个实验。原实验至少有 <b>'+d.scope.minimum+' 个有效 seed</b>，且样本能唯一归属，才标记废弃。本轮涉及 '+s.targets+' 个原实验。未抽查的 '+num(s.batches-s.samples)+' 批尚未判断。';
+if(d.coverage){
+ const f=d.coverage;
+ $('fullScan').innerHTML='<p class="hint"><b>画质词组已全量复核</b>　'+f.groups+' 组 · '+num(f.total)+' 批 · '+num(f.discarded)+' 批标记废弃　<a href="quality.html">查看全量分组和原图 ↗</a></p>';
+ $('legend').textContent='下方保留原始抽样结论。画质词组以全量复核为准，废弃批次有重合，不重复累计。其余 '+(s.groups-f.groups)+' 组仍按抽样展示，尚有 '+num(s.batches-s.samples-f.total+f.sampled)+' 批未检查。';
+ if(d.archive){
+  $('fullScan').innerHTML+='<p class="hint"><b>所有原分组已逐批核对</b>　<a href="archive.html">查看汇总、候选和待核批次 ↗</a></p>';
+  $('legend').textContent='下方是最初的抽样结果。全部 '+s.groups+' 组的 '+num(s.batches)+' 批已经核对，已废弃样本按原批次统计一次。';
+ }
+}
+$('outcomes').textContent='整组样本都能归入同一旧实验的有 '+(s.states['同一旧实验']||0)+' 组，可直接共用一套新配方的有 '+(s.states['可共用新配方']||0)+' 组，另有 '+(s.states['需历史单元格修正']||0)+' 组需逐格修正。只有 '+s.fullDiscard+' 组已逐批核对且全部废弃。';
+$('quality').textContent='七个词包括 8K、Ultra Detail、Best Illustration、Ultra High Resolution、加权 Depth of Field、Realistic Lighting 和 Realistic Shadows。共 '+observations.length+' 个缺词位置，'+observations.filter(o=>o.reproduced).length+' 个能按该流程还原正面词，另有 '+observations.filter(o=>o.spellingOnly).length+' 个仅差下划线与空格。';
+let pool=false,entries=[];
+const badge=g=>pill(g.state,g.common.length===1||g.state==='可共用新配方'?'ok':'info');
+function sample(n,i,fromPool=false){
+ const g=G[n],r=g.rows[i],hits=r.hits.map(h=>'<div>'+old(h.id)+' · 对应原图号 '+h.order.map(j=>r.kept[j]).join(' / ')+(r.target===h.id?'　✓':'')+'</div>').join('');
+ const images=r.images.map((u,j)=>'<a rel="noopener" target="_blank" href="'+esc(u)+'">'+r.kept[j]+' 号原图 ↗</a>').join('　');
+ const compare=fromPool?'<a href="#g'+n+'-'+i+'">查看原分组 · '+esc(g.task)+' / '+esc(g.worker)+'</a>':r.pool?'<a href="#p'+r.pool+'">共用配方 '+r.pool.slice(0,8)+' →</a>':'';
+ const proof=g.quality.filter(o=>o.i===i).map(o=>'<p class="hint">'+o.slot+' 号 · 对照第 '+(g.rows[o.present].index+1)+' 批同列 · '+(o.tokens?'补回后 '+o.tokens+' tokens，'+(o.reproduced?'按旧规则删词可还原正面词':o.spellingOnly?'删词后仅差下划线与空格':'未完整还原'):o.anchor?'无法按相同边界补回整段':'定位词缺失')+'</p>').join('');
+ const text=r.details.map(([slot,types,txt])=>'<div><b>'+r.kept[0]+' → '+slot+' 号</b>　'+esc(txt)+'</div>').join('');
+ return '<div class="sample" id="'+(fromPool?'s':'g')+n+'-'+i+'"><div class="line"><div>'+pill(r.state,r.state==='废弃'?'drop':r.pool?'ok':'plain')+'　<b>第 '+(r.index+1)+' 批</b> · seed '+r.seed+' · '+esc(r.artists.join(' / '))+'　'+esc(r.note||'')+'</div>'+compare+'</div><div class="muted">'+esc(r.path.split('\\').slice(-2).join(' / '))+'　'+images+'</div>'+text+
+ (r.duplicates.length?'<p>已跳过重复列 '+esc(r.duplicates.map(x=>x.join(' = ')).join('，'))+'</p>':'')+proof+hits+'</div>';
+}
+function detail(x,n){
+ if(pool)return '<p>配方从 '+x.plan[x.source].id+' 号出发。'+Object.keys(x.assisted).length+' 批用了历史单元格修正。</p>'+recipe(x.plan)+x.points.map(([k,i])=>sample(k,i,true)).join('');
+ const fits=x.fits.map(f=>'<p>用 '+x.rows[f.indices[0]].kept[f.source]+' 号作底图，'+(f.indices.length-Object.keys(f.failed).length)+' / '+f.indices.length+' 批通过，其中 '+Object.keys(f.assisted).length+' 批用历史修正。</p>'+(f.plan?recipe(f.plan):'')+
+ Object.entries(f.assisted).map(([i,v])=>'第 '+(x.rows[f.indices[i]].index+1)+' 批 · '+esc(v.join('、'))+'　').join('')).join('');
+ const link=d.coverage && x.quality.length?'quality.html#g'+n:d.archive?.groups[n]!=null?'archive.html#g'+d.archive.groups[n]:'';
+ const jump=link?'<p><a href="'+link+'">查看此任务的全量复核和废弃记录 ↗</a></p>':'';
+ const words=jump+(x.words.length?'<details><summary>变化来自底图还是变体？按词查看出现次数</summary>'+x.words.map(w=>'<div>'+pill(w.side+'变化')+'　'+w.slot+' 号'+esc(w.channel)+' · <b>'+esc(w.word)+'</b>　底图 '+w.before.join(' / ')+' 次，变体 '+w.after.join(' / ')+' 次</div>').join('')+'</details>':'');
+ return '<p>'+esc(x.explanation)+'</p>'+(x.terms.length?'<p class="hint">各批增删不一致的词（最多 12 项）　'+esc(x.terms.join('　'))+'</p>':'')+words+x.common.map(([k])=>'<p>'+old(k)+'</p>').join('')+fits+x.rows.map((_,i)=>sample(n,i)).join('');
+}
+function rowText(r){return [r.seed,r.path,r.details.flat(2).join(' '),r.state,r.pool,...r.hits.map(h=>h.id+' '+C[h.id].title)].join(' ')}
+function entry(x,n){
+ const first=pool?G[x.points[0][0]]:x,rows=pool?x.points.map(([k,i])=>G[k].rows[i]):x.rows;
+ const a=document.createElement('article'),desc=document.createElement('details'),summary=document.createElement('summary');
+ a.id=(pool?'p'+x.id:'g'+n);
+ const title=pool?pill(x.points.length+' 批','ok')+'　'+x.tasks+' 个任务 · '+x.seeds+' 个 seed　'+esc(x.id.slice(0,8))+'　'+esc(rows[0].artists.join(' / ')):
+ badge(x)+' '+pill(x.reason)+'　'+num(rows.length)+' / '+num(x.size)+' 批抽查　'+esc(x.task)+' / '+esc(x.worker)+'　图号 '+x.slots.join('、')+(x.dropped?'　'+pill('废弃 '+x.dropped+' 批','drop'):'');
+ const subtitle=pool?rows[0].details.map(v=>v[2]).join(' / ').slice(0,180):x.artists.join(' / ')+' · '+x.explanation;
+ summary.innerHTML=title+'<div class="muted">'+esc(first.types.join(' + ')+'　'+subtitle)+'</div>';
+ desc.append(summary);a.append(desc);
+ function fill(){if(desc.children.length===1){const el=document.createElement('div');el.className='body';el.innerHTML=detail(x,n);desc.append(el)}}
+ desc.ontoggle=()=>{if(desc.open)fill()};
+ const flags=pool?[Object.keys(x.assisted).length?'需历史修正':'全部直接还原',x.seeds>=d.scope.minimum?'至少 30 个 seed':'少于 30 个 seed']:
+ [x.state,...new Set(rows.map(r=>r.state)),...(rows.some(r=>r.pool)?['含跨任务配方']:[]),x.size===rows.length?'已全部抽查':'仍有未抽查批次'];
+ return {a,desc,fill,flags,reason:x.reason,kind:first.types.join(' + '),count:rows.length,search:[summary.textContent,...rows.map(rowText),...(x.words||[]).map(w=>w.word)].join(' ').toLowerCase()};
+}
+function filter(){
+ let n=0,count=0;const q=$('q').value.trim().toLowerCase();
+ for(const x of entries){
+  x.a.hidden=!!(($('state').value&&!x.flags.includes($('state').value))||($('reason').value&&x.reason!==$('reason').value)||($('kind').value&&x.kind!==$('kind').value)||!x.search.includes(q));
+  if(!x.a.hidden){n++;count+=x.count}
+ }
+ $('status').textContent=num(n)+(pool?' 套配方':' 组')+' · '+num(count)+' 批样本';
+}
+function options(id,label,values){
+ const c=new Map();for(const v of values)c.set(v,(c.get(v)||0)+1);
+ $(id).replaceChildren(new Option(label,''),...[...c].sort((a,b)=>b[1]-a[1]).map(([v,n])=>new Option(v+' · '+n,v)));
+}
+function render(next){
+ pool=next;$('q').value='';$('byGroup').classList.toggle('active',!pool);$('byPool').classList.toggle('active',pool);
+ $('intro').textContent=pool?'仅汇总未命中旧实验且来自至少两个任务的样本。'+num(s.crossRows)+' 批通过验证，其中 '+P.filter(x=>!Object.keys(x.assisted).length).length+' 套可直接还原全部样本。这里只排除重复批次，试配方可能仍有重合，未加入候选清单。':'按原分组批数排序。筛选按组显示，展开可看每批证据，点击实验编号可查看现有配方。';
+ entries=(pool?P:G).map(entry);
+ if(!pool)entries.sort((a,b)=>G[Number(b.a.id.slice(1))].size-G[Number(a.a.id.slice(1))].size);
+ $('list').replaceChildren(...entries.map(x=>x.a));$('reason').hidden=pool;
+ options('state','全部结论与批次标记',entries.flatMap(x=>x.flags));options('kind','全部类型',entries.map(x=>x.kind));
+ options('reason','全部词差原因',pool?[]:entries.map(x=>x.reason));filter();
+}
+function reset(){for(const id of ['q','state','reason','kind'])$(id).value='';filter()}
+function locate(){
+ const id=location.hash.slice(1),next=id.startsWith('p');if(!entries.length||next!==pool)render(next);
+ const x=entries.find(e=>e.a.id===id.split('-')[0]);if(!x)return;
+ reset();x.fill();x.desc.open=true;($(id)||x.a).scrollIntoView({block:'start'});
+}
+$('byGroup').onclick=()=>{location.hash='groups';render(false)};$('byPool').onclick=()=>{location.hash='pools';render(true)};
+$('reset').onclick=reset;$('close').onclick=()=>entries.forEach(x=>x.desc.open=false);
+document.querySelector('nav').oninput=filter;window.onhashchange=locate;locate();
+</script></body></html>

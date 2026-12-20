@@ -334,6 +334,7 @@ def _hydrate_reference_images(
     request: RenderRequest,
     *,
     design_root: Path | None = None,
+    source_reader: Callable[[Path], dict[str, Any]] | None = None,
 ) -> RenderRequest:
     params = dict(request.params)
     vibe_override = params.pop("vibe_override", None) or request.meta.get("vibe_override")
@@ -374,11 +375,11 @@ def _hydrate_reference_images(
         source_path = Path(source_path_val)
         if not source_path.is_absolute():
             source_path = (Path.cwd() / source_path).resolve()
-        if not source_path.is_file():
+        if source_reader is None and not source_path.is_file():
             logger.warning("source_image_path specified but file does not exist: %s", source_path)
         else:
             try:
-                source_meta = read_image_parameters(source_path)
+                source_meta = (source_reader or read_image_parameters)(source_path)
                 source_params = source_meta.get("parameters") or {}
             except Exception as exc:
                 logger.warning("Failed to read image parameters from %s: %s", source_path, exc)

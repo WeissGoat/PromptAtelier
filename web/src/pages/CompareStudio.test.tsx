@@ -122,14 +122,14 @@ const mockExperiment = {
   updatedAt: "2026-11-28T00:00:00Z",
 };
 
-function setupFetchMock() {
+function setupFetchMock(experiment = mockExperiment) {
   return vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
     const url = String(input);
     if (url.includes("/compare/v2/index")) {
       return new Response(JSON.stringify(mockIndex), { status: 200 });
     }
     if (url.includes("/compare/v2/experiments/exp_1")) {
-      return new Response(JSON.stringify(mockExperiment), { status: 200 });
+      return new Response(JSON.stringify(experiment), { status: 200 });
     }
     if (url.includes("/results/image-metadata")) {
       const path = new URL(url, "http://127.0.0.1").searchParams.get("path") || "unknown.png";
@@ -163,6 +163,8 @@ describe("CompareStudio v2", () => {
   afterEach(() => {
     cleanup();
     vi.restoreAllMocks();
+    localStorage.removeItem("promptatelier.compare-matrix/v1/exp_1");
+    sessionStorage.removeItem("promptatelier.compare-page/v1/exp_1");
     window.location.hash = "";
   });
 
@@ -199,6 +201,126 @@ describe("CompareStudio v2", () => {
     });
     window.dispatchEvent(dragOverEvt);
     expect(dragOverEvt.defaultPrevented).toBe(true);
+  });
+
+  it("requests server pages, keeps the global pending count and searches beyond the visible rows", async () => {
+    const requests: URL[] = [];
+    setupFetchMock().mockImplementation(async input => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname.endsWith("/compare/v2/index")) return Response.json(mockIndex);
+      if (!url.pathname.endsWith("/experiments/exp_1")) return Response.json({});
+      requests.push(url);
+      const query = url.searchParams.get("q") ?? "";
+      const offset = Number(url.searchParams.get("offset"));
+      const cases = query === "no match" ? [] : [mockExperiment.cases[query || offset ? 1 : 0]];
+      return Response.json({ ...mockExperiment, cases, storage: "sqlite",
+        page: { offset, limit: 50, query, total: query ? cases.length : 51, caseCount: 51,
+          pendingCount: 17, ids: cases.map(c => c.id) } });
+    });
+    render(<CompareStudio />);
+    await screen.findByText("homura_01");
+    expect(requests[0].searchParams.get("limit")).toBe("50");
+    expect(screen.getByText(/运行未完成 \(17\)/)).toBeTruthy();
+    expect(screen.queryByLabelText("矩阵浏览方式")).toBeNull();
+    fireEvent.click(screen.getByText("下一页"));
+    await screen.findByText("nanoha_02");
+    expect(requests[requests.length - 1]?.searchParams.get("offset")).toBe("50");
+    expect(screen.getByText("#51")).toBeTruthy();
+    fireEvent.change(screen.getByLabelText("搜索全部底图"), { target: { value: "no match" } });
+    await screen.findByText(/没有匹配的底图/);
+    expect(requests[requests.length - 1]?.searchParams.get("offset")).toBe("0");
+    fireEvent.change(screen.getByLabelText("搜索全部底图"), { target: { value: "" } });
+    await screen.findByText("homura_01");
+  });
+
+  it("requests full experiment diff counts and continues one group without reloading the matrix", async () => {
+    window.location.hash = "#/compare?artist=artist_1&exp=exp_1&view=diff-group";
+    const requests: URL[] = [];
+    setupFetchMock().mockImplementation(async input => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname.endsWith("/compare/v2/index")) return Response.json(mockIndex);
+      if (url.pathname.endsWith("/diff-groups")) {
+        requests.push(url);
+        const index = Number(url.searchParams.get("item_offset"));
+        const item = { caseId: "case_" + index, caseName: "row" + index, variantId: "var_base",
+          experimentId: "exp_1", variantName: "基准", status: "idle" };
+        return Response.json({ totalGroups: 13, groups: [{ key: "__baseline__", label: "基准",
+          isBaseline: true, diffKinds: [], actualDiff: {}, totalCount: 2, succeededCount: 0,
+          ratings: { star: 0, pass: 0, fail: 0 }, items: [item] }] });
+      }
+      return Response.json({ ...mockExperiment, page: { offset: 0, limit: 50, query: "",
+        total: 54, caseCount: 54, pendingCount: 17, ids: ["case_1", "case_2"] } });
+    });
+    render(<CompareStudio />);
+    await screen.findByText("共 13 组");
+    expect(requests[0].searchParams.get("experiment_id")).toBe("exp_1");
+    fireEvent.click(screen.getByText(/加载更多/));
+    await waitFor(() => expect(requests[1]?.searchParams.get("item_offset")).toBe("1"));
+    expect(requests[1].searchParams.get("group_key")).toBe("__baseline__");
+    await waitFor(() => expect(screen.queryByText(/加载更多/)).toBeNull());
+    fireEvent.click(screen.getByText("下一页"));
+    await waitFor(() => expect(requests[2]?.searchParams.get("offset")).toBe("12"));
+  });
+
+  it("defaults to continuous scrolling and resets the vertical position when paging or searching", async () => {
+    const cases = Array.from({ length: 45 }, (_, index) => ({
+      ...mockExperiment.cases[0], id: `case_${index + 1}`, name: `sample_${index + 1}`,
+    }));
+    setupFetchMock({ ...mockExperiment, cases });
+    const { container } = render(<CompareStudio />);
+    const mode = await screen.findByRole<HTMLSelectElement>("combobox", { name: "矩阵浏览方式" });
+    const scroll = container.querySelector<HTMLDivElement>(".cv2-matrix-scroll")!;
+    expect(mode.value).toBe("continuous");
+    expect(screen.queryByText("下一页")).toBeNull();
+    expect(screen.getByText("#1")).toBeTruthy();
+    expect(scroll.querySelectorAll("tbody tr").length).toBeLessThan(cases.length);
+    scroll.scrollTop = 4000;
+    fireEvent.click(screen.getByText("回到顶部"));
+    expect(scroll.scrollTop).toBe(0);
+
+    fireEvent.change(mode, { target: { value: "20" } });
+    scroll.scrollTop = 4000;
+    scroll.scrollLeft = 150;
+    fireEvent.click(screen.getByText("下一页"));
+    expect(scroll.scrollTop).toBe(0);
+    expect(scroll.scrollLeft).toBe(150);
+    expect(screen.getByText("#21")).toBeTruthy();
+    expect(screen.queryByText("#1")).toBeNull();
+    scroll.scrollTop = 300;
+    fireEvent.click(screen.getByText("上一页"));
+    expect(scroll.scrollTop).toBe(0);
+    expect(screen.getByText("#1")).toBeTruthy();
+    scroll.scrollTop = 300;
+    fireEvent.change(screen.getByPlaceholderText(/搜索底图/), { target: { value: "sample_45" } });
+    expect(scroll.scrollTop).toBe(0);
+    expect(screen.getByText("#45")).toBeTruthy();
+  });
+
+  it("resumes the matrix page, filter, thumbnail size and both scroll axes after leaving the experiment", async () => {
+    const cases = Array.from({ length: 45 }, (_, index) => ({
+      ...mockExperiment.cases[0], id: `case_${index + 1}`, name: `sample_${index + 1}`,
+    }));
+    setupFetchMock({ ...mockExperiment, cases });
+    const first = render(<CompareStudio />);
+    fireEvent.change(await screen.findByLabelText("矩阵浏览方式"), { target: { value: "20" } });
+    fireEvent.change(screen.getByPlaceholderText(/搜索底图/), { target: { value: "sample" } });
+    fireEvent.change(screen.getByRole("slider", { name: /缩略图/ }), { target: { value: "320" } });
+    fireEvent.click(screen.getByText("下一页"));
+    const scroll = first.container.querySelector<HTMLDivElement>(".cv2-matrix-scroll")!;
+    scroll.scrollTop = 478;
+    scroll.scrollLeft = 250;
+    first.unmount();
+
+    const second = render(<CompareStudio />);
+    expect(await screen.findByText("#21")).toBeTruthy();
+    expect(screen.getByDisplayValue("sample")).toBeTruthy();
+    expect(screen.getByText("320px")).toBeTruthy();
+    const resumed = second.container.querySelector<HTMLDivElement>(".cv2-matrix-scroll")!;
+    expect(resumed.scrollTop).toBe(478);
+    expect(resumed.scrollLeft).toBe(250);
+    fireEvent.click(screen.getByText("上一页"));
+    expect(resumed.scrollTop).toBe(0);
+    expect(screen.getByText("#1")).toBeTruthy();
   });
 
   it("keeps source, baseline and variant thumbnails at the same resolution as the matrix slider changes", async () => {

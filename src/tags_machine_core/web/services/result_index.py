@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import sqlite3
 import threading
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -70,11 +73,20 @@ def _random_generation_nodes(core_info: Any) -> list[dict[str, Any]]:
     return result
 
 
+def image_path_key(absolute_path: Path) -> bytes:
+    """Match the canonical absolute path without exposing the rest of its directory."""
+    if not absolute_path.is_absolute():
+        raise ValueError("Expected absolute image path")
+    return hashlib.sha256(os.path.normcase(str(absolute_path)).encode("utf-8")).digest()
+
+
 class ResultIndex:
-    def __init__(self, *, roots: list[str | Path], thumb_dir: str | Path | None = None):
+    def __init__(self, *, roots: list[str | Path], thumb_dir: str | Path | None = None,
+                 image_registry: Path | None = None):
         # 去重：旧的 outputs 目录可能是指向新输出根目录的链接，解析后是同一处。
         self.roots = list(dict.fromkeys(Path(root).resolve() for root in roots))
         self.thumb_dir = Path(thumb_dir) if thumb_dir else None
+        self.image_registry = image_registry.resolve() if image_registry is not None else None
         self._thumb_lock = threading.Lock()
         self._roots_lock = threading.Lock()
 
@@ -166,6 +178,17 @@ class ResultIndex:
             "text": target.read_text(encoding="utf-8", errors="ignore"),
         }
 
+    def _registered_image(self, target: Path) -> bool:
+        # Imported images may be outside the results tree. Never scan their parent folders.
+        if self.image_registry is None or not self.image_registry.is_file():
+            return False
+        try:
+            uri = self.image_registry.as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True)) as db:
+                return db.execute("SELECT 1 FROM images WHERE path_key=?", (image_path_key(target),)).fetchone() is not None
+        except sqlite3.Error:
+            return False
+
     def resolve_image(self, path: str | Path) -> Path:
         requested = Path(path)
         candidates = [requested.resolve()]
@@ -178,7 +201,9 @@ class ResultIndex:
                 continue
             if not target.is_file():
                 continue
-            if any(target.is_relative_to(root) for root in self.roots):
+            if any(target.is_relative_to(root) for root in self.roots) or (
+                requested.is_absolute() and self._registered_image(target)
+            ):
                 return target
         raise FileNotFoundError(str(path))
 

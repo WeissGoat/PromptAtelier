@@ -176,9 +176,13 @@ def create_compare_experiment(payload: dict[str, Any], request: Request) -> dict
 
 
 @router.get("/compare/v2/experiments/{exp_id}")
-def get_compare_experiment(exp_id: str, request: Request) -> dict[str, Any]:
+def get_compare_experiment(
+    exp_id: str, request: Request, offset: int = 0, limit: int | None = None, q: str = "",
+) -> dict[str, Any]:
     try:
-        return _store(request).get_experiment(exp_id)
+        if limit is not None and not 1 <= limit <= 100:
+            raise ValueError("分页大小应在 1 到 100 之间")
+        return _store(request).get_experiment(exp_id, offset=offset, limit=limit, query=q, stats=True)
     except FileNotFoundError as exc:
         raise ApiError(code="experiment_not_found", message=str(exc), status_code=404) from exc
     except ValueError as exc:
@@ -214,6 +218,8 @@ def patch_compare_cell(
 ) -> dict[str, Any]:
     try:
         return _store(request).patch_cell(exp_id, case_id, variant_id, payload)
+    except KeyError as exc:
+        raise ApiError(code="cell_not_found", message=str(exc), status_code=404) from exc
     except FileNotFoundError as exc:
         raise ApiError(code="experiment_not_found", message=str(exc), status_code=404) from exc
 
@@ -224,10 +230,17 @@ def get_compare_artist_diff_groups(
     request: Request,
     experiment_id: str | None = None,
     group_by: str = "actual_diff",
+    offset: int = 0, limit: int | None = None, group_key: str | None = None,
+    item_offset: int = 0, item_limit: int = 24, kind: str = "all", sort: str = "default",
 ) -> dict[str, Any]:
     try:
+        paging = None if limit is None else dict(
+            offset=max(0, offset), limit=min(40, max(1, limit)), group_key=group_key,
+            item_offset=max(0, item_offset), item_limit=min(100, max(1, item_limit)), kind=kind, sort=sort,
+        )
         return _store(request).get_artist_diff_groups(
             artist_id,
+            paging=paging,
             experiment_id=experiment_id or None,
             group_by=group_by,
         )

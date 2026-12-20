@@ -1,0 +1,188 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'">
+<title>历史实验 · 配方核对</title>
+<style>
+*{box-sizing:border-box}body{background:#f2f5f7;color:#192f40;margin:0;font:14px/1.6 system-ui,"Microsoft Yahei",sans-serif}
+header{background:#182f3b;color:white}header div,main{margin:auto;max-width:1250px;padding:18px 24px}
+header div,.line,nav{display:flex;gap:12px;flex-wrap:wrap;align-items:center}header b{margin-right:auto;font-size:17px}
+a{color:#00695e;text-decoration:none}header a{color:#c0f3e2}a:hover{text-decoration:underline}
+button,select,input{cursor:pointer;background:white;font:inherit;color:inherit;padding:7px 10px;border:1px solid #c4d5d9;border-radius:7px}
+input{cursor:text;flex:1;min-width:120px}button:hover,button[aria-pressed=true]{border-color:#007d6b;background:#e5f5ef}
+#stats{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-bottom:10px}#stats button{text-align:left;padding:12px 18px}
+#stats strong{display:block;font-size:24px;font-variant-numeric:tabular-nums}nav{padding:10px;position:sticky;top:0;background:#e1ecee;z-index:1;border-radius:8px;gap:7px}
+article{margin:9px 0;background:white;border:1px solid #d7e1e6;border-radius:9px;overflow-wrap:anywhere;scroll-margin-top:85px}
+summary{cursor:pointer;list-style:none;padding:13px 16px}summary:hover{background:#f7fbfb}summary h2{font-size:15px;margin:5px 0 0;font-weight:600}
+summary .line:after{content:'展开 ＋';margin-left:auto;font-size:12px;color:#00695e}details[open]>summary .line:after{content:'收起 −'}
+.tag{border-radius:6px;background:#edf2f6;padding:3px 8px;font-size:12px}.s0{background:#dcf4e9;color:#00664a}.s1{background:#fff1ce;color:#865415}.s2{background:#fce7e6;color:#973a33}
+small,#hits{color:#536879;font-size:12px}section{margin:0 16px 16px;border-top:1px solid #e1e8ea;padding-top:10px}
+.col{display:grid;grid-template-columns:90px minmax(0,1fr) 135px;padding:12px 0;gap:10px;border-top:1px solid #e5ecef}
+.col b{font-weight:600}.col>div:last-child{text-align:right}.col p{margin:2px 0 5px}.col p b{color:#00695e}
+.warn{color:#944526;background:#fff4e6;padding:7px 10px;border-radius:6px;margin:8px 0}
+.config summary{padding:5px 0;color:#426474;font-size:13px}.config summary:before{content:'▸ '}.config[open]>summary:before{content:'▾ '}
+pre{background:#f4f7f9;padding:10px;white-space:pre-wrap;overflow-wrap:anywhere;border-radius:6px;font:12px/1.6 monospace}
+@media(max-width:760px){#stats{grid-template-columns:1fr 1fr}main,header div{padding:12px}.col{display:block}.col>div:last-child{text-align:left}nav{position:static}article{scroll-margin-top:5px}}
+</style>
+<header><div><b>历史实验　/　配方核对</b><a id="gallery" href="gallery_folded.html">合并预览</a><a href="analysis.html">历史分析</a><a href="recipes_ready.json">候选清单 ↗</a><a href="recipes.json">全部核对数据 ↗</a></div></header>
+<main>
+<p id="status" hidden></p>
+<div id="stats"></div>
+<div id="totals"></div>
+<details class="config"><summary>核对范围与状态说明</summary>
+每批沿用历史扫描选出的一个种子。按缓存的原图参数和已校验的内嵌编码构造请求，调用 Studio 的单元格计划和请求构建逻辑，核对模型、种子、尺寸、正负面词序、角色框、生成参数及参考素材。逗号分隔与首尾空白沿用导入器的归一化方式。
+<p>同一套配方必须能执行每一批的每一列，且全部生成请求与历史记录匹配。任意一列失败则整组跳过，仍可展开查看各列结果及失败样本。</p>
+<p>插入位置优先尝试画风词段首和段尾。历史覆盖只对指定原图、种子和变体生效，限于下划线与空格写法差异，或有底图、动作节点佐证的重复词。覆盖后重新核对整批，新增底图沿用通用配方。</p>
+<p>变体描述按首批 0 号图展开，配方按选定的同一列作为所有批次的起点。位置规则使用 Studio 的 regexReplaces。点击历史图可查看各批真实差异。只核对请求，未发起出图、写入 Studio 或验证在线模型可用性。多变体仍需接入导入器。</p></details>
+<p id="summary"></p>
+<nav><input id="search" type="search" placeholder="搜索实验编号、画风、词或参数"><select id="type"><option value="">所有类型</option></select>
+<select id="flag"><option value="">全部特征</option><option value="legacy">旧模型 NAI 3</option><option value="reverse">更换对照</option><option value="regex">文本规则</option><option value="multi">多个变体</option><option value="partial">部分通过</option><option value="complete">请求全匹配</option></select>
+<button id="reset">重置</button><button id="close">全部折叠</button><span id="hits"></span></nav>
+<div id="list"></div></main>
+<script id="snapshot" type="application/json">__REPORT__</script>
+<script>
+const $=id=>document.getElementById(id),report=JSON.parse($('snapshot').textContent),groups=report.groups;
+const num=n=>n.toLocaleString('zh-CN'),sum=(rows,fn)=>rows.reduce((n,r)=>n+fn(r),0);
+const node=(tag,text='',cls='')=>{const e=document.createElement(tag);e.className=cls;e.textContent=text;return e};
+const cleanup=report.cleanup, curated=!!report.galleryFile, retired=cleanup?.discarded||{};
+if(cleanup){
+ const header=document.querySelector('header div');
+ if(curated){
+  document.title=header.querySelector('b').textContent='当前候选　/　配方预览';
+  $('gallery').href=report.galleryFile;
+  $('gallery').textContent='候选图片预览';
+ }
+ for(const [label,href] of [['废弃明细','cleanup_review.html'],curated?['历史全量','recipes.html']:['当前候选','curated.html']]){
+  const a=node('a',label+' ↗');a.href=href;header.append(a);
+ }
+ $('status').hidden=false;
+ $('status').textContent='当前候选 '+num(cleanup.groups)+' 组 · '+num(cleanup.batches)+' 批。本轮已废弃 '+cleanup.whole+' 组，另从保留组中废弃 '+cleanup.partial+' 批。'+
+  (curated?'以下只显示保留的配方和批次。':'下方为清理前的全量历史，配方通过仅代表请求匹配。');
+}
+function link(g,i,v,text){
+ const a=node('a',text+' ↗');a.href=(report.galleryFile||'gallery_folded.html')+'#'+g.id+'/b'+i+'/'+Math.max(1,v);a.target='_blank';a.rel='noopener';return a;
+}
+function expand(g){
+ const box=node('section'),src=g.columns[g.source].slot;
+ const mark=retired[g.id];
+ if(mark?.reason)box.append(node('p','整组已废弃 · '+mark.reason+'。'+mark.note,'warn'));
+ if(mark?.batches){
+  const details=node('details','','config');
+  details.append(node('summary','查看已废弃的 '+Object.keys(mark.batches).length+' 批（历史批号）'));
+  for(const [i,why] of Object.entries(mark.batches)){
+   const a=node('a','原第 '+(+i+1)+' 批 ↗');a.href='gallery_folded.html#'+g.id+'/b'+i+'/1';a.target='_blank';
+   const p=node('p');p.append(a,document.createTextNode('　'+why));details.append(p);
+  }
+  box.append(details);
+ }
+ box.append(node('p','历史描述以 0 号为底图 · 重生成从 '+src+' 号出发 · '+g.effectiveModel+' · '+g.tasks+' 个任务'));
+ if(g.legacy)box.append(node('p','原图标记为 '+g.model+'，已确认对应 NAI 3。独立工具已使用此映射，Web 导入器尚未同步。'));
+ if(g.failed.length)box.append(node('p',num(g.failed.length)+' 批至少有一列未通过，整组已从候选清单中排除。','warn'));
+ if(g.historyOverrides.length){
+  const n=new Set(g.historyOverrides.map(c=>c.batch)).size;
+  box.append(node('p','通用配方直接通过 '+num(g.passed-n)+' 批，另有 '+n+' 批使用历史覆盖后通过。新增底图仅使用通用配方。'));
+ }
+ for(const note of g.notes)box.append(node('p',note));
+ g.columns.forEach((col,j)=>{
+  const line=node('div','','col'),left=node('div'),middle=node('div'),right=node('div');
+  left.append(node('b',col.slot+' 号'),node('div',j===g.source?'配方起点':'来自 '+src+' 号','tag'));
+  for(const [label,text] of col.description){
+    const p=node('p');p.append(node('b',label+'　'),document.createTextNode(text));middle.append(p);
+  }
+  if(j!==g.source){
+    const details=node('details','','config');
+    details.append(node('summary','查看配方　'+src+' → '+col.slot+' 号'),node('pre',Object.keys(col.recipe).length?JSON.stringify(col.recipe,null,2):'尚未提取出有效操作'));
+    middle.append(details);
+  }
+  for(const a of g.styleAnchors.filter(a=>a.slot===col.slot)){
+    middle.append(node('p','画风第 '+a.segment+' 段 · 在「'+a.word+'」'+a.edge+'插入「'+a.inserted.join(', ')+'」'));
+  }
+  const overrides=g.historyOverrides.filter(c=>c.slot===col.slot);
+  if(overrides.length){
+    const details=node('details','','config');
+    details.append(node('summary','查看历史覆盖 · '+overrides.length+' 批'));
+    for(const cell of overrides){
+      const row=node('p');
+      row.append(link(g,cell.batch,j||g.source,'第 '+(cell.batch+1)+' 批'),document.createTextNode(' · Seed '+cell.seed+' · '+cell.reason));
+      if(cell.word)row.append(node('small','　'+[cell.word,cell.retained&&'保留 '+cell.retained,
+        cell.fromPosition&&'第 '+cell.fromPosition+' → '+cell.toPosition+' 词',cell.action&&'动作 '+cell.action,
+        cell.context?.join(', '),cell.spelling&&'同时保留历史空格和下划线'].filter(Boolean).join(' · ')));
+      details.append(row);
+    }
+    middle.append(details);
+  }
+  for(const err of col.errors){
+    const p=node('div',num(err.count)+' 批 · '+err.message+'　','warn');
+    p.append(link(g,err.sample,j,'失败样本'));middle.append(p);
+  }
+  const failed=sum(col.errors,r=>r.count);
+  right.append(node('div',num(g.count-failed)+' / '+num(g.count)+' 通过'),link(g,0,j,'查看历史图'));
+  line.append(left,middle,right);box.append(line);
+ });
+ return box;
+}
+let state='';
+for(const label of ['',...report.states]){
+ const rows=groups.filter(g=>!label||label===g.state),b=node('button',label||(curated?'当前候选':'全部实验'));
+ b.dataset.state=label;b.append(node('strong',num(rows.length)+' 组'),node('small',num(sum(rows,g=>g.count))+' 批'));
+ b.onclick=()=>{state=label;filter()};$('stats').append(b);
+}
+$('totals').textContent=num(sum(groups,g=>g.columns.length-1))+' 个变体 · '+num(sum(groups,g=>g.count*g.columns.length))+' 个请求位置（含对照） · 已跳过 '+num(sum(groups,g=>g.skipped))+' 张重复图 · 未提交出图';
+const excluded=groups.filter(g=>g.failed.length);
+const assisted=groups.filter(g=>!g.failed.length&&g.historyOverrides.length);
+$('summary').textContent='通过的实验中，'+assisted.length+' 组使用历史覆盖，共 '+sum(assisted,g=>g.historyOverrides.length)+' 个单元格。跳过的 '+excluded.length+' 组中，'+
+ num(sum(excluded,g=>g.failed.length))+' 批未通过，另有 '+num(sum(excluded,g=>g.passed))+' 批随整组跳过。';
+$('flag').add(new Option('含词序对比','order'));
+$('flag').add(new Option('已跳过重复图','dedup'));
+$('flag').add(new Option('含历史覆盖','history'));
+if(cleanup){
+ if(!curated){
+  $('flag').add(new Option('已废弃整组','retired'),1);
+  $('flag').add(new Option('上轮已排除','previous'),2);
+ }
+ $('flag').add(new Option('含废弃批次','removed'),1);
+ $('flag').add(new Option('10 批及以下','small'),1);
+}
+$('flag').add(new Option('按画风段定位修复','anchors'));
+$('flag').add(new Option('仅通用配方通过','shared'));
+for(const issue of new Set(groups.flatMap(g=>g.issues)))$('flag').add(new Option(issue,issue));
+for(const t of new Set(groups.map(g=>g.types.join(' + '))))$('type').add(new Option(t,t));
+const entries=groups.map(g=>{
+ const article=node('article'),details=node('details'),head=node('summary'),line=node('div','','line');
+ line.append(node('b',g.state,'tag s'+report.states.indexOf(g.state)),node('b',g.types.join(' + ')),
+  node('small',num(g.passed)+' / '+num(g.count)+' 批通过'),node('small',g.columns.length-1+' 个变体 · '+g.artist+' · '+g.id.slice(0,8)));
+ for(const issue of g.issues)line.append(node('span',issue,'tag s1'));
+ const mark=retired[g.id];
+ if(mark?.reason)line.append(node('span','整组已废弃','tag s2'));
+ if(mark?.batches)line.append(node('span','已废弃 '+Object.keys(mark.batches).length+' 批','tag s2'));
+ if(cleanup?.previous.includes(g.id))line.append(node('span','上轮已排除','tag s1'));
+ if(g.historyOverrides.length)line.append(node('span','历史覆盖 '+g.historyOverrides.length+' 格','tag'));
+ if(g.styleAnchors.length)line.append(node('span','按画风段定位修复','tag'));
+ for(const label of [g.legacy?'NAI 3':'',g.source?'对照 '+g.columns[g.source].slot+' 号':'',g.regex?'文本规则':''])if(label)line.append(node('span',label,'tag'));
+ head.append(line,node('h2',g.title));details.append(head);
+ details.ontoggle=()=>{if(details.open&&!details.querySelector('section'))details.append(expand(g))};
+ article.append(details);$('list').append(article);
+ return {article,details,g,search:JSON.stringify(g).toLowerCase()};
+});
+function filter(){
+ const q=$('search').value.trim().toLowerCase(),t=$('type').value,flag=$('flag').value;
+ let n=0,b=0;
+ for(const {g,article,search} of entries){
+  const flags={legacy:g.legacy,reverse:g.source,regex:g.regex,multi:g.columns.length>2,partial:g.failed.length&&g.passed,complete:!g.failed.length,
+    small:g.count<=10,retired:retired[g.id]?.reason,removed:retired[g.id]?.batches,previous:cleanup?.previous.includes(g.id),
+    history:g.historyOverrides.length,anchors:g.styleAnchors.length,shared:!g.failed.length&&!g.historyOverrides.length,
+    dedup:g.skipped,order:g.notes.some(s=>s.includes('同词异序'))};
+  article.hidden=!!((state&&g.state!==state)||(t&&g.types.join(' + ')!==t)||(flag&&!flags[flag]&&!g.issues.includes(flag))||!search.includes(q));
+  if(!article.hidden){n++;b+=g.count}
+ }
+ $('hits').textContent=n+' 组 · '+num(b)+' 批';
+ for(const button of $('stats').children)button.setAttribute('aria-pressed',String(button.dataset.state===state));
+}
+$('reset').onclick=()=>{state='';$('type').value=$('search').value=$('flag').value='';filter()};
+$('close').onclick=()=>entries.forEach(x=>x.details.open=false);
+document.querySelector('nav').oninput=filter;
+function locate(){
+ const hit=entries.find(x=>x.g.id===location.hash.slice(1));if(!hit)return;
+ $('reset').click();hit.details.open=true;hit.article.scrollIntoView({block:'start'});
+}
+filter();locate();window.onhashchange=locate;
+</script></html>

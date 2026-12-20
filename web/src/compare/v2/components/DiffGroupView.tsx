@@ -9,7 +9,7 @@ import {
   Star,
   X as XIcon,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import { thumbUrl } from "../../../api/client";
 import type { ImageDetailItem, ImageDetailSeries } from "../../../components/ImageDetailDialog";
@@ -65,30 +65,67 @@ export function DiffGroupView({
   const [loadingArtist, setLoadingArtist] = useState(false);
   const [peekBaselineKey, setPeekBaselineKey] = useState<string | null>(null);
 
+  const remote = scope === "artist" || Boolean(experiment.page);
+  const [offset, setOffset] = useState(0);
+  const [total, setTotal] = useState(0);
+  const [moreKey, setMoreKey] = useState<string | null>(null);
+  const [error, setError] = useState("");
+  const generation = useRef(0);
+  const batchSize = 12;
+  const options = useMemo(() => ({
+    experimentId: scope === "artist" ? undefined : experiment.id,
+    groupBy, kind: kindFilter, sort: sortBy, offset, limit: batchSize, itemLimit: 24,
+  }), [scope, experiment.id, groupBy, kindFilter, sortBy, offset]);
+
   useEffect(() => {
-    if (scope !== "artist" || !artistId) {
-      setArtistGroups(null);
+    const token = ++generation.current;
+    setArtistGroups(null);
+    setMoreKey(null);
+    setError("");
+    setLoadingArtist(false);
+    if (!remote || !artistId) return;
+    setLoadingArtist(true);
+    void fetchArtistDiffGroups(artistId, options)
+      .then((res) => {
+        if (token !== generation.current) return;
+        const count = res.totalGroups ?? res.groups.length;
+        setTotal(count);
+        if (offset && offset >= count) setOffset(0);
+        else setArtistGroups(res.groups);
+      })
+      .catch(err => { if (token === generation.current) setError(String(err)); })
+      .finally(() => { if (token === generation.current) setLoadingArtist(false); });
+    return () => { generation.current++; };
+  }, [artistId, experiment.updatedAt, options, remote, offset]);
+
+  async function loadMore(group: DiffGroup) {
+    if (!remote) {
+      setGroupLimit(prev => ({ ...prev, [group.key]: (prev[group.key] ?? 24) + 24 }));
       return;
     }
-    let active = true;
-    setLoadingArtist(true);
-    void fetchArtistDiffGroups(artistId, { groupBy })
-      .then((res) => {
-        if (active) setArtistGroups(res.groups);
-      })
-      .finally(() => {
-        if (active) setLoadingArtist(false);
+    if (!artistId || moreKey) return;
+    const token = generation.current;
+    setMoreKey(group.key);
+    setError("");
+    try {
+      const res = await fetchArtistDiffGroups(artistId, {
+        ...options, offset: 0, groupKey: group.key, itemOffset: group.items.length,
       });
-    return () => {
-      active = false;
-    };
-  }, [artistId, experiment.updatedAt, groupBy, scope]);
+      if (token !== generation.current) return;
+      const next = res.groups.find(g => g.key === group.key);
+      if (!next?.items.length) throw new Error("差异分组已变更，请刷新后重试");
+      setArtistGroups(prev => prev?.map(g => g.key === group.key
+        ? { ...next, items: [...g.items, ...next.items] } : g) ?? null);
+    } catch (err) {
+      if (token === generation.current) setError(String(err));
+    } finally {
+      if (token === generation.current) setMoreKey(null);
+    }
+  }
 
   const groups = useMemo(() => {
-    const raw =
-      scope === "artist" && artistGroups
-        ? artistGroups
-        : groupExperimentCellsByDiff(experiment, groupBy);
+    if (remote) return artistGroups ?? [];
+    const raw = groupExperimentCellsByDiff(experiment, groupBy);
 
     const filtered =
       kindFilter === "all"
@@ -105,7 +142,7 @@ export function DiffGroupView({
       if (sa !== sb) return sa - sb;
       return b.totalCount - a.totalCount;
     });
-  }, [artistGroups, experiment, groupBy, kindFilter, scope, sortBy]);
+  }, [artistGroups, experiment, groupBy, kindFilter, remote, sortBy]);
 
   function openGroupDeepCompare(group: DiffGroup, startItemIndex = 0) {
     const pairs: ComparePairItem[] = [];
@@ -197,12 +234,15 @@ export function DiffGroupView({
   }
 
   function handleRate(item: DiffGroupItem, rating: CellRating | null) {
-    // Update local artistGroups immediately if in artist scope
-    if (scope === "artist" && artistGroups) {
+    if (remote && artistGroups) {
       setArtistGroups((prev) =>
         prev
           ? prev.map((g) => ({
               ...g,
+              ratings: g.items.includes(item) ? (["star", "pass", "fail"] as const).reduce(
+                (counts, k) => ({ ...counts, [k]: counts[k] + Number(k === rating) - Number(k === item.rating) }),
+                g.ratings,
+              ) : g.ratings,
               items: g.items.map((it) =>
                 it.experimentId === item.experimentId &&
                 it.caseId === item.caseId &&
@@ -224,14 +264,14 @@ export function DiffGroupView({
           <div className="cv2-segmented">
             <button
               className={scope === "experiment" ? "active" : ""}
-              onClick={() => setScope("experiment")}
+              onClick={() => { setOffset(0); setScope("experiment"); }}
               type="button"
             >
               仅当前实验
             </button>
             <button
               className={scope === "artist" ? "active" : ""}
-              onClick={() => setScope("artist")}
+              onClick={() => { setOffset(0); setScope("artist"); }}
               type="button"
             >
               当前画师全实验聚合
@@ -241,14 +281,14 @@ export function DiffGroupView({
           <div className="cv2-segmented">
             <button
               className={groupBy === "actual_diff" ? "active" : ""}
-              onClick={() => setGroupBy("actual_diff")}
+              onClick={() => { setOffset(0); setGroupBy("actual_diff"); }}
               type="button"
             >
               按实际应用 Diff 分组
             </button>
             <button
               className={groupBy === "variant" ? "active" : ""}
-              onClick={() => setGroupBy("variant")}
+              onClick={() => { setOffset(0); setGroupBy("variant"); }}
               type="button"
             >
               按变体列分组
@@ -258,14 +298,14 @@ export function DiffGroupView({
           <div className="cv2-segmented">
             <button
               className={sortBy === "default" ? "active" : ""}
-              onClick={() => setSortBy("default")}
+              onClick={() => { setOffset(0); setSortBy("default"); }}
               type="button"
             >
               默认排序
             </button>
             <button
               className={sortBy === "impact" ? "active" : ""}
-              onClick={() => setSortBy("impact")}
+              onClick={() => { setOffset(0); setSortBy("impact"); }}
               title="按基准相似度从低到高排序，画面变化最大、影响最明显的改动排在最前"
               type="button"
             >
@@ -288,7 +328,7 @@ export function DiffGroupView({
             <button
               className={`cv2-chip-btn ${kindFilter === k ? "active" : ""}`}
               key={k}
-              onClick={() => setKindFilter(k)}
+              onClick={() => { setOffset(0); setKindFilter(k); }}
               type="button"
             >
               {label}
@@ -321,7 +361,14 @@ export function DiffGroupView({
             type="range"
             value={thumbSize}
           />
-          <span className="cv2-hint">共 {groups.length} 组</span>
+          <span className="cv2-hint">共 {remote ? total : groups.length} 组</span>
+          {remote && total > batchSize && <>
+            <button className="cv2-btn secondary compact" type="button" disabled={loadingArtist || !offset}
+              onClick={() => setOffset(offset - batchSize)}>上一页</button>
+            <span>{1 + offset / batchSize} / {Math.ceil(total / batchSize)}</span>
+            <button className="cv2-btn secondary compact" type="button" disabled={loadingArtist || offset + batchSize >= total}
+              onClick={() => setOffset(offset + batchSize)}>下一页</button>
+          </>}
           <button
             className="cv2-btn secondary compact"
             onClick={() => {
@@ -338,9 +385,10 @@ export function DiffGroupView({
         </div>
       </div>
 
+      {error && <div role="alert">{error}</div>}
       {loadingArtist ? (
         <div className="cv2-view-bar">
-          <Loader2 className="spinning" size={14} /> 正在跨实验聚合当前画师的 Diff 数据...
+          <Loader2 className="spinning" size={14} /> 正在加载差异分组…
         </div>
       ) : null}
 
@@ -352,7 +400,7 @@ export function DiffGroupView({
             isBaseline: group.isBaseline,
             isNoOp: isNoOpGroup,
           });
-          const limit = groupLimit[group.key] ?? 24;
+          const limit = remote ? group.items.length : groupLimit[group.key] ?? 24;
           const visibleItems = group.items.slice(0, limit);
           const hasComparable = group.items.some((it) =>
             Boolean((group.isBaseline ? it.sourcePath : (it.baselinePath ?? it.sourcePath)) && it.resultPath),
@@ -557,19 +605,15 @@ export function DiffGroupView({
                     })}
                   </div>
 
-                  {group.items.length > limit ? (
+                  {group.totalCount > limit ? (
                     <div style={{ display: "flex", justifyContent: "center", marginTop: 10 }}>
                       <button
                         className="cv2-btn secondary compact"
-                        onClick={() =>
-                          setGroupLimit((prev) => ({
-                            ...prev,
-                            [group.key]: (prev[group.key] ?? 24) + 24,
-                          }))
-                        }
+                        disabled={Boolean(moreKey)}
+                        onClick={() => void loadMore(group)}
                         type="button"
                       >
-                        加载更多（剩余 {group.items.length - limit} 张）
+                        加载更多（剩余 {group.totalCount - limit} 张）
                       </button>
                     </div>
                   ) : null}

@@ -135,10 +135,13 @@ def create_app(
         if getattr(config.legacy, "tags_machine_root", None):
             roots.append(config.legacy.tags_machine_root)
     roots.extend(config.web.history_roots)
-    app.state.result_index = result_index or ResultIndex(roots=roots, thumb_dir=web_data_dir / "thumbs")
     app.state.compare_v2_store = CompareV2Store(
         root=compare_v2_dir or COMPARE_V2_ROOT,
         legacy_path=compare.AUTOSAVE_PATH,
+    )
+    app.state.result_index = result_index or ResultIndex(
+        roots=roots, thumb_dir=web_data_dir / "thumbs",
+        image_registry=app.state.compare_v2_store.root / "registered_images.sqlite3",
     )
     app.state.history_compare_import = HistoryCompareImport(app.state.compare_v2_store, config.runtime.output_dir)
     for ext_root in app.state.compare_v2_store.list_external_roots():

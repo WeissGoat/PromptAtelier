@@ -6,6 +6,7 @@ import type {
   CellResult,
   CompareArtist,
   CompareExperiment,
+  ExperimentPageRequest,
   CompareIndexV2,
   DiffGroup,
   FolderScanResult,
@@ -52,8 +53,10 @@ export async function createCompareExperiment(body: {
   return apiPost<CompareExperiment>("/compare/v2/experiments", body);
 }
 
-export async function fetchCompareExperiment(expId: string): Promise<CompareExperiment> {
-  return apiGet<CompareExperiment>(`/compare/v2/experiments/${encodeURIComponent(expId)}`);
+export async function fetchCompareExperiment(expId: string, page?: ExperimentPageRequest): Promise<CompareExperiment> {
+  const params = new URLSearchParams({ limit: String(page?.limit ?? 50), offset: String(page?.offset ?? 0) });
+  if (page?.query) params.set("q", page.query);
+  return apiGet<CompareExperiment>(`/compare/v2/experiments/${encodeURIComponent(expId)}?${params}`);
 }
 
 export async function saveCompareExperiment(
@@ -98,16 +101,26 @@ function apiGetPathPrefix(): string {
 
 export async function fetchArtistDiffGroups(
   artistId: string,
-  options: { experimentId?: string | null; groupBy?: "actual_diff" | "variant" } = {},
+  options: { experimentId?: string | null; groupBy?: "actual_diff" | "variant";
+    limit?: number; offset?: number; kind?: string; sort?: string; groupKey?: string;
+    itemLimit?: number; itemOffset?: number } = {},
 ): Promise<{
   artistId: string;
   experimentId: string | null;
   groupBy: string;
   groups: DiffGroup[];
+  totalGroups?: number;
 }> {
   const params = new URLSearchParams();
   if (options.experimentId) params.set("experiment_id", options.experimentId);
   if (options.groupBy) params.set("group_by", options.groupBy);
+  if (options.limit) params.set("limit", String(options.limit));
+  if (options.offset) params.set("offset", String(options.offset));
+  if (options.kind) params.set("kind", options.kind);
+  if (options.sort) params.set("sort", options.sort);
+  if (options.groupKey) params.set("group_key", options.groupKey);
+  if (options.itemOffset) params.set("item_offset", String(options.itemOffset));
+  if (options.itemLimit) params.set("item_limit", String(options.itemLimit));
   const query = params.toString();
   return apiGet(`/compare/v2/artists/${encodeURIComponent(artistId)}/diff-groups${query ? `?${query}` : ""}`);
 }
@@ -145,6 +158,7 @@ export async function runCompareExperiment(
   expId: string,
   body: {
     cellKeys?: Array<{ caseId: string; variantId: string }>;
+    variantIds?: string[];
     skipCompleted?: boolean;
   } = {},
 ): Promise<JobRecord> {

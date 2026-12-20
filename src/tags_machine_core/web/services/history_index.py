@@ -31,7 +31,7 @@ def _decode_png_bytes(value: bytes) -> str:
     return value.decode("utf-8", errors="replace")
 
 
-def read_png_text_chunks_fast(path: Path) -> dict[str, str]:
+def read_png_text_chunks_fast(path: Path, *, before_idat: bool = False) -> dict[str, str]:
     """只读 PNG 文本块（跳过 IDAT 像素数据），比整文件读取快一个数量级。"""
     chunks: dict[str, str] = {}
     with path.open("rb") as handle:
@@ -51,7 +51,7 @@ def read_png_text_chunks_fast(path: Path) -> dict[str, str]:
                 if decoded is not None:
                     key, value = decoded
                     chunks[key] = value
-            elif chunk_type == b"IEND":
+            elif chunk_type == b"IEND" or (before_idat and chunk_type == b"IDAT"):
                 break
             else:
                 handle.seek(length + 4, os.SEEK_CUR)

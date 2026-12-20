@@ -85,7 +85,10 @@ def compact(value):
 
 
 def read_sample(path):
-    meta = read_image_parameters(path)
+    return sample_from_metadata(path, read_image_parameters(path))
+
+
+def sample_from_metadata(path, meta):
     chunks = meta["png_text"]
     core = chunks.get("tags_machine_core") or {}
     p = resolve_actual_prompts(meta["parameters"])

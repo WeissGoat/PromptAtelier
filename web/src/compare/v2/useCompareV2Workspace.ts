@@ -25,6 +25,7 @@ import type {
   CellRating,
   CompareArtist,
   CompareExperiment,
+  ExperimentPageRequest,
   CompareIndexV2,
   CompareTemplateV2,
   CompareViewMode,
@@ -33,6 +34,16 @@ import type {
 } from "./types";
 
 const UI_STATE_KEY = "promptatelier.compare-v2-ui/v1";
+const pageKey = (id: string) => `promptatelier.compare-page/v1/${id}`;
+
+function restoredPage(id: string): ExperimentPageRequest | undefined {
+  try {
+    const data = JSON.parse(sessionStorage.getItem(pageKey(id)) || "null");
+    if (data && [20, 50, 100].includes(data.limit) && typeof data.query === "string" &&
+        Number.isSafeInteger(data.offset) && data.offset >= 0) return data;
+  } catch { /* Storage may be disabled. */ }
+  return undefined;
+}
 const TERMINAL_JOB_STATUSES = new Set(["succeeded", "failed", "cancelled", "interrupted"]);
 
 export function readCompareHashParams(): {
@@ -206,33 +217,55 @@ export function useCompareV2Workspace() {
   const saveTimerRef = useRef<number | null>(null);
   const pendingSaveExpRef = useRef<CompareExperiment | null>(null);
 
-  const loadExperimentById = useCallback(async (expId: string | null) => {
+  const [loadingPage, setLoadingPage] = useState(false);
+  const pages = useRef(new Map<string, ExperimentPageRequest>());
+  const rememberPage = useCallback(({ id, page }: CompareExperiment) => {
+    if (!page) return;
+    const { limit, offset, query } = page;
+    const data = { limit, offset, query };
+    pages.current.set(id, data);
+    try { sessionStorage.setItem(pageKey(id), JSON.stringify(data)); } catch { /* in memory only */ }
+  }, []);
+  const requestId = useRef(0);
+  const previousSave = useRef<{ input: CompareExperiment; result: CompareExperiment } | null>(null);
+  const latestSaveId = useRef(0);
+  const writing = useRef(false);
+  const saving = useRef<Promise<boolean>>(Promise.resolve(true));
+  const loadExperimentById = useCallback(async (expId: string | null, page?: ExperimentPageRequest) => {
+    const token = ++requestId.current;
+    setLoadingPage(Boolean(page));
+    setLoadingExperiment(Boolean(expId && !page));
     if (!expId) {
       setExperiment(null);
       setActiveJob(null);
       return;
     }
-    setLoadingExperiment(true);
     try {
-      const loaded = await fetchCompareExperiment(expId);
+      const loaded = await fetchCompareExperiment(expId, page ?? pages.current.get(expId) ?? restoredPage(expId));
+      if (token !== requestId.current) return;
+      rememberPage(loaded);
+      if (!writing.current) saving.current = Promise.resolve(true);
       setExperiment(loaded);
       setError(null);
       if (loaded.activeJobId) {
         try {
           const job = await fetchCompareJob(loaded.activeJobId);
-          setActiveJob(job);
+          if (token === requestId.current) setActiveJob(job);
         } catch {
-          setActiveJob(null);
+          if (token === requestId.current) setActiveJob(null);
         }
       } else {
         setActiveJob(null);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (token === requestId.current) setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setLoadingExperiment(false);
+      if (token === requestId.current) {
+        setLoadingExperiment(false);
+        setLoadingPage(false);
+      }
     }
-  }, []);
+  }, [rememberPage]);
 
   const refreshIndex = useCallback(
     async (preferredArtistId?: string | null, preferredExpId?: string | null) => {
@@ -306,7 +339,7 @@ export function useCompareV2Workspace() {
     if (isRunning) return;
     const timer = window.setInterval(() => {
       if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
-      if (pendingSaveExpRef.current) return;
+      if (pendingSaveExpRef.current || writing.current || loadingPage) return;
       void fetchCompareIndex()
         .then(async (latestIdx) => {
           const curCount = index?.experiments.length ?? 0;
@@ -328,11 +361,11 @@ export function useCompareV2Workspace() {
         });
     }, 6000);
     return () => window.clearInterval(timer);
-  }, [activeExperimentId, activeJob, index?.experiments, loadExperimentById]);
+  }, [activeExperimentId, activeJob, index?.experiments, loadExperimentById, loadingPage]);
 
   // Poll activeJob until terminal
   useEffect(() => {
-    if (!activeJob || TERMINAL_JOB_STATUSES.has(activeJob.status)) return;
+    if (loadingPage || !activeJob || TERMINAL_JOB_STATUSES.has(activeJob.status)) return;
     let active = true;
     const timer = window.setInterval(() => {
       void fetchCompareJob(activeJob.id)
@@ -340,8 +373,9 @@ export function useCompareV2Workspace() {
           if (!active) return;
           setActiveJob(updatedJob);
           if (activeExperimentId) {
-            const latestExp = await fetchCompareExperiment(activeExperimentId);
-            if (active) setExperiment(latestExp);
+            const token = requestId.current;
+            const latestExp = await fetchCompareExperiment(activeExperimentId, pages.current.get(activeExperimentId));
+            if (active && token === requestId.current && !pendingSaveExpRef.current && !writing.current) setExperiment(latestExp);
           }
           if (TERMINAL_JOB_STATUSES.has(updatedJob.status)) {
             const idx = await fetchCompareIndex();
@@ -356,18 +390,51 @@ export function useCompareV2Workspace() {
       active = false;
       window.clearInterval(timer);
     };
-  }, [activeJob, activeExperimentId]);
+  }, [activeJob, activeExperimentId, loadingPage]);
 
-  const flushExperimentSave = useCallback(async (expToSave: CompareExperiment) => {
-    try {
-      const saved = await saveCompareExperiment(expToSave.id, expToSave);
-      setExperiment((curr) => (curr?.id === saved.id ? saved : curr));
-      const idx = await fetchCompareIndex();
-      setIndex(idx);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+  const flushExperimentSave = useCallback((expToSave: CompareExperiment) => {
+    if (pendingSaveExpRef.current === expToSave) pendingSaveExpRef.current = null;
+    const token = requestId.current;
+    const serial = ++latestSaveId.current;
+    writing.current = true;
+    saving.current = saving.current.then(async () => {
+      try {
+        const last = previousSave.current;
+        let payload = expToSave;
+        // Edits made during the preceding request share its original page snapshot.
+        if (expToSave.page && last?.result.page && last.input.id === expToSave.id &&
+            last.input.layoutRevision === expToSave.layoutRevision && last.input.page?.ids === expToSave.page.ids) {
+          const page = last.result.page;
+          payload = { ...expToSave, page, layoutRevision: last.result.layoutRevision,
+            removedCaseIds: expToSave.removedCaseIds?.filter(id => page.ids.includes(id)) };
+        }
+        const saved = await saveCompareExperiment(expToSave.id, payload);
+        previousSave.current = saved.page ? { input: expToSave, result: saved } : null;
+        if (token === requestId.current && serial === latestSaveId.current && !pendingSaveExpRef.current) {
+          rememberPage(saved);
+          setExperiment((curr) => curr?.id === saved.id ? saved : curr);
+        }
+        setIndex(await fetchCompareIndex());
+        return true;
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+        return false;
+      } finally {
+        if (serial === latestSaveId.current) writing.current = false;
+      }
+    });
+    return saving.current;
+  }, [rememberPage]);
+
+  const changePage = useCallback(async (page: ExperimentPageRequest) => {
+    if (!experiment) return;
+    const token = requestId.current;
+    if (pendingSaveExpRef.current) {
+      if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
+      void flushExperimentSave(pendingSaveExpRef.current);
     }
-  }, []);
+    if (await saving.current && token === requestId.current) await loadExperimentById(experiment.id, page);
+  }, [experiment, flushExperimentSave, loadExperimentById]);
 
   const mutateExperiment = useCallback(
     (updater: (prev: CompareExperiment) => CompareExperiment, immediate = false) => {
@@ -376,16 +443,9 @@ export function useCompareV2Workspace() {
         const next = recomputeExperimentLocally(updater(prev));
         pendingSaveExpRef.current = next;
         if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
-        if (immediate) {
-          void flushExperimentSave(next);
-        } else {
-          saveTimerRef.current = window.setTimeout(() => {
-            if (pendingSaveExpRef.current) {
-              void flushExperimentSave(pendingSaveExpRef.current);
-              pendingSaveExpRef.current = null;
-            }
-          }, 350);
-        }
+        saveTimerRef.current = window.setTimeout(() => {
+          if (pendingSaveExpRef.current) void flushExperimentSave(pendingSaveExpRef.current);
+        }, immediate ? 0 : 350);
         return next;
       });
     },
@@ -610,6 +670,7 @@ export function useCompareV2Workspace() {
         return {
           ...prev,
           cases: prev.cases.filter((c) => c.id !== caseId),
+          ...(prev.page && { removedCaseIds: [...(prev.removedCaseIds ?? []), caseId] }),
           cells: nextCells,
         };
       }, true);
@@ -741,16 +802,24 @@ export function useCompareV2Workspace() {
       if (!targetExpId) return;
       if (experiment && targetExpId === experiment.id) {
         setExperiment((prev) => {
-          if (!prev) return prev;
+          if (!prev || prev.id !== targetExpId || (prev.page && !prev.cells[caseId])) return prev;
           const row = { ...(prev.cells[caseId] ?? {}) };
           const cell = { ...(row[variantId] ?? { status: "idle" as const }) };
+          let page = prev.page;
+          const stats = page?.columns?.[variantId];
+          if (stats && page) {
+            const next = { ...stats };
+            if (cell.rating) next[cell.rating === "pass" ? "passCount" : cell.rating]--;
+            if (rating) next[rating === "pass" ? "passCount" : rating]++;
+            page = { ...page, columns: { ...page.columns, [variantId]: next } };
+          }
           if (rating === null) {
             delete cell.rating;
           } else {
             cell.rating = rating;
           }
           row[variantId] = cell;
-          return { ...prev, cells: { ...prev.cells, [caseId]: row } };
+          return { ...prev, page, cells: { ...prev.cells, [caseId]: row } };
         });
       }
       await patchCompareCell(targetExpId, caseId, variantId, { rating });
@@ -765,7 +834,7 @@ export function useCompareV2Workspace() {
       const cleaned = note?.trim() || null;
       if (experiment && targetExpId === experiment.id) {
         setExperiment((prev) => {
-          if (!prev) return prev;
+          if (!prev || prev.id !== targetExpId || (prev.page && !prev.cells[caseId])) return prev;
           const row = { ...(prev.cells[caseId] ?? {}) };
           const cell = { ...(row[variantId] ?? { status: "idle" as const }) };
           if (cleaned === null) {
@@ -786,24 +855,27 @@ export function useCompareV2Workspace() {
     async (caseId: string, variantId: string, cellOverride: CellOverride | null) => {
       if (!experiment) return;
       await patchCompareCell(experiment.id, caseId, variantId, { cellOverride });
-      const latest = await fetchCompareExperiment(experiment.id);
-      setExperiment(latest);
+      const token = requestId.current;
+      const latest = await fetchCompareExperiment(experiment.id, pages.current.get(experiment.id));
+      if (requestId.current === token) setExperiment((curr) => curr?.id === latest.id ? latest : curr);
     },
     [experiment],
   );
 
   const runCells = useCallback(
-    async (cellKeys?: Array<{ caseId: string; variantId: string }>, skipCompleted = true) => {
+    async (cellKeys?: Array<{ caseId: string; variantId: string }>, skipCompleted = true, variantIds?: string[]) => {
       if (!experiment) return null;
       if (pendingSaveExpRef.current) {
         if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
         await flushExperimentSave(pendingSaveExpRef.current);
         pendingSaveExpRef.current = null;
       }
-      const job = await runCompareExperiment(experiment.id, { cellKeys, skipCompleted });
+      if (!(await saving.current)) return null;
+      const job = await runCompareExperiment(experiment.id, { cellKeys, skipCompleted, variantIds });
       setActiveJob(job);
-      const latest = await fetchCompareExperiment(experiment.id);
-      setExperiment(latest);
+      const token = requestId.current;
+      const latest = await fetchCompareExperiment(experiment.id, pages.current.get(experiment.id));
+      if (requestId.current === token) setExperiment((curr) => curr?.id === latest.id ? latest : curr);
       return job;
     },
     [experiment, flushExperimentSave],
@@ -840,6 +912,8 @@ export function useCompareV2Workspace() {
     experiment,
     loadingIndex,
     loadingExperiment,
+    loadingPage,
+    changePage,
     migrating,
     error,
     setError,

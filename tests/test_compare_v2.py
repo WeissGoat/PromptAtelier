@@ -213,7 +213,46 @@ class CompareV2ApiTest(TestCase):
         self.client = TestClient(self.app)
 
     def tearDown(self):
+        # The first GET can schedule a similarity write after the response returns.
+        store = self.app.state.compare_v2_store
+        deadline = time.monotonic() + 5
+        while True:
+            with store._backfill_lock:
+                if not store._backfill_active:
+                    break
+            if time.monotonic() >= deadline:
+                self.fail("Compare similarity worker still writing to temporary workspace")
+            time.sleep(0.01)
         self.tmp.cleanup()
+
+    def test_large_experiment_paging_routes(self):
+        from unittest.mock import patch
+        from tags_machine_core.web.services import compare_v2_rows
+
+        store = self.app.state.compare_v2_store
+        aid = store.create_artist("paging")["id"]
+        with patch.object(compare_v2_rows, "PAGE_THRESHOLD", 2):
+            exp = store.create_experiment(aid, "large", cases=[
+                dict(id=f"c{i}", name=f"row {i}", template={"seed": i, "prompt": "sky"})
+                for i in range(5)
+            ])
+        eid, vid = exp["id"], exp["variants"][0]["id"]
+        url = f"/api/compare/v2/experiments/{eid}"
+        self.assertEqual(self.client.get(url + "?limit=101").status_code, 400)
+        self.assertEqual(len(self.client.get(url).json()["cases"]), 5)
+        result = self.client.get(url, params={"limit": 2, "offset": 2}).json()
+        self.assertEqual(result["page"]["ids"], ["c2", "c3"])
+        self.assertEqual(result["page"]["columns"][vid]["runnable"], 5)
+        self.assertEqual(self.client.get(url + "?limit=2&q=row%204").json()["page"]["ids"], ["c4"])
+        self.assertEqual(self.client.patch(url + f"/cells/c4/{vid}", json={"rating": "pass"}).status_code, 200)
+        self.assertEqual(self.client.patch(url + f"/cells/gone/{vid}", json={"rating": "star"}).status_code, 404)
+        result["description"] = "edit"
+        stored = self.client.put(url, json=result).json()
+        self.assertEqual(stored["page"]["columns"][vid]["passCount"], 1)
+        query = {"experiment_id": eid, "limit": 1, "item_limit": 1, "item_offset": 4}
+        groups = self.client.get(f"/api/compare/v2/artists/{aid}/diff-groups", params=query).json()
+        self.assertEqual(groups["totalGroups"], 1)
+        self.assertEqual(groups["groups"][0]["items"][0]["caseId"], "c4")
 
     def test_experiment_tags_aggregate_and_backfill_without_reordering(self):
         store = self.app.state.compare_v2_store

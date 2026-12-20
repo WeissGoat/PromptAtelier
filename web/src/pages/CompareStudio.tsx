@@ -7,6 +7,7 @@ import { CaseFocusView } from "../compare/v2/components/CaseFocusView";
 import { CompareToolbar } from "../compare/v2/components/CompareToolbar";
 import { DeepCompareModalV2 } from "../compare/v2/components/DeepCompareModalV2";
 import { DiffGroupView } from "../compare/v2/components/DiffGroupView";
+import { ExperimentPager } from "../compare/v2/components/ExperimentPager";
 import { ExperimentBriefBanner } from "../compare/v2/components/ExperimentBriefBanner";
 import { ImportCasesModal } from "../compare/v2/components/ImportCasesModal";
 import { ImportFolderModal } from "../compare/v2/components/ImportFolderModal";
@@ -128,6 +129,7 @@ export function CompareStudio({ onOpenNode, history }: { onOpenNode?: OpenImageN
 
   const pendingCount = useMemo(() => {
     if (!ws.experiment) return 0;
+    if (ws.experiment.page) return ws.experiment.page.pendingCount;
     let count = 0;
     for (const sc of ws.experiment.cases) {
       const row = ws.experiment.cells[sc.id] ?? {};
@@ -315,6 +317,10 @@ export function CompareStudio({ onOpenNode, history }: { onOpenNode?: OpenImageN
           ) : null}
 
           <ExperimentBriefBanner brief={ws.experiment?.brief} />
+          {ws.experiment?.page && !ws.loadingExperiment && viewMode !== "diff-group" && (
+            <ExperimentPager key={ws.experiment.id} page={ws.experiment.page}
+              busy={ws.loadingPage} onPage={ws.changePage} />
+          )}
 
           {ws.loadingIndex || ws.loadingExperiment ? (
             <div className="cv2-empty-state">
@@ -348,7 +354,9 @@ export function CompareStudio({ onOpenNode, history }: { onOpenNode?: OpenImageN
                 </button>
               </div>
             </div>
-          ) : ws.experiment.cases.length === 0 ? (
+          ) : ws.experiment.page?.query && ws.experiment.cases.length === 0 && viewMode !== "diff-group" ? (
+            <div className="cv2-empty">没有匹配的底图，请更换搜索词或清空搜索。</div>
+          ) : (ws.experiment.page?.caseCount ?? ws.experiment.cases.length) === 0 ? (
             <div className="cv2-empty-state">
               <ImagePlus size={30} />
               <h3 style={{ margin: 0 }}>当前实验「{ws.experiment.name}」还没有底图</h3>
@@ -377,6 +385,10 @@ export function CompareStudio({ onOpenNode, history }: { onOpenNode?: OpenImageN
             </div>
           ) : viewMode === "matrix" ? (
             <MatrixView
+              key={JSON.stringify([ws.experiment.id, ws.experiment.page?.offset, ws.experiment.page?.query])}
+              onRunColumn={(vid) => {
+                void ws.runCells(undefined, true, [vid]).catch((err) => ws.setError(errorMessage(err)));
+              }}
               experiment={ws.experiment}
               isRunning={isRunning}
               onOpenDeepCompare={(items, startIndex) =>
@@ -403,6 +415,7 @@ export function CompareStudio({ onOpenNode, history }: { onOpenNode?: OpenImageN
             />
           ) : viewMode === "diff-group" ? (
             <DiffGroupView
+              key={ws.experiment.id}
               artistId={ws.activeArtistId}
               experiment={ws.experiment}
               onOpenDeepCompare={(items, startIndex) =>
@@ -413,6 +426,7 @@ export function CompareStudio({ onOpenNode, history }: { onOpenNode?: OpenImageN
             />
           ) : (
             <CaseFocusView
+              key={JSON.stringify([ws.experiment.id, ws.experiment.page?.offset, ws.experiment.page?.query])}
               experiment={ws.experiment}
               isRunning={isRunning}
               onOpenDeepCompare={(items, startIndex) =>
@@ -432,6 +446,8 @@ export function CompareStudio({ onOpenNode, history }: { onOpenNode?: OpenImageN
 
       {pureGalleryState.isOpen && ws.experiment && ws.experiment.cases.length > 0 ? (
         <PureGalleryView
+          key={ws.experiment.id}
+          onPage={ws.changePage}
           experiment={ws.experiment}
           hasActiveChildModal={Boolean(detailState || deepCompareState.isOpen)}
           initialCaseId={pureGalleryState.initialCaseId}

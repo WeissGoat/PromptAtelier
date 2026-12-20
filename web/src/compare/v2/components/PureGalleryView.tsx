@@ -13,6 +13,7 @@ import type {
   CellRating,
   CellResult,
   CompareExperiment,
+  ExperimentPageRequest,
   ComparePairItem,
   OpenCompareDetailPayload,
   SourceCase,
@@ -43,6 +44,7 @@ type PureGalleryViewProps = {
   hasActiveChildModal: boolean;
   initialCaseId?: string;
   initialVariantId?: string;
+  onPage?: (page: ExperimentPageRequest) => void;
   onClose: () => void;
   onRateCell: (caseId: string, variantId: string, rating: CellRating | null) => void;
   onToggleVariantVisible: (variantId: string, visible: boolean) => void;
@@ -61,12 +63,15 @@ export function PureGalleryView({
   initialCaseId,
   initialVariantId,
   onClose,
+  onPage,
   onRateCell,
   onToggleVariantVisible,
   onOpenDeepCompare,
   onOpenImageDetail,
 }: PureGalleryViewProps) {
   const cases = experiment.cases;
+  const page = experiment.page;
+  const targetRow = useRef<number | null>(null);
   const hasAnySource = useMemo(
     () => cases.some((c) => Boolean(c.template.sourceImage?.sourcePath)),
     [cases],
@@ -283,6 +288,25 @@ export function PureGalleryView({
   }, [cases, colWidth, columns, containerWidth, initialCaseId, initialVariantId, rowOffsets]);
 
   useEffect(() => {
+    if (!page || targetRow.current === null) return;
+    const index = targetRow.current - page.offset;
+    if (index >= 0 && index < cases.length) {
+      targetRow.current = null;
+      scrollToRow(index);
+    }
+  }, [page, cases.length, scrollToRow]);
+
+  function jumpTo(index: number) {
+    if (!page || !onPage) return scrollToRow(index);
+    const row = Math.max(0, Math.min(index, page.total - 1));
+    const offset = Math.floor(row / page.limit) * page.limit;
+    if (offset === page.offset) return scrollToRow(row - offset);
+    pendingInitialRef.current = false;
+    targetRow.current = row;
+    onPage({ query: page.query, limit: page.limit, offset });
+  }
+
+  useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
       if (hasActiveChildModal) return;
       const target = e.target as HTMLElement | null;
@@ -445,15 +469,21 @@ export function PureGalleryView({
             {experiment.name}
           </span>
           <span className="cv2-pg-progress">
-            第 {cases.length > 0 ? firstVisibleIdx + 1 : 0} / {cases.length} 组
+            第 {cases.length > 0 ? (page?.offset ?? 0) + firstVisibleIdx + 1 : 0} / {page?.total ?? cases.length} 组
           </span>
+          {page && onPage && <>
+            <button className="cv2-pg-pill" type="button" disabled={!page.offset}
+              onClick={() => jumpTo(page.offset - page.limit)}>上一页</button>
+            <button className="cv2-pg-pill" type="button" disabled={page.offset + page.limit >= page.total}
+              onClick={() => jumpTo(page.offset + page.limit)}>下一页</button>
+          </>}
           <form
             className="cv2-pg-jump-form"
             onSubmit={(e) => {
               e.preventDefault();
               const num = Number.parseInt(jumpDraft, 10);
               if (Number.isFinite(num) && num >= 1) {
-                scrollToRow(num - 1);
+                jumpTo(num - 1);
                 setJumpDraft("");
               }
             }}

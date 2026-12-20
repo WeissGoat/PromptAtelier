@@ -1,4 +1,6 @@
+import { useVirtualizer } from "@tanstack/react-virtual";
 import {
+  ArrowUp,
   Check,
   Columns,
   Eye,
@@ -9,7 +11,7 @@ import {
   Trash2,
   X as XIcon,
 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { thumbUrl } from "../../../api/client";
 import type { ImageDetailItem, ImageDetailSeries } from "../../../components/ImageDetailDialog";
@@ -22,6 +24,7 @@ import {
   pickPrimarySimilarity,
   similarityTone,
 } from "../diffEngine";
+import { readMatrixPosition, restoreMatrixPosition, saveMatrixPosition } from "../matrixPosition";
 import type {
   CellRating,
   CellResult,
@@ -35,6 +38,7 @@ import type {
 type MatrixViewProps = {
   experiment: CompareExperiment;
   isRunning: boolean;
+  onRunColumn?: (variantId: string) => void;
   onRunCells: (cellKeys: Array<{ caseId: string; variantId: string }>, skipCompleted?: boolean) => void;
   onRateCell: (caseId: string, variantId: string, rating: CellRating | null) => void;
   onRemoveCase: (caseId: string) => void;
@@ -48,6 +52,7 @@ export function MatrixView({
   experiment,
   isRunning,
   onRunCells,
+  onRunColumn,
   onRateCell,
   onRemoveCase,
   onToggleVariantVisible,
@@ -55,13 +60,20 @@ export function MatrixView({
   onOpenImageDetail,
   onOpenPureGallery,
 }: MatrixViewProps) {
-  const [thumbSize, setThumbSize] = useState(200);
+  const [saved] = useState(() => {
+    const position = readMatrixPosition(experiment.id);
+    if (!experiment.page || !position) return position;
+    const samePage = experiment.page.ids.includes(position.caseId);
+    return { ...position, browseMode: "continuous", searchQuery: "",
+      offset: samePage ? position.offset : 0, index: samePage ? position.index : 0 };
+  });
+  const [thumbSize, setThumbSize] = useState(saved?.thumbSize ?? 200);
   const dpr = typeof window !== "undefined" ? Math.min(2, window.devicePixelRatio || 1) : 1;
   const thumbLongEdge = Math.min(960, Math.max(480, Math.round(thumbSize * dpr * 1.5)));
   const [stickyBaseline, setStickyBaseline] = useState(true);
-  const [pageSize, setPageSize] = useState(20);
-  const [page, setPage] = useState(0);
-  const [searchQuery, setSearchQuery] = useState("");
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const [browseMode, setBrowseMode] = useState(saved?.browseMode ?? "continuous");
+  const [searchQuery, setSearchQuery] = useState(saved?.searchQuery ?? "");
 
   const visibleVariants = useMemo(
     () => experiment.variants.filter((v) => v.visible !== false),
@@ -88,12 +100,95 @@ export function MatrixView({
     [experiment.cases],
   );
 
-  const totalPages = pageSize <= 0 ? 1 : Math.max(1, Math.ceil(filteredCases.length / pageSize));
+  const virtual = browseMode === "continuous" && filteredCases.length > 20;
+  const pageSize = Number(browseMode) || filteredCases.length || 1;
+  const totalPages = Math.max(1, Math.ceil(filteredCases.length / pageSize));
+  const [resumeIndex] = useState(() => {
+    if (!saved || !filteredCases.length) return 0;
+    const index = filteredCases.findIndex((item) => item.id === saved.caseId);
+    return index >= 0 ? index : Math.min(saved.index, filteredCases.length - 1);
+  });
+  const [page, setPage] = useState(() => Math.floor(resumeIndex / pageSize));
   const safePage = Math.min(page, totalPages - 1);
-  const pagedCases = useMemo(() => {
-    if (pageSize <= 0) return filteredCases;
-    return filteredCases.slice(safePage * pageSize, (safePage + 1) * pageSize);
-  }, [filteredCases, pageSize, safePage]);
+  const getRowKey = useCallback((index: number) => filteredCases[index].id, [filteredCases]);
+  const estimateSize = (index: number) => {
+    const { width, height } = filteredCases[index].template;
+    return Math.max(200, thumbSize) * (width && height ? height / width : 1) + 120;
+  };
+  // Mount the saved row immediately, then align it after actual heights are measured.
+  const [initialOffset] = useState(() => {
+    let top = 0;
+    if (virtual) for (let i = 0; i < resumeIndex; i++) top += estimateSize(i);
+    return top;
+  });
+  const restoring = useRef(true);
+  const rows = useVirtualizer<HTMLDivElement, HTMLTableRowElement>({
+    enabled: virtual,
+    count: filteredCases.length,
+    getScrollElement: () => scrollRef.current,
+    getItemKey: getRowKey,
+    estimateSize,
+    initialOffset: restoring.current ? initialOffset : 0,
+    initialRect: { width: 0, height: 800 },
+    overscan: 5,
+  });
+  const virtualRows = rows.getVirtualItems();
+  const first = virtualRows[0];
+  const last = virtualRows[virtualRows.length - 1];
+  const pageStart = safePage * pageSize;
+  const displayedCases = virtual
+    ? filteredCases.slice(first?.index ?? 0, last ? last.index + 1 : 20)
+    : filteredCases.slice(pageStart, pageStart + pageSize);
+
+  function scrollToTop() {
+    if (scrollRef.current) scrollRef.current.scrollTop = 0;
+  }
+
+  function changePage(nextPage: number) {
+    scrollToTop();
+    setPage(nextPage);
+  }
+
+  const settings = useRef({ browseMode, thumbSize, searchQuery });
+  useLayoutEffect(() => {
+    settings.current = { browseMode, thumbSize, searchQuery };
+  }, [browseMode, thumbSize, searchQuery]);
+
+  const layout = useRef({ thumbSize, columns: visibleVariants.length });
+  useLayoutEffect(() => {
+    if (virtual && (layout.current.thumbSize !== thumbSize || layout.current.columns !== visibleVariants.length)) {
+      rows.measure();
+    }
+    layout.current = { thumbSize, columns: visibleVariants.length };
+  }, [rows, virtual, thumbSize, visibleVariants.length]);
+
+  useLayoutEffect(() => {
+    const scroll = scrollRef.current!;
+    const persist = () => saveMatrixPosition(experiment.id, scroll, settings.current);
+    window.addEventListener("pagehide", persist);
+    return () => {
+      window.removeEventListener("pagehide", persist);
+      persist();
+    };
+  }, [experiment.id]);
+
+  useLayoutEffect(() => {
+    restoring.current = false;
+    if (!saved) return;
+    const scroll = scrollRef.current!;
+    restoreMatrixPosition(scroll, resumeIndex, saved);
+    let frame = requestAnimationFrame(() => {
+      frame = requestAnimationFrame(() => restoreMatrixPosition(scroll, resumeIndex, saved));
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [saved, resumeIndex]);
+
+  const caseDiffs = useMemo(
+    () => new Map(experiment.cases.map((sc) => [
+      sc.id, getCaseDuplicateMap(sc, experiment.variants, experiment.cells[sc.id]),
+    ])),
+    [experiment.cases, experiment.cells, experiment.variants],
+  );
 
   const columnStats = useMemo(() => {
     const map = new Map<
@@ -108,6 +203,12 @@ export function MatrixView({
         avgSimSrc: number | null;
       }
     >();
+    if (experiment.page?.columns) {
+      for (const [vid, stats] of Object.entries(experiment.page.columns)) {
+        map.set(vid, { ...stats, pass: stats.passCount });
+      }
+      return map;
+    }
     const simBuckets = new Map<string, { base: number[]; src: number[] }>();
     for (const v of experiment.variants) {
       map.set(v.id, { succeeded: 0, runnable: 0, star: 0, pass: 0, fail: 0, avgSimBase: null, avgSimSrc: null });
@@ -115,7 +216,7 @@ export function MatrixView({
     }
     for (const sc of experiment.cases) {
       const row = experiment.cells[sc.id] ?? {};
-      const dupMap = getCaseDuplicateMap(sc, experiment.variants, row);
+      const dupMap = caseDiffs.get(sc.id)!;
       for (const v of experiment.variants) {
         const entry = map.get(v.id)!;
         const info = dupMap.get(v.id);
@@ -139,13 +240,13 @@ export function MatrixView({
       entry.avgSimSrc = bucket.src.length > 0 ? bucket.src.reduce((a, b) => a + b, 0) / bucket.src.length : null;
     }
     return map;
-  }, [experiment.cases, experiment.cells, experiment.variants]);
+  }, [caseDiffs, experiment.cases, experiment.cells, experiment.variants, experiment.page]);
 
   const rowDetailSeries = useMemo<ImageDetailSeries[]>(() => {
     return filteredCases
       .map((sc) => {
         const row = experiment.cells[sc.id] ?? {};
-        const dupMap = getCaseDuplicateMap(sc, experiment.variants, row);
+        const dupMap = caseDiffs.get(sc.id)!;
         const sp = sc.template.sourceImage?.sourcePath;
         const hasBaseResult = Boolean(baselineVariant && row[baselineVariant.id]?.resultImage?.path);
         const items: ImageDetailItem[] = [];
@@ -180,7 +281,7 @@ export function MatrixView({
         return { id: sc.id, title: sc.name, items };
       })
       .filter((s) => s.items.length > 0);
-  }, [baselineVariant, experiment.cells, experiment.variants, filteredCases, visibleVariants]);
+  }, [baselineVariant, caseDiffs, experiment.cells, filteredCases, visibleVariants]);
 
   function openRowDetail(caseId: string, targetPath: string) {
     const sIdx = rowDetailSeries.findIndex((s) => s.id === caseId);
@@ -214,10 +315,10 @@ export function MatrixView({
           : baseCell?.resultImage?.path ?? sc.template.sourceImage?.sourcePath;
       if (!leftPath) continue;
 
-      const resolvedRight = getCaseDuplicateMap(sc, [variant], row).get(variant.id)?.resolved;
+      const resolvedRight = caseDiffs.get(sc.id)?.get(variant.id)?.resolved;
       const resolvedLeft =
         targetMode === "baseline" && baselineVariant
-          ? getCaseDuplicateMap(sc, [baselineVariant], row).get(baselineVariant.id)?.resolved
+          ? caseDiffs.get(sc.id)?.get(baselineVariant.id)?.resolved
           : undefined;
 
       if (sc.id === sourceCase.id) {
@@ -265,16 +366,16 @@ export function MatrixView({
     >
       <div className="cv2-view-bar">
         <div className="cv2-view-bar-group">
-          <input
+          {!experiment.page && <input
             className="cv2-input compact"
             onChange={(e) => {
               setSearchQuery(e.target.value);
-              setPage(0);
+              changePage(0);
             }}
             placeholder="搜索底图 / 角色 / Seed..."
             style={{ width: 180 }}
             value={searchQuery}
-          />
+          />}
           <label style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
             <span>缩略图</span>
             <input
@@ -325,25 +426,41 @@ export function MatrixView({
         </div>
 
         <div className="cv2-view-bar-group">
-          <select
+          {!experiment.page && <select
+            aria-label="矩阵浏览方式"
             className="cv2-input compact"
             onChange={(e) => {
-              setPageSize(Number(e.target.value));
-              setPage(0);
+              setBrowseMode(e.target.value);
+              changePage(0);
             }}
-            value={pageSize}
+            value={browseMode}
           >
+            <option value="continuous">连续滚动</option>
             <option value={20}>每页 20 张</option>
             <option value={50}>每页 50 张</option>
             <option value={100}>每页 100 张</option>
             <option value={0}>全部 ({filteredCases.length})</option>
-          </select>
+          </select>}
+          {virtual && !experiment.page && (
+            <>
+              <span style={{ fontVariantNumeric: "tabular-nums", minWidth: "9ch", textAlign: "center" }}>
+                {(rows.range?.startIndex ?? 0) + 1} / {filteredCases.length}
+              </span>
+              <button
+                className="cv2-btn secondary compact"
+                onClick={scrollToTop}
+                type="button"
+              >
+                <ArrowUp size={13} /> 回到顶部
+              </button>
+            </>
+          )}
           {totalPages > 1 ? (
             <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
               <button
                 className="cv2-btn secondary compact"
                 disabled={safePage === 0}
-                onClick={() => setPage((p) => Math.max(0, p - 1))}
+                onClick={() => changePage(safePage - 1)}
                 type="button"
               >
                 上一页
@@ -354,7 +471,7 @@ export function MatrixView({
               <button
                 className="cv2-btn secondary compact"
                 disabled={safePage >= totalPages - 1}
-                onClick={() => setPage((p) => Math.min(totalPages - 1, p + 1))}
+                onClick={() => changePage(safePage + 1)}
                 type="button"
               >
                 下一页
@@ -364,13 +481,13 @@ export function MatrixView({
         </div>
       </div>
 
-      <div className="cv2-matrix-scroll">
+      <div className="cv2-matrix-scroll" ref={scrollRef}>
         <table className="cv2-matrix-table">
           <thead>
             <tr>
               <th className="cv2-sticky-col">
                 <div className="cv2-col-header-top">
-                  <span className="cv2-col-title">底图行 ({filteredCases.length})</span>
+                  <span className="cv2-col-title">底图行 ({experiment.page?.total ?? filteredCases.length})</span>
                 </div>
                 <div className="cv2-hint">可直接拖入 PNG 到表格快速新增</div>
               </th>
@@ -395,7 +512,7 @@ export function MatrixView({
                           className="cv2-btn secondary compact"
                           disabled={isRunning}
                           onClick={() =>
-                            onRunCells(
+                            experiment.page && onRunColumn ? onRunColumn(variant.id) : onRunCells(
                               experiment.cases.map((c) => ({ caseId: c.id, variantId: variant.id })),
                               true,
                             )
@@ -436,15 +553,23 @@ export function MatrixView({
           </thead>
 
           <tbody>
-            {pagedCases.map((sourceCase) => {
+            {first && first.start > 0 && (
+              <tr aria-hidden="true" style={{ height: first.start }} />
+            )}
+            {displayedCases.map((sourceCase, offset) => {
               const row = experiment.cells[sourceCase.id] ?? {};
-              const dupMap = getCaseDuplicateMap(sourceCase, experiment.variants, row);
+              const dupMap = caseDiffs.get(sourceCase.id)!;
               const sourcePath = sourceCase.template.sourceImage?.sourcePath;
               const vibeCount = sourceCase.template.vibeSummary?.count ?? 0;
-              const caseNum = (caseIndexMap.get(sourceCase.id) ?? 0) + 1;
+              const caseNum = (experiment.page?.offset ?? 0) + (caseIndexMap.get(sourceCase.id) ?? 0) + 1;
 
               return (
-                <tr key={sourceCase.id}>
+                <tr
+                  key={sourceCase.id}
+                  data-case-id={sourceCase.id}
+                  data-index={virtualRows[offset]?.index ?? pageStart + offset}
+                  ref={virtualRows[offset] ? rows.measureElement : undefined}
+                >
                   <td className="cv2-sticky-col">
                     <div className="cv2-case-card">
                       {sourcePath ? (
@@ -455,6 +580,8 @@ export function MatrixView({
                         >
                           <img
                             alt={sourceCase.name}
+                            width={sourceCase.template.width}
+                            height={sourceCase.template.height}
                             loading="lazy"
                             src={thumbUrl(sourcePath, thumbLongEdge)}
                           />
@@ -544,6 +671,8 @@ export function MatrixView({
                               <>
                                 <img
                                   alt={`${sourceCase.name} - ${variant.name}`}
+                                  width={sourceCase.template.width}
+                                  height={sourceCase.template.height}
                                   loading="lazy"
                                   onClick={() => openRowDetail(sourceCase.id, cell.resultImage!.path)}
                                   src={thumbUrl(cell.resultImage.path, thumbLongEdge)}
@@ -708,6 +837,9 @@ export function MatrixView({
                 </tr>
               );
             })}
+            {last && last.index < filteredCases.length - 1 && (
+              <tr aria-hidden="true" style={{ height: rows.getTotalSize() - last.end }} />
+            )}
           </tbody>
         </table>
       </div>

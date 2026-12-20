@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   createParameterSweepVariants,
+  formatActualDiffBadges,
   formatSimilarityPercent,
   groupExperimentCellsByDiff,
   pickPrimarySimilarity,
@@ -39,6 +40,35 @@ function makeCase(id: string, prompt: string, overrides: Partial<SourceCase["tem
 }
 
 describe("Compare v2 diffEngine", () => {
+  it("keeps CFG precision when resolving requests and distinguishing similar variants", () => {
+    const sigma = 88.87784456804029;
+    const source = makeCase("c", "sky", {
+      scale: 5.000001, cfg_rescale: 0.1234567, raw_parameters: { skip_cfg_above_sigma: sigma },
+    });
+    const base: VariantSpec = { id: "b", name: "base", role: "baseline", order: 0, visible: true };
+    const baseline = resolveCellEffective(source, base);
+    expect(baseline.effectiveParams).toMatchObject({
+      scale: 5.000001, cfg_rescale: 0.1234567, skip_cfg_above_sigma: sigma,
+    });
+    const tiny = resolveCellEffective(source, {
+      ...base, role: "variant", paramOverrides: { skip_cfg_above_sigma: 88.877844 },
+    });
+    expect(tiny.isNoOp).toBe(false);
+    expect(tiny.effectiveSignature).not.toBe(baseline.effectiveSignature);
+    expect(formatActualDiffBadges(tiny.actualDiff)[0].text).toContain(`${sigma}→88.877844`);
+    const adjusted = resolveCellEffective(source, {
+      ...base, role: "variant", paramOverrides: {
+        scale: { mode: "set", value: 5.000002 },
+        cfg_rescale: { mode: "delta", value: 0.000001 },
+        skip_cfg_above_sigma: null,
+      },
+    });
+    expect(adjusted.effectiveParams.scale).toBe(5.000002);
+    expect(adjusted.effectiveParams.cfg_rescale).toBe(0.1234567 + 0.000001);
+    expect(adjusted.effectiveParams.skip_cfg_above_sigma).toBeUndefined();
+    expect(formatActualDiffBadges(adjusted.actualDiff).map(b => b.text)).toContain("SkipCFG: 88.8778→-");
+  });
+
   it("uses the saved Vibe precision for both the diff label and the group key", () => {
     const res = resolveCellEffective(makeCase("c", "sky"), {
       id: "v", name: "Vibe", role: "variant", order: 1, visible: true,
