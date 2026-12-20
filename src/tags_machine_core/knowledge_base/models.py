@@ -9,6 +9,10 @@ CATALOG_ITEM_SCHEMA = "tags-machine-core.action-catalog-item/v1"
 CATALOG_POINTER_SCHEMA = "tags-machine-core.action-catalog-pointer/v1"
 IMPORT_RESULT_SCHEMA = "tags-machine-core.kb-import-result/v1"
 SEARCH_RESULT_SCHEMA = "tags-machine-core.action-search-result/v1"
+COLLECTION_LIST_SCHEMA = "tags-machine-core.action-collections/v1"
+COLLECTION_SHOW_SCHEMA = "tags-machine-core.action-collection-show/v1"
+SIMILAR_RESULT_SCHEMA = "tags-machine-core.action-similar-result/v1"
+KB_STATUS_SCHEMA = "tags-machine-core.kb-status/v1"
 
 
 class CatalogWarning(BaseModel):
@@ -66,7 +70,10 @@ class CatalogActionSummary(BaseModel):
     name: str
     description: str | None = None
     character_scope: str | None = None
+    clothing_state: str | None = None
     positive_terms: list[str] = Field(default_factory=list)
+    positive_text: str = ""
+    negative_text: str = ""
     negative_terms_count: int = 0
     negative_hash: str
 
@@ -77,15 +84,45 @@ class ActionCatalogItem(BaseModel):
     id: str
     kind: Literal["action"] = "action"
     source: CatalogSource
+    source_tier: int = 1
+    star_rating: int = 0
+    tag_count: int = 0
+    has_classify: bool = False
+    has_legacy_syntax: bool = False
+    has_style_noise: bool = False
+    normalized_tags: list[str] = Field(default_factory=list)
     files: CatalogFiles
     classification: ActionClassification
     action: CatalogActionSummary
     alias_group: str
     canonical_ref: str
     aliases: list[str] = Field(default_factory=list)
+    collections: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
 
     model_config = ConfigDict(populate_by_name=True)
+
+
+class CatalogCollectionItem(BaseModel):
+    order: int
+    name: str
+    member_ref: str
+    action_ref: str | None = None
+    has_action: bool = False
+
+
+class CatalogCollection(BaseModel):
+    ref: str
+    kind: Literal["stn", "st", "collection"] = "collection"
+    source_root_id: str
+    member_count: int = 0
+    indexed_member_count: int = 0
+    domains: list[str] = Field(default_factory=list)
+    casts: list[str] = Field(default_factory=list)
+    poses: list[str] = Field(default_factory=list)
+    tones: list[str] = Field(default_factory=list)
+    flags: list[str] = Field(default_factory=list)
+    items: list[CatalogCollectionItem] = Field(default_factory=list)
 
 
 class KnowledgeBaseImportResult(BaseModel):
@@ -94,6 +131,7 @@ class KnowledgeBaseImportResult(BaseModel):
     build_dir: str
     record_count: int
     alias_group_count: int
+    collection_count: int = 0
     warning_count: int
     reused_build: bool
 
@@ -102,6 +140,7 @@ class KnowledgeBaseImportResult(BaseModel):
 
 class CatalogManifest(BaseModel):
     schema_id: str = Field(default="tags-machine-core.action-catalog-manifest/v1", alias="schema")
+    storage_format: str = "sqlite/v2"
     catalog_hash: str
     created_at: str
     action_root: str
@@ -109,6 +148,7 @@ class CatalogManifest(BaseModel):
     source_roots: list[dict[str, str]]
     record_count: int
     alias_group_count: int
+    collection_count: int = 0
     warning_count: int
 
     model_config = ConfigDict(populate_by_name=True)
@@ -126,6 +166,8 @@ class LoadedCatalog(BaseModel):
     manifest: CatalogManifest
     items: list[ActionCatalogItem]
     warnings: list[CatalogWarning]
+    collections: list[CatalogCollection] = Field(default_factory=list)
     build_dir: Path
+    db_path: Path | None = None
 
     model_config = ConfigDict(arbitrary_types_allowed=True)

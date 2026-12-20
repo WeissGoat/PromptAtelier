@@ -3,10 +3,21 @@ action_root: "F:/my_project/new/tags_machine/design/动作改2"
 catalog_dir: "../cache/action_catalog"
 
 sources:
+  # 新动作节点唯一真源（跳过纯图片目录）
   - id: action_new
     path: new
+    kind: action
     enabled: true
 
+  # 旧动作组（独立物理目录，同时作为动作节点与动作组收录；与 new/ 重词时优先保留 new/）
   - id: legacy_action_folders
     pattern: st_*
+    kind: action
+    collection: true
+    enabled: true
+
+  # 新版故事集（指向 new/ 的 Junction，仅作为动作组收录，绝不重复录入 actions 表）
+  - id: new_story_sets
+    pattern: stn_*
+    kind: collection
     enabled: true

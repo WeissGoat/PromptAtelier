@@ -155,6 +155,91 @@ def normalize_search_text(value: object) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+_CANON_WEIGHT_PREFIX_RE = re.compile(r"(?<!\w)-?\d+(?:\.\d+)?::")
+_CANON_SD_WEIGHT_RE = re.compile(r":\s*-?\d+(?:\.\d+)?\s*(?=\))")
+_CANON_SYMBOL_RE = re.compile(r"[{}\[\]()\"'`~|<>\\/*+]+")
+_STAR_RATING_RE = re.compile(r"(?<!\d)([1-5])\s*star(?![a-z0-9])", re.IGNORECASE)
+_STAR_QUALITY_WEIGHT = {5: 3, 4: 2, 3: 1, 0: 0, 2: -1, 1: -2}
+_LEGACY_BRACE_RE = re.compile(r"\{[^{}]+\}")
+_LEGACY_BRACKET_RE = re.compile(r"\[[^\[\]]+\]")
+_LEGACY_SD_PAREN_RE = re.compile(r"\([^()]+:\s*-?\d+(?:\.\d+)?\)")
+_STYLE_YEAR_RE = re.compile(r"^year\s+\d{4}$")
+_STYLE_NOISE_EXACT = frozenset(
+    {
+        "masterpiece",
+        "best quality",
+        "high quality",
+        "amazing quality",
+        "very aesthetic",
+        "aesthetic",
+        "absurdres",
+        "highres",
+        "ultra detailed",
+        "ultra-detailed",
+        "ultra detailed anime style",
+        "semi-realistic",
+        "semi realistic",
+        "anime style",
+        "anime coloring",
+        "official style",
+        "newest",
+        "recent",
+        "score 9",
+        "score 8 up",
+        "score 7 up",
+        "source anime",
+    }
+)
+_STYLE_NOISE_SUBSTRINGS = ("purple outline", "glowing eyes", "artist:")
+
+
+def canonicalize_prompt_tags(source: str | list[str] | None) -> list[str]:
+    """去除 NAI/SD 权重、括号与装饰符号、下划线和换行后去重排序，供指纹去重与 Jaccard 相似检索使用。"""
+    if not source:
+        return []
+    raw = ", ".join(source) if isinstance(source, list) else str(source)
+    s = _CANON_WEIGHT_PREFIX_RE.sub(" ", raw)
+    s = s.replace("::", " ")
+    s = _CANON_SD_WEIGHT_RE.sub("", s)
+    tags: set[str] = set()
+    for part in re.split(r"[,\r\n]+", s):
+        cleaned = part.strip().casefold().replace("_", " ")
+        cleaned = _CANON_SYMBOL_RE.sub(" ", cleaned)
+        cleaned = re.sub(r"\s+", " ", cleaned).strip(" .;:!?-")
+        if cleaned:
+            tags.add(cleaned)
+    return sorted(tags)
+
+
+def extract_star_rating(name_or_id: str | None) -> int:
+    match = _STAR_RATING_RE.search(name_or_id or "")
+    return int(match.group(1)) if match else 0
+
+
+def star_quality_rank(star_rating: int) -> int:
+    return _STAR_QUALITY_WEIGHT.get(star_rating, 0)
+
+
+def detect_hygiene_flags(positive_text: str, normalized_tags: list[str]) -> tuple[bool, bool]:
+    """检测旧版权重语法（{}/[]/(tag:1.2)）与通用画风/质量/年份残留。"""
+    raw = positive_text or ""
+    has_legacy = bool(
+        _LEGACY_BRACE_RE.search(raw)
+        or _LEGACY_BRACKET_RE.search(raw)
+        or _LEGACY_SD_PAREN_RE.search(raw)
+    )
+    has_style = False
+    for tag in normalized_tags:
+        if (
+            tag in _STYLE_NOISE_EXACT
+            or _STYLE_YEAR_RE.match(tag)
+            or any(marker in tag for marker in _STYLE_NOISE_SUBSTRINGS)
+        ):
+            has_style = True
+            break
+    return has_legacy, has_style
+
+
 def split_prompt_terms(fragments: list[str]) -> list[str]:
     terms: list[str] = []
     seen: set[str] = set()

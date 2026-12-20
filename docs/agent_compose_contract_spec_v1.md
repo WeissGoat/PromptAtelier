@@ -32,8 +32,8 @@
 | 已有能力 | 位置 | 用途 |
 |---|---|---|
 | AgentComposer：`composer: agent` + `agent_result` → PromptBundle，画风由 renderer 叠加 | `composers/agent.py`、`services/json_api.py` | **生图通道直接复用**：每帧的 positive/negative 作为 `agent_result` 提交，artist 仍由脚本控制 |
-| 动作知识库 Catalog（`kb facets/search/show`，基于 `classify.yaml`） | `knowledge_base/`、`动作改2/tools/knowledge_base` | Agent 新增场景时检索参考动作 |
-| 动作库 Skill：`action-kb-search`、`novelai-v4-5-syntax` | `动作改2/.agents/skills/` | 检索流程与权重语法直接引用 |
+| 动作知识库 Catalog（`tm-core kb facets/search/show/similar/collections/status`，SQLite + FTS5） | `src/tags_machine_core/knowledge_base/`（唯一入口，`动作改2/tools/knowledge_base` 已废弃） | Agent 新增/改写场景时免配置检索参考动作与近似骨架 |
+| 契约与提示词 Skill：`compose-contract-author`、`nai45-prompt` / `nai5-prompting` | `.agents/skills/`、全局提示词 Skill | 检索流程内联在 `compose-contract-author` 中，不再依赖旧 `action-kb-search` |
 | 节点信息：角色分区、`character_scope`、`clothing.state`、`classify.yaml` | 节点 `meta.yaml` / `classify.yaml` | 作为 Agent 判断的信息 |
 | tag 归一化、去重、冲突规则 | `policies/rules/` | 校验器复用；Web 解析的归一化规则与之保持一致 |
 | Web 组件：NodeRoleGroup、RenderParamsPanel、ComfyTargetPanel、GenerationTasksPanel、`compare/tagDiff.ts` | `web/src` | 新页面直接组合 |
@@ -89,7 +89,7 @@ PromptAtelier/cache/contract_index.json   # 可重建索引：按节点筛选、
 - 文件名即 `id`：Web 创建时按「创建时间 + 动作组 ref」生成，重名时加短后缀。保留中日文等字母数字（如 `20261104-0238_stn_铃兰x忍冬`），空格、斜杠等其他字符换成 `_`。人可读的名称放在 `title` 中，由 Agent 选填。
 - 一个任务一个文件，请求信息和产物在同一个文件里；「要求 prompt」由 Web 按需生成，不落盘。
 - 历史与回滚依赖动作库仓库（`tags_machine_node_story`）的 git。
-- 不影响现有工具：KB 只扫描 `new/` 与 `st_*`，分类视图只管理 `pn_*` / `stn_*`。
+- 不影响现有工具：KB 将 `new/` 与 `st_*` 录入动作表、`stn_*` 仅作为动作组外键关联 `new/`（不重复收录动作），分类视图只管理 `pn_*` / `stn_*`。
 
 ---
 
@@ -337,7 +337,7 @@ class ContractValidator(Protocol):
 | `contract check <id>` | 解析 + 校验，输出 issues（JSON） |
 | `contract results <id> [--frames] [--artist] [--current-only] [--all]` | 每帧出图状态（有图 / 缺图 / 只有旧图 / 最近一次失败 / 排队）、最新一轮的图、轮次、失败原因 |
 | `contract review <id> [--sheets]` | 出图复核：代表图、PNG 元数据检查、连续性校验结果、待办；`--sheets` 生成联系表 |
-| `kb facets/search/show` | 已有，新增场景时检索 |
+| `kb facets/search/show/similar/collections/status` | 免 `--config` 检索参考动作、近似骨架与 `stn_*`/`st_*` 动作组 |
 
 Agent 直接编辑契约文件，不需要额外的写入命令。命令输出统一 UTF-8（设了 `PYTHONIOENCODING` 时按它）。
 出图后的复核由单独的 Skill `compose-contract-review` 负责，见 §8.3。

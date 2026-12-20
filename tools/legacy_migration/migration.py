@@ -389,7 +389,6 @@ def migrate_legacy_action_tags(
         "kind": "action",
         "id": node_id or action_dir.name,
         "name": name or action_dir.name,
-        "description": "由旧动作 tags.txt 迁移生成。旧动作常混有角色、背景或画风词，请人工复核。",
         "tags": {"action": action_tags},
         "negative_prompt": _collect_legacy_negative_prompt(ext_lines),
         "character_scope": resolved_scope,

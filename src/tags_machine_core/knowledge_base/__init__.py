@@ -1,19 +1,35 @@
-"""动作知识库 Catalog。"""
+"""动作知识库 Catalog（SQLite + FTS5）。"""
 
-from .catalog import CatalogStore, LoadedCatalog
-from .config import KnowledgeBaseConfig, load_knowledge_base_config
+from .catalog import CatalogDatabase, CatalogStore, LoadedCatalog
+from .config import KnowledgeBaseConfig, load_default_knowledge_base_config, load_knowledge_base_config
 from .importer import import_catalog
-from .query import ActionSearchFilters, audit_catalog, build_facets, search_actions, show_action
+from .query import (
+    ActionSearchFilters,
+    audit_catalog,
+    build_facets,
+    catalog_status,
+    find_similar_actions,
+    list_collections,
+    search_actions,
+    show_action,
+    show_collection,
+)
 
 __all__ = [
     "ActionSearchFilters",
+    "CatalogDatabase",
     "CatalogStore",
     "KnowledgeBaseConfig",
     "LoadedCatalog",
     "audit_catalog",
     "build_facets",
+    "catalog_status",
+    "find_similar_actions",
     "import_catalog",
+    "list_collections",
+    "load_default_knowledge_base_config",
     "load_knowledge_base_config",
     "search_actions",
     "show_action",
+    "show_collection",
 ]

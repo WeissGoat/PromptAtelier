@@ -35,6 +35,21 @@
 
 区分事实状态与可见描写：镜头外、提示词未明确、明确改变是不同情况，没写不等于消失。情绪基调允许不同的具体表情；背景元素按当前景别、裁剪和视觉焦点取舍，用户明确要求入镜的内容应保留。
 
+## 动作知识库检索（KB）
+
+动作知识库（`tm-core kb`，基于 SQLite + FTS5，免 `--config` 自动加载）收录了 `new/` 与 `st_*` 动作节点及 `stn_*` / `st_*` 动作组（`stn_*` 与 `new/` 自动映射去重，不重复收录）。
+
+- **何时必须先查 KB**：
+  1. **无主动作组（自由 / 跨组编排）契约**在头脑风暴与方案设计阶段；
+  2. **新增 `source: custom` 过渡帧**，且涉及主动作组未覆盖的新体位、道具、互动或特殊镜头时；
+  3. **审图后同帧构图/体位反复抽偏、准备换骨架重写**时（触发 2 轮止损前，优先去库里找已验证的稳定动作骨架）。
+  - 日常单帧局部微调（改表情、加气泡、调权重、修局部穿帮）**无需**每次查 KB，避免拖慢节奏。
+- **推荐检索路径**：
+  - 找单动作：`uv run tm-core kb facets`（查看受控字段值）→ `uv run tm-core kb search [--cast ...] [--domain ...] [--pose ...] [--character-scope ...] [--min-star 3] [--clean-only] [--text "..."]`（先用结构化字段缩物理范围，再配英文或中文关键词；结果已带 `positive_preview`、`hygiene_notes` 与所属 `collections`，默认 `new/` 优先且自动过滤空节点）→ `uv run tm-core kb show <ref>`（读取精简完整正负词与分类；若结果带 `hygiene_notes: ["legacy_syntax" / "style_noise"]`，复用骨架时须清洗旧权重和画风词残余）。
+  - 找替代构图 / 查重：`uv run tm-core kb similar <ref> --cross-collection --min-sim 0.45`（或 `--tags "..."`），快速找到同题材近似骨架。
+  - 找整组素材：`uv run tm-core kb collections [--kind stn|st] [--domain ...] [--cast ...] [--text "..."]` → `uv run tm-core kb show-collection <组ref> --limit 30` 或 `uv run tm-core contract action-group <组ref> --summary`。
+- **命中后的落盘方式**：直接采用库中某动作作为本帧骨架时，将节点 `ref` 写入 `source:`（照常按当前剧情改词、不改源节点、不挤占 `max_new_frames`）；融合多动作或大幅原创时写 `source: custom`，并在 `inspired_by:` 记录参考动作 `ref`。
+
 ## 写提示词前必读的 Skill
 
 写正式帧提示词或改写已有提示词前，按契约的 `target_format` 完整阅读对应 Skill 入口，再按入口要求读完必读参考资料和本次写词所需章节；只看到技能名、简介或截断片段不算读完。会话中已读完且仍适用的内容可以沿用，无需每帧重复阅读。

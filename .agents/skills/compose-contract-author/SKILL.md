@@ -40,9 +40,12 @@ description: >-
 | `uv run tm-core contract generate <id> --artist <ref> [--frames f01,f05] [--nt 1] [--dry-run] [--wait]` | 按契约帧出图；草稿可用。预检不花额度；去掉 --dry-run 后提交后台任务，结果带图片路径 |
 | `uv run tm-core contract job <任务id> [--wait] [--timeout 600]` | 查出图进度和结果；等待超时任务仍继续，不要重提 |
 | `uv run tm-core contract results <id>` / `contract review <id> --sheets` | 出图结果和复核，见 `compose-contract-review` Skill |
-| `uv run tm-core kb search --config <知识库配置> --text <词> [--pose ...]` / `kb show <ref>` | 新增帧时找参考动作；用法见动作库的 `action-kb-search` Skill |
+| `uv run tm-core kb facets` / `kb search [--cast …] [--domain …] [--pose …] [--character-scope …] [--text "词"] [--min-star 3] [--clean-only] [--limit 10] [--max-per-group 2]` / `kb show <ref>` | 检索动作知识库（SQLite + FTS5，免 `--config` 自动加载）：先用受控字段缩范围再配 `--text`，`search` 默认返回 10 条、同故事集最多 2 条防连拍刷屏、`new/` 与高星级优先、带 `hygiene_notes` 提示旧权重/画风残余与 `collections`；`show` 返回精简完整正负词（`--raw` 读源文件） |
+| `uv run tm-core kb similar <ref> [--cross-collection] [--min-sim 0.45]` / `kb similar --tags "…"` | 基于规范化标签精确 Jaccard 找近似动作骨架（抽卡不稳换同题材替代构图，或入库前查重） |
+| `uv run tm-core kb collections [--kind stn\|st] [--domain …] [--cast …] [--text "词"]` / `kb show-collection <组ref> [--limit 30] [--offset 0] [--all]` / `kb status` | 按主题发现 `stn_*` / `st_*` 动作组与分页成员（配合 `contract action-group` 取词）；`kb status` 查看索引新鲜度与健康统计 |
 
-`--config` 默认取 `$TAGS_MACHINE_CONFIG`，再找 `configs/local.yaml`、`configs/cloud.yaml`。契约文件在 `<design_root>/动作改2/contracts/<id>.md`。
+`--config` 默认取 `$TAGS_MACHINE_CONFIG`，再找 `configs/local.yaml`、`configs/cloud.yaml`。契约文件在 `<design_root>/动作改2/contracts/<id>.md`。`tm-core kb` 命令无需手动传 `--config`，自动按 `$TAGS_MACHINE_KB_CONFIG` → `configs/knowledge_base.yaml` → `configs/local.yaml` 推导并查询本地 SQLite 索引（未构建或素材库大更新后运行一次 `uv run tm-core kb import`）。
+触发规则：在**无主动作组的自由/跨组编排**、**新增涉及新体位/道具/构图的 `custom` 帧**，或**审图后同帧构图/体位反复抽偏需大改骨架**时，先用 `kb search` / `kb collections` 检索现成稳定动作骨架（日常单帧局部小改词无需全搜）；直接复用骨架写 `source: <动作ref>`，融合改造写 `source: custom` + `inspired_by: <动作ref>`。
 命令输出统一是 UTF-8 的 JSON（要求 prompt 是 Markdown）；在 PowerShell 里中文乱码时先设 `$OutputEncoding = [Console]::OutputEncoding = [Text.UTF8Encoding]::new()`。
 
 `artists / generate / job` 使用正在运行的 PromptAtelier 后台，无需浏览器。自动读取 `runtime/dev_web.json`，也可用 `--server http://127.0.0.1:53211` 或 `$PROMPTATELIER_URL` 指定；使用**该后台**的配置和契约目录，不接受 `--config / --root`。其他本地契约命令仍按上面的配置规则。

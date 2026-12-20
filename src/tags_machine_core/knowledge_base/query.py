@@ -1,19 +1,94 @@
 from __future__ import annotations
 
+import json
+import re
 from collections import Counter, defaultdict
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import yaml
 from pydantic import BaseModel, Field, field_validator
 
+from .catalog import (
+    CATALOG_DB_FILENAME,
+    CatalogDatabase,
+    CatalogStore,
+    clean_fts_text,
+    is_boilerplate_description,
+)
+from .config import KnowledgeBaseConfig, _lexical_abspath
 from .models import (
+    COLLECTION_LIST_SCHEMA,
+    COLLECTION_SHOW_SCHEMA,
+    KB_STATUS_SCHEMA,
     SEARCH_RESULT_SCHEMA,
+    SIMILAR_RESULT_SCHEMA,
     ActionCatalogItem,
+    CatalogCollection,
     CatalogWarning,
     LoadedCatalog,
 )
-from .normalization import normalize_search_text
+from .normalization import (
+    canonicalize_prompt_tags,
+    extract_star_rating,
+    normalize_search_text,
+    star_quality_rank,
+)
+
+CatalogHandle = CatalogDatabase | LoadedCatalog
+_CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+_FACET_ORDER = (
+    "source",
+    "phase",
+    "species",
+    "cast",
+    "domain",
+    "subtype",
+    "pose",
+    "environment",
+    "tone",
+    "flags",
+    "clothing",
+    "character_scope",
+)
+_PREVIEW_MAX_TERMS = 18
+_PREVIEW_MAX_CHARS = 240
+_STAR_RATING_RE = re.compile(r"(?<!\d)([1-5])\s*star(?![a-z0-9])", re.IGNORECASE)
+_STAR_QUALITY_WEIGHT = {5: 3, 4: 2, 3: 1, 0: 0, 2: -1, 1: -2}
+_SERIES_PREFIX_PATTERNS = (
+    re.compile(r"^(\d{4}-\d{2}-\d{2}_\d+_.+?)_\d+_"),
+    re.compile(r"^(\d{8}_\d{4})_\d+_"),
+    re.compile(r"^(\d{8}_\d+)_\d+_"),
+)
+_PREVIEW_NOISE_EXACT = frozenset(
+    {
+        "masterpiece",
+        "best quality",
+        "high quality",
+        "amazing quality",
+        "very aesthetic",
+        "aesthetic",
+        "absurdres",
+        "highres",
+        "ultra detailed",
+        "ultra-detailed",
+        "ultra detailed anime style",
+        "semi-realistic",
+        "semi realistic",
+        "anime style",
+        "anime",
+        "newest",
+        "recent",
+        "score 9",
+        "score 8 up",
+        "score 7 up",
+        "source anime",
+        "no text",
+        "english text",
+    }
+)
+_PREVIEW_YEAR_RE = re.compile(r"^year\s+\d{4}$")
 
 
 class ActionSearchFilters(BaseModel):
@@ -30,8 +105,30 @@ class ActionSearchFilters(BaseModel):
     clothing: list[str] = Field(default_factory=list)
     character_scope: list[str] = Field(default_factory=list)
     text: str | None = None
-    limit: int = 20
+    limit: int = 10
+    max_per_group: int | None = 2
+    min_star: int | None = None
+    has_classify: bool | None = None
+    clean_only: bool = False
     all_sources: bool = False
+    include_empty: bool = False
+
+    @field_validator("min_star")
+    @classmethod
+    def validate_min_star(cls, value: int | None) -> int | None:
+        if value is not None and not (1 <= value <= 5):
+            raise ValueError("min_star must be between 1 and 5")
+        return value
+
+    @field_validator("max_per_group", mode="before")
+    @classmethod
+    def normalize_max_per_group(cls, value: object) -> int | None:
+        if value is None:
+            return None
+        num = int(value)
+        if num < 0:
+            raise ValueError("max_per_group cannot be negative")
+        return None if num == 0 else num
 
     @field_validator(
         "source",
@@ -66,7 +163,45 @@ class ActionSearchFilters(BaseModel):
         return value
 
 
-def audit_catalog(catalog: LoadedCatalog) -> dict[str, Any]:
+def _as_db(catalog: CatalogHandle) -> CatalogDatabase | None:
+    if isinstance(catalog, CatalogDatabase):
+        return catalog
+    if catalog.db_path is not None and catalog.db_path.is_file():
+        return CatalogDatabase(db_path=catalog.db_path, build_dir=catalog.build_dir)
+    return None
+
+
+def audit_catalog(catalog: CatalogHandle) -> dict[str, Any]:
+    db = _as_db(catalog)
+    if db is not None:
+        conn = db.connect()
+        try:
+            counts = {
+                row["code"]: row["cnt"]
+                for row in conn.execute("SELECT code, COUNT(*) AS cnt FROM warnings GROUP BY code ORDER BY code")
+            }
+            rows = conn.execute("SELECT ref, file, code, message, details_json FROM warnings ORDER BY id").fetchall()
+            warnings_payload = [
+                {
+                    "ref": r["ref"],
+                    "file": r["file"],
+                    "code": r["code"],
+                    "message": r["message"],
+                    "details": json.loads(r["details_json"]),
+                }
+                for r in rows
+            ]
+        finally:
+            conn.close()
+        return {
+            "schema": "tags-machine-core.kb-audit-result/v1",
+            "catalog_hash": db.manifest.catalog_hash,
+            "warning_count": len(warnings_payload),
+            "warning_counts": counts,
+            "warnings": warnings_payload,
+        }
+
+    assert isinstance(catalog, LoadedCatalog)
     counts = Counter(warning.code for warning in catalog.warnings)
     return {
         "schema": "tags-machine-core.kb-audit-result/v1",
@@ -77,9 +212,41 @@ def audit_catalog(catalog: LoadedCatalog) -> dict[str, Any]:
     }
 
 
-def build_facets(catalog: LoadedCatalog) -> dict[str, Any]:
+def build_facets(catalog: CatalogHandle) -> dict[str, Any]:
+    db = _as_db(catalog)
+    if db is not None:
+        conn = db.connect()
+        try:
+            record_count = conn.execute("SELECT COUNT(*) FROM actions WHERE is_canonical = 1").fetchone()[0]
+            collection_count = conn.execute("SELECT COUNT(*) FROM collections").fetchone()[0]
+            rows = conn.execute(
+                """
+                SELECT f.field, f.value, COUNT(*) AS cnt
+                FROM action_facets f
+                JOIN actions a ON a.ref = f.ref
+                WHERE a.is_canonical = 1 AND f.field != 'source_root'
+                GROUP BY f.field, f.value
+                ORDER BY f.field, cnt DESC, f.value ASC
+                """
+            ).fetchall()
+        finally:
+            conn.close()
+        grouped: dict[str, dict[str, int]] = {name: {} for name in _FACET_ORDER}
+        for row in rows:
+            if row["field"] in grouped:
+                grouped[row["field"]][row["value"]] = row["cnt"]
+        return {
+            "schema": "tags-machine-core.action-facets/v1",
+            "catalog_hash": db.manifest.catalog_hash,
+            "record_count": record_count,
+            "collection_count": collection_count,
+            "facets": grouped,
+        }
+
+    assert isinstance(catalog, LoadedCatalog)
     facets: dict[str, Counter[str]] = defaultdict(Counter)
-    for item in _canonical_items(catalog.items):
+    canonical = _canonical_items(catalog.items)
+    for item in canonical:
         _count(facets["source"], item.source.group)
         _count(facets["phase"], item.classification.phase)
         _count(facets["species"], item.classification.species)
@@ -99,47 +266,209 @@ def build_facets(catalog: LoadedCatalog) -> dict[str, Any]:
             _count(facets["flags"], value)
         _count(facets["clothing"], item.classification.clothing)
         _count(facets["character_scope"], item.action.character_scope)
-    ordered_names = (
-        "source",
-        "phase",
-        "species",
-        "cast",
-        "domain",
-        "subtype",
-        "pose",
-        "environment",
-        "tone",
-        "flags",
-        "clothing",
-        "character_scope",
-    )
     return {
         "schema": "tags-machine-core.action-facets/v1",
         "catalog_hash": catalog.manifest.catalog_hash,
-        "record_count": len(_canonical_items(catalog.items)),
+        "record_count": len(canonical),
+        "collection_count": len(catalog.collections),
         "facets": {
             name: dict(sorted(facets[name].items(), key=lambda pair: (-pair[1], pair[0])))
-            for name in ordered_names
+            for name in _FACET_ORDER
         },
     }
 
 
-def search_actions(catalog: LoadedCatalog, filters: ActionSearchFilters) -> dict[str, Any]:
+def search_actions(catalog: CatalogHandle, filters: ActionSearchFilters) -> dict[str, Any]:
+    db = _as_db(catalog)
+    if db is not None:
+        return _search_actions_sqlite(db, filters)
+    assert isinstance(catalog, LoadedCatalog)
+    return _search_actions_memory(catalog, filters)
+
+
+def _search_actions_sqlite(db: CatalogDatabase, filters: ActionSearchFilters) -> dict[str, Any]:
+    where_clauses: list[str] = []
+    params: list[Any] = []
+
+    if not filters.all_sources:
+        where_clauses.append("a.is_canonical = 1")
+    if not filters.include_empty:
+        where_clauses.append("a.has_positive = 1")
+
+    conn = db.connect()
+    try:
+        has_v2 = _has_v2_columns(conn)
+        if has_v2:
+            if filters.min_star is not None:
+                where_clauses.append("a.star_rating >= ?")
+                params.append(filters.min_star)
+            if filters.has_classify is not None:
+                where_clauses.append("a.has_classify = ?")
+                params.append(1 if filters.has_classify else 0)
+            if filters.clean_only:
+                where_clauses.append("a.has_legacy_syntax = 0 AND a.has_style_noise = 0")
+
+        facet_fields = (
+            ("source", filters.source),
+            ("phase", filters.phase),
+            ("species", filters.species),
+            ("cast", filters.cast),
+            ("domain", filters.domain),
+            ("subtype", filters.subtype),
+            ("pose", filters.pose),
+            ("environment", filters.environment),
+            ("tone", filters.tone),
+            ("flags", filters.flags),
+            ("clothing", filters.clothing),
+            ("character_scope", filters.character_scope),
+        )
+        for field, requested in facet_fields:
+            if not requested:
+                continue
+            norms = [normalize_search_text(v) for v in requested if normalize_search_text(v)]
+            if not norms:
+                continue
+            placeholders = ", ".join("?" for _ in norms)
+            if field == "source":
+                where_clauses.append(
+                    f"EXISTS (SELECT 1 FROM action_facets f WHERE f.ref = a.ref "
+                    f"AND f.field IN ('source', 'source_root') AND f.value_norm IN ({placeholders}))"
+                )
+                params.extend(norms)
+            else:
+                where_clauses.append(
+                    f"EXISTS (SELECT 1 FROM action_facets f WHERE f.ref = a.ref "
+                    f"AND f.field = ? AND f.value_norm IN ({placeholders}))"
+                )
+                params.append(field)
+                params.extend(norms)
+
+        query_tokens = _split_query_tokens(filters.text)
+        ascii_tokens = [tok for tok in query_tokens if not _CJK_RE.search(tok)]
+        cjk_tokens = [tok for tok in query_tokens if _CJK_RE.search(tok)]
+
+        if ascii_tokens:
+            fts_expr = " AND ".join(_fts_quote(tok) for tok in ascii_tokens)
+            where_clauses.append("a.ref IN (SELECT ref FROM actions_fts WHERE actions_fts MATCH ?)")
+            params.append(fts_expr)
+
+        for tok in cjk_tokens:
+            like_pat = f"%{tok}%"
+            where_clauses.append(
+                "(a.name_search LIKE ? OR a.positive_search LIKE ? OR a.classify_search LIKE ?)"
+            )
+            params.extend([like_pat, like_pat, like_pat])
+
+        select_cols = (
+            "a.ref, a.id, a.source_tier, a.warning_count, a.collections_json, "
+            "a.name_search, a.positive_search, a.classify_search, a.item_json"
+            + (", a.star_rating, a.has_classify, a.has_legacy_syntax, a.has_style_noise" if has_v2 else "")
+        )
+        sql = f"SELECT {select_cols} FROM actions a"
+        if where_clauses:
+            sql += " WHERE " + " AND ".join(where_clauses)
+        rows = conn.execute(sql, params).fetchall()
+    finally:
+        conn.close()
+
+    phrase = clean_fts_text(filters.text)
+    ranked: list[tuple[int, int, int, int, str, str, str]] = []
+    for row in rows:
+        if not has_v2:
+            star = extract_star_rating(row["id"])
+            if filters.min_star is not None and star < filters.min_star:
+                continue
+        else:
+            star = row["star_rating"]
+        score = _score_search_fields(
+            name_search=row["name_search"],
+            positive_search=row["positive_search"],
+            classify_search=row["classify_search"],
+            tokens=query_tokens,
+            phrase=phrase,
+        )
+        if query_tokens and score == 0:
+            continue
+        quality = star_quality_rank(star)
+        collections = json.loads(row["collections_json"])
+        group_key = _diversity_group_key(row["ref"], row["id"], collections)
+        ranked.append((score, row["source_tier"], quality, row["warning_count"], row["ref"], group_key, row["item_json"]))
+
+    ranked.sort(key=lambda entry: (-entry[0], entry[1], -entry[2], entry[3], entry[4]))
+    total = len(ranked)
+    selected = _select_diverse(
+        ranked,
+        limit=filters.limit,
+        max_per_group=_effective_max_per_group(filters),
+        group_key_fn=lambda entry: entry[5],
+    )
+    results = [
+        _search_summary(ActionCatalogItem.model_validate(json.loads(item_json)), score)
+        for score, _, _, _, _, _, item_json in selected
+    ]
+    return {
+        "schema": SEARCH_RESULT_SCHEMA,
+        "catalog_hash": db.manifest.catalog_hash,
+        "total": total,
+        "limit": filters.limit,
+        "results": results,
+    }
+
+
+def _search_actions_memory(catalog: LoadedCatalog, filters: ActionSearchFilters) -> dict[str, Any]:
     candidates = catalog.items if filters.all_sources else _canonical_items(catalog.items)
-    matches: list[tuple[int, ActionCatalogItem]] = []
+    query_tokens = _split_query_tokens(filters.text)
+    phrase = clean_fts_text(filters.text)
+    matches: list[tuple[int, int, int, int, str, str, ActionCatalogItem]] = []
     for item in candidates:
+        if not filters.include_empty and not item.action.positive_terms:
+            continue
+        if filters.min_star is not None and (item.star_rating or extract_star_rating(item.id)) < filters.min_star:
+            continue
+        if filters.has_classify is not None and item.has_classify is not filters.has_classify:
+            continue
+        if filters.clean_only and (item.has_legacy_syntax or item.has_style_noise):
+            continue
         if not _matches_filters(item, filters):
             continue
-        score = _text_score(item, filters.text)
-        if filters.text and score == 0:
+        desc_clean = None if is_boilerplate_description(item.action.description) else item.action.description
+        name_search = clean_fts_text(" ".join(p for p in (item.id, item.action.name, desc_clean) if p))
+        positive_search = clean_fts_text(" ".join(item.action.positive_terms))
+        classify_search = clean_fts_text(
+            " ".join(
+                [
+                    *(p for p in (item.classification.phase, item.classification.cast, item.classification.tone, item.classification.clothing, item.action.character_scope) if p),
+                    *item.classification.domain,
+                    *item.classification.pose,
+                    *item.classification.environment,
+                    *item.classification.flags,
+                ]
+            )
+        )
+        if query_tokens:
+            if not _matches_all_tokens(query_tokens, name_search, positive_search, classify_search):
+                continue
+        score = _score_search_fields(
+            name_search=name_search,
+            positive_search=positive_search,
+            classify_search=classify_search,
+            tokens=query_tokens,
+            phrase=phrase,
+        )
+        if query_tokens and score == 0:
             continue
-        matches.append((score, item))
-    matches.sort(key=lambda pair: (-pair[0], pair[1].ref))
+        quality = _star_quality_rank(item.id)
+        group_key = _diversity_group_key(item.ref, item.id, item.collections)
+        matches.append((score, item.source_tier, quality, len(item.warnings), item.ref, group_key, item))
+    matches.sort(key=lambda pair: (-pair[0], pair[1], -pair[2], pair[3], pair[4]))
     total = len(matches)
-    results = [
-        _search_summary(item, score)
-        for score, item in matches[: filters.limit]
-    ]
+    selected = _select_diverse(
+        matches,
+        limit=filters.limit,
+        max_per_group=_effective_max_per_group(filters),
+        group_key_fn=lambda entry: entry[5],
+    )
+    results = [_search_summary(item, score) for score, _, _, _, _, _, item in selected]
     return {
         "schema": SEARCH_RESULT_SCHEMA,
         "catalog_hash": catalog.manifest.catalog_hash,
@@ -149,12 +478,76 @@ def search_actions(catalog: LoadedCatalog, filters: ActionSearchFilters) -> dict
     }
 
 
-def show_action(catalog: LoadedCatalog, ref: str) -> dict[str, Any]:
-    item = next((candidate for candidate in catalog.items if candidate.ref == ref), None)
-    if item is None:
-        raise KeyError(f"action ref not found: {ref}")
-    action_root = Path(catalog.manifest.action_root).resolve()
-    source_warnings = [warning for warning in catalog.warnings if warning.ref == ref]
+def show_action(
+    catalog: CatalogHandle,
+    ref: str,
+    *,
+    compact: bool = False,
+) -> dict[str, Any]:
+    db = _as_db(catalog)
+    if db is not None:
+        conn = db.connect()
+        try:
+            row = conn.execute("SELECT item_json FROM actions WHERE ref = ?", (ref,)).fetchone()
+            if row is None:
+                raise KeyError(f"action ref not found: {ref}")
+            item = ActionCatalogItem.model_validate(json.loads(row["item_json"]))
+            warn_rows = conn.execute(
+                "SELECT ref, file, code, message, details_json FROM warnings WHERE ref = ? ORDER BY id",
+                (ref,),
+            ).fetchall()
+            source_warnings = [
+                CatalogWarning(
+                    ref=w["ref"],
+                    file=w["file"],
+                    code=w["code"],
+                    message=w["message"],
+                    details=json.loads(w["details_json"]),
+                )
+                for w in warn_rows
+            ]
+        finally:
+            conn.close()
+        manifest = db.manifest
+    else:
+        assert isinstance(catalog, LoadedCatalog)
+        item = next((candidate for candidate in catalog.items if candidate.ref == ref), None)
+        if item is None:
+            raise KeyError(f"action ref not found: {ref}")
+        source_warnings = [warning for warning in catalog.warnings if warning.ref == ref]
+        manifest = catalog.manifest
+
+    if compact:
+        description = None if is_boilerplate_description(item.action.description) else item.action.description
+        payload: dict[str, Any] = {
+            "schema": "tags-machine-core.action-show-result/v1",
+            "catalog_hash": manifest.catalog_hash,
+            "ref": item.ref,
+            "id": item.id,
+            "name": item.action.name,
+            "source_group": item.source.group,
+            "source_tier": "new" if item.source_tier == 0 else "legacy",
+            "tag_count": item.tag_count or len(item.action.positive_terms),
+            "classification": item.classification.model_dump(mode="json"),
+            "character_scope": item.action.character_scope,
+            "clothing_state": item.action.clothing_state,
+            "positive": item.action.positive_text or ", ".join(item.action.positive_terms),
+            "negative": item.action.negative_text,
+            "collections": item.collections,
+            "aliases": item.aliases,
+            "warnings": item.warnings,
+        }
+        star = item.star_rating or extract_star_rating(item.id)
+        if star:
+            payload["star_rating"] = star
+        hygiene = _hygiene_notes(item)
+        if hygiene:
+            payload["hygiene_notes"] = hygiene
+        if description:
+            payload["description"] = description
+        return payload
+
+    action_root = _lexical_abspath(Path(manifest.action_root))
     dynamic_warnings: list[CatalogWarning] = []
     classify = _read_yaml_source(
         action_root,
@@ -179,15 +572,672 @@ def show_action(catalog: LoadedCatalog, ref: str) -> dict[str, Any]:
     )
     return {
         "schema": "tags-machine-core.action-show-result/v1",
-        "catalog_hash": catalog.manifest.catalog_hash,
+        "catalog_hash": manifest.catalog_hash,
         "item": item.model_dump(by_alias=True, mode="json"),
         "classify": classify if isinstance(classify, dict) else {},
         "meta": meta if isinstance(meta, dict) else {},
         "tags_text": tags_text,
+        "collections": item.collections,
         "warnings": [
             warning.model_dump(mode="json") for warning in [*source_warnings, *dynamic_warnings]
         ],
     }
+
+
+def list_collections(
+    catalog: CatalogHandle,
+    *,
+    text: str | None = None,
+    kind: str | None = None,
+    domain: list[str] | None = None,
+    cast: list[str] | None = None,
+    limit: int = 30,
+    include_empty: bool = False,
+) -> dict[str, Any]:
+    if limit < 1:
+        raise ValueError("collections limit must be at least 1")
+    db = _as_db(catalog)
+    if db is not None:
+        conn = db.connect()
+        try:
+            where = []
+            params: list[Any] = []
+            if kind:
+                where.append("kind = ?")
+                params.append(kind.strip().casefold())
+            if not include_empty:
+                where.append("indexed_member_count > 0")
+            sql = "SELECT search_text, collection_json FROM collections"
+            if where:
+                sql += " WHERE " + " AND ".join(where)
+            rows = conn.execute(sql, params).fetchall()
+        finally:
+            conn.close()
+        raw_cols = [(r["search_text"], CatalogCollection.model_validate(json.loads(r["collection_json"]))) for r in rows]
+        catalog_hash = db.manifest.catalog_hash
+    else:
+        assert isinstance(catalog, LoadedCatalog)
+        raw_cols = [
+            (
+                clean_fts_text(" ".join([c.ref, c.kind, *c.domains, *c.casts, *c.poses, *(i.name for i in c.items)])),
+                c,
+            )
+            for c in catalog.collections
+            if (not kind or c.kind == kind.strip().casefold()) and (include_empty or c.indexed_member_count > 0)
+        ]
+        catalog_hash = catalog.manifest.catalog_hash
+
+    domain_norms = {normalize_search_text(v) for item in (domain or []) for v in str(item).split(",") if v.strip()}
+    cast_norms = {normalize_search_text(v) for item in (cast or []) for v in str(item).split(",") if v.strip()}
+    tokens = _split_query_tokens(text)
+
+    matches: list[tuple[int, int, str, CatalogCollection]] = []
+    for search_text, col in raw_cols:
+        if domain_norms and not any(normalize_search_text(d) in domain_norms for d in col.domains):
+            continue
+        if cast_norms and not any(normalize_search_text(c) in cast_norms for c in col.casts):
+            continue
+        score = 0
+        if tokens:
+            ref_norm = clean_fts_text(col.ref)
+            if not all(_token_in_field(tok, search_text) for tok in tokens):
+                continue
+            for tok in tokens:
+                if _token_in_field(tok, ref_norm):
+                    score += 10
+                if _token_in_field(tok, search_text):
+                    score += 4
+        kind_rank = 0 if col.kind == "stn" else 1
+        matches.append((score, kind_rank, col.ref, col))
+
+    matches.sort(key=lambda pair: (-pair[0], pair[1], pair[2]))
+    total = len(matches)
+    results = [
+        {
+            "ref": col.ref,
+            "kind": col.kind,
+            "member_count": col.member_count,
+            "indexed_member_count": col.indexed_member_count,
+            "domains": col.domains[:5],
+            "casts": col.casts[:4],
+            "poses": col.poses[:5],
+            "tones": col.tones[:3],
+            "flags": col.flags[:5],
+            "sample_members": [item.name for item in col.items[:5]],
+        }
+        for _, _, _, col in matches[:limit]
+    ]
+    return {
+        "schema": COLLECTION_LIST_SCHEMA,
+        "catalog_hash": catalog_hash,
+        "total": total,
+        "limit": limit,
+        "results": results,
+    }
+
+
+def show_collection(
+    catalog: CatalogHandle,
+    ref: str,
+    *,
+    limit: int | None = None,
+    offset: int = 0,
+) -> dict[str, Any]:
+    if limit is not None and limit < 1:
+        raise ValueError("show-collection limit must be at least 1")
+    if offset < 0:
+        raise ValueError("show-collection offset cannot be negative")
+
+    db = _as_db(catalog)
+    if db is not None:
+        conn = db.connect()
+        try:
+            row = conn.execute("SELECT collection_json FROM collections WHERE ref = ?", (ref,)).fetchone()
+            if row is None:
+                raise KeyError(f"collection ref not found: {ref}")
+            col = CatalogCollection.model_validate(json.loads(row["collection_json"]))
+            selected = col.items[offset:] if limit is None else col.items[offset : offset + limit]
+            action_refs = [ci.action_ref for ci in selected if ci.action_ref]
+            previews: dict[str, str] = {}
+            if action_refs:
+                placeholders = ", ".join("?" for _ in action_refs)
+                for arow in conn.execute(
+                    f"SELECT ref, positive_text FROM actions WHERE ref IN ({placeholders})",
+                    action_refs,
+                ):
+                    previews[arow["ref"]] = _positive_preview_from_text(arow["positive_text"])
+        finally:
+            conn.close()
+        catalog_hash = db.manifest.catalog_hash
+    else:
+        assert isinstance(catalog, LoadedCatalog)
+        col = next((c for c in catalog.collections if c.ref == ref), None)
+        if col is None:
+            raise KeyError(f"collection ref not found: {ref}")
+        selected = col.items[offset:] if limit is None else col.items[offset : offset + limit]
+        item_map = {i.ref: i for i in catalog.items}
+        previews = {
+            ci.action_ref: _positive_preview(item_map[ci.action_ref])
+            for ci in selected
+            if ci.action_ref and ci.action_ref in item_map
+        }
+        catalog_hash = catalog.manifest.catalog_hash
+
+    total_items = len(col.items)
+    truncated = (offset + len(selected)) < total_items
+    return {
+        "schema": COLLECTION_SHOW_SCHEMA,
+        "catalog_hash": catalog_hash,
+        "ref": col.ref,
+        "kind": col.kind,
+        "member_count": col.member_count,
+        "indexed_member_count": col.indexed_member_count,
+        "offset": offset,
+        "limit": limit,
+        "returned_count": len(selected),
+        "truncated": truncated,
+        "domains": col.domains,
+        "casts": col.casts,
+        "poses": col.poses,
+        "tones": col.tones,
+        "flags": col.flags,
+        "items": [
+            {
+                "order": ci.order,
+                "name": ci.name,
+                "member_ref": ci.member_ref,
+                "action_ref": ci.action_ref,
+                "has_action": ci.has_action,
+                **({"positive_preview": previews[ci.action_ref]} if ci.action_ref and ci.action_ref in previews else {}),
+            }
+            for ci in selected
+        ],
+    }
+
+
+def find_similar_actions(
+    catalog: CatalogHandle,
+    *,
+    ref: str | None = None,
+    tags: str | None = None,
+    min_sim: float = 0.40,
+    max_sim: float = 1.0,
+    limit: int = 10,
+    cross_collection: bool = False,
+    all_sources: bool = False,
+) -> dict[str, Any]:
+    """基于规范化去权排序 tag 集合的精确 Jaccard 相似度检索（替代构图查找 / 入库查重）。"""
+    if bool(ref) == bool(tags):
+        raise ValueError("similar 需要且仅能指定 <ref> 或 --tags 之一")
+    if not (0.0 <= min_sim <= 1.0) or not (0.0 <= max_sim <= 1.0) or min_sim > max_sim:
+        raise ValueError("min_sim / max_sim 需在 [0, 1] 之间且 min_sim <= max_sim")
+    if limit < 1:
+        raise ValueError("similar limit must be at least 1")
+
+    db = _as_db(catalog)
+    query_collections: set[str] = set()
+    query_tags: set[str]
+
+    if db is not None:
+        conn = db.connect()
+        try:
+            has_v2 = _has_v2_columns(conn)
+            if ref:
+                qrow = conn.execute(
+                    "SELECT positive_text, collections_json"
+                    + (", normalized_tags_json" if has_v2 else "")
+                    + " FROM actions WHERE ref = ?",
+                    (ref,),
+                ).fetchone()
+                if qrow is None:
+                    raise KeyError(f"action ref not found: {ref}")
+                query_collections = set(json.loads(qrow["collections_json"]))
+                if has_v2:
+                    query_tags = set(json.loads(qrow["normalized_tags_json"]))
+                else:
+                    query_tags = set(canonicalize_prompt_tags(qrow["positive_text"]))
+            else:
+                query_tags = set(canonicalize_prompt_tags(tags))
+
+            where = ["has_positive = 1"]
+            if not all_sources:
+                where.append("is_canonical = 1")
+            select_cols = (
+                "ref, id, name, source_group, source_tier, positive_text, collections_json"
+                + (", star_rating, tag_count, has_classify, has_legacy_syntax, has_style_noise, normalized_tags_json" if has_v2 else "")
+            )
+            rows = conn.execute(f"SELECT {select_cols} FROM actions WHERE " + " AND ".join(where)).fetchall()
+        finally:
+            conn.close()
+        catalog_hash = db.manifest.catalog_hash
+        candidates_iter = []
+        for r in rows:
+            if ref and r["ref"] == ref:
+                continue
+            cols = json.loads(r["collections_json"])
+            if cross_collection and query_collections and (query_collections & set(cols)):
+                continue
+            cand_tags = set(json.loads(r["normalized_tags_json"])) if has_v2 else set(canonicalize_prompt_tags(r["positive_text"]))
+            star = r["star_rating"] if has_v2 else extract_star_rating(r["id"])
+            hygiene: list[str] = []
+            if has_v2:
+                if r["has_legacy_syntax"]:
+                    hygiene.append("legacy_syntax")
+                if r["has_style_noise"]:
+                    hygiene.append("style_noise")
+                if not r["has_classify"]:
+                    hygiene.append("missing_classify")
+            candidates_iter.append(
+                (
+                    r["ref"],
+                    r["name"],
+                    r["source_group"],
+                    r["source_tier"],
+                    star,
+                    r["tag_count"] if has_v2 else len(cand_tags),
+                    hygiene,
+                    cols,
+                    r["positive_text"],
+                    cand_tags,
+                )
+            )
+    else:
+        assert isinstance(catalog, LoadedCatalog)
+        catalog_hash = catalog.manifest.catalog_hash
+        if ref:
+            target = next((i for i in catalog.items if i.ref == ref), None)
+            if target is None:
+                raise KeyError(f"action ref not found: {ref}")
+            query_collections = set(target.collections)
+            query_tags = set(target.normalized_tags or canonicalize_prompt_tags(target.action.positive_text or target.action.positive_terms))
+        else:
+            query_tags = set(canonicalize_prompt_tags(tags))
+        pool = catalog.items if all_sources else _canonical_items(catalog.items)
+        candidates_iter = []
+        for item in pool:
+            if ref and item.ref == ref:
+                continue
+            if not item.action.positive_terms and not item.action.positive_text:
+                continue
+            if cross_collection and query_collections and (query_collections & set(item.collections)):
+                continue
+            cand_tags = set(item.normalized_tags or canonicalize_prompt_tags(item.action.positive_text or item.action.positive_terms))
+            candidates_iter.append(
+                (
+                    item.ref,
+                    item.action.name,
+                    item.source.group,
+                    item.source_tier,
+                    item.star_rating or extract_star_rating(item.id),
+                    item.tag_count or len(item.action.positive_terms),
+                    _hygiene_notes(item),
+                    item.collections,
+                    item.action.positive_text or ", ".join(item.action.positive_terms),
+                    cand_tags,
+                )
+            )
+
+    if not query_tags:
+        return {
+            "schema": SIMILAR_RESULT_SCHEMA,
+            "catalog_hash": catalog_hash,
+            "query_ref": ref,
+            "query_tag_count": 0,
+            "min_sim": min_sim,
+            "max_sim": max_sim,
+            "total": 0,
+            "limit": limit,
+            "results": [],
+        }
+
+    q_len = len(query_tags)
+    scored: list[tuple[float, int, int, str, dict[str, Any]]] = []
+    for (
+        cand_ref,
+        cand_name,
+        cand_group,
+        cand_tier,
+        cand_star,
+        cand_tag_count,
+        cand_hygiene,
+        cand_cols,
+        cand_pos_text,
+        cand_tags,
+    ) in candidates_iter:
+        if not cand_tags:
+            continue
+        inter_count = len(query_tags & cand_tags)
+        if inter_count == 0:
+            continue
+        union_count = q_len + len(cand_tags) - inter_count
+        sim = inter_count / union_count
+        if sim < min_sim - 1e-9 or sim > max_sim + 1e-9:
+            continue
+        entry: dict[str, Any] = {
+            "similarity": round(sim, 4),
+            "shared_count": inter_count,
+            "ref": cand_ref,
+            "name": cand_name,
+            "source_group": cand_group,
+            "tag_count": cand_tag_count,
+            "collections": cand_cols,
+            "positive_preview": _positive_preview_from_text(cand_pos_text),
+            "only_in_query": sorted(query_tags - cand_tags)[:6],
+            "only_in_candidate": sorted(cand_tags - query_tags)[:6],
+        }
+        if cand_star:
+            entry["star_rating"] = cand_star
+        if cand_hygiene:
+            entry["hygiene_notes"] = cand_hygiene
+        scored.append((sim, cand_tier, star_quality_rank(cand_star), cand_ref, entry))
+
+    scored.sort(key=lambda item: (-item[0], item[1], -item[2], item[3]))
+    total = len(scored)
+    return {
+        "schema": SIMILAR_RESULT_SCHEMA,
+        "catalog_hash": catalog_hash,
+        "query_ref": ref,
+        "query_tag_count": q_len,
+        "min_sim": min_sim,
+        "max_sim": max_sim,
+        "total": total,
+        "limit": limit,
+        "results": [entry for _, _, _, _, entry in scored[:limit]],
+    }
+
+
+def catalog_status(config: KnowledgeBaseConfig) -> dict[str, Any]:
+    """检查当前知识库构建状态、健康指标与磁盘新鲜度。"""
+    store = CatalogStore.from_config(config)
+    pointer_path = store.catalog_dir / "current.json"
+    builds_dir = store.catalog_dir / "builds"
+    build_count = (
+        sum(1 for p in builds_dir.iterdir() if p.is_dir() and not p.name.startswith(".tmp-"))
+        if builds_dir.is_dir()
+        else 0
+    )
+    if not pointer_path.is_file():
+        return {
+            "schema": KB_STATUS_SCHEMA,
+            "exists": False,
+            "catalog_dir": str(store.catalog_dir),
+            "action_root": str(config.action_root),
+            "build_count": build_count,
+            "is_stale": True,
+            "hint": "知识库尚未构建，请运行 `uv run tm-core kb import`",
+        }
+
+    handle = store.open_current()
+    db = _as_db(handle)
+    manifest = db.manifest if db is not None else handle.manifest
+    db_path = db.db_path if db is not None else None
+    db_size_bytes = db_path.stat().st_size if db_path and db_path.is_file() else None
+
+    stats: dict[str, Any] = {}
+    if db is not None:
+        conn = db.connect()
+        try:
+            has_v2 = _has_v2_columns(conn)
+            stats["new_count"] = conn.execute("SELECT COUNT(*) FROM actions WHERE source_group = 'new'").fetchone()[0]
+            stats["legacy_st_count"] = conn.execute("SELECT COUNT(*) FROM actions WHERE source_group != 'new'").fetchone()[0]
+            stats["canonical_count"] = conn.execute("SELECT COUNT(*) FROM actions WHERE is_canonical = 1").fetchone()[0]
+            stats["stn_indexed"] = conn.execute("SELECT COUNT(*) FROM collections WHERE kind = 'stn' AND indexed_member_count > 0").fetchone()[0]
+            stats["stn_total"] = conn.execute("SELECT COUNT(*) FROM collections WHERE kind = 'stn'").fetchone()[0]
+            stats["st_indexed"] = conn.execute("SELECT COUNT(*) FROM collections WHERE kind = 'st' AND indexed_member_count > 0").fetchone()[0]
+            if has_v2:
+                stats["new_missing_classify"] = conn.execute(
+                    "SELECT COUNT(*) FROM actions WHERE source_group = 'new' AND has_classify = 0"
+                ).fetchone()[0]
+                stats["star_rated_count"] = conn.execute(
+                    "SELECT COUNT(*) FROM actions WHERE is_canonical = 1 AND star_rating > 0"
+                ).fetchone()[0]
+                stats["legacy_syntax_count"] = conn.execute(
+                    "SELECT COUNT(*) FROM actions WHERE is_canonical = 1 AND has_legacy_syntax = 1"
+                ).fetchone()[0]
+                stats["style_noise_count"] = conn.execute(
+                    "SELECT COUNT(*) FROM actions WHERE is_canonical = 1 AND has_style_noise = 1"
+                ).fetchone()[0]
+        finally:
+            conn.close()
+
+    # 新鲜度检查：比对 manifest.created_at 与 action_root/new 及 category_view_manifest.json 的 mtime
+    stale_reasons: list[str] = []
+    created_ts: float | None = None
+    try:
+        created_dt = datetime.fromisoformat(manifest.created_at)
+        if created_dt.tzinfo is None:
+            created_dt = created_dt.replace(tzinfo=UTC)
+        created_ts = created_dt.timestamp()
+    except ValueError:
+        created_ts = None
+
+    action_root = _lexical_abspath(config.action_root)
+    new_dir = action_root / "new"
+    manifest_view = action_root / "category_view_manifest.json"
+    source_mtimes: dict[str, str] = {}
+    for label, path in (("new_dir", new_dir), ("category_view_manifest", manifest_view)):
+        if path.exists():
+            mt = path.stat().st_mtime
+            source_mtimes[label] = datetime.fromtimestamp(mt, tz=UTC).isoformat()
+            if created_ts is not None and mt > created_ts + 2.0:
+                stale_reasons.append(f"{label} 在上次 kb import 之后有更新")
+
+    is_stale = bool(stale_reasons) or manifest.storage_format != "sqlite/v2"
+    if manifest.storage_format != "sqlite/v2":
+        stale_reasons.append(f"当前索引格式为 {manifest.storage_format}，建议重跑 kb import 升级至 sqlite/v2")
+
+    return {
+        "schema": KB_STATUS_SCHEMA,
+        "exists": True,
+        "storage_format": manifest.storage_format,
+        "catalog_hash": manifest.catalog_hash,
+        "created_at": manifest.created_at,
+        "catalog_dir": str(store.catalog_dir),
+        "action_root": str(action_root),
+        "build_count": build_count,
+        "db_size_bytes": db_size_bytes,
+        "record_count": manifest.record_count,
+        "alias_group_count": manifest.alias_group_count,
+        "collection_count": manifest.collection_count,
+        "warning_count": manifest.warning_count,
+        "stats": stats,
+        "source_mtimes": source_mtimes,
+        "is_stale": is_stale,
+        "stale_reasons": stale_reasons,
+        "hint": "建议运行 `uv run tm-core kb import` 刷新索引" if is_stale else "索引已是最新",
+    }
+
+
+def _has_v2_columns(conn) -> bool:
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(actions)")}
+    return {"star_rating", "has_classify", "has_legacy_syntax", "has_style_noise", "normalized_tags_json"}.issubset(cols)
+
+
+def _hygiene_notes(item: ActionCatalogItem) -> list[str]:
+    notes: list[str] = []
+    if item.has_legacy_syntax:
+        notes.append("legacy_syntax")
+    if item.has_style_noise:
+        notes.append("style_noise")
+    if not item.has_classify:
+        notes.append("missing_classify")
+    return notes
+
+
+def _split_query_tokens(text: str | None) -> list[str]:
+    cleaned = clean_fts_text(text)
+    if not cleaned:
+        return []
+    return list(dict.fromkeys(tok for tok in cleaned.split() if tok))
+
+
+def _fts_quote(token: str) -> str:
+    escaped = token.replace('"', '""')
+    return f'"{escaped}"'
+
+
+def _token_in_field(token: str, field_text: str) -> bool:
+    if not token or not field_text:
+        return False
+    if _CJK_RE.search(token):
+        return token in field_text
+    return bool(re.search(rf"(?<![a-z0-9]){re.escape(token)}(?![a-z0-9])", field_text))
+
+
+def _matches_all_tokens(tokens: list[str], name_search: str, positive_search: str, classify_search: str) -> bool:
+    combined = f"{name_search} {positive_search} {classify_search}"
+    return all(_token_in_field(tok, combined) for tok in tokens)
+
+
+def _score_search_fields(
+    *,
+    name_search: str,
+    positive_search: str,
+    classify_search: str,
+    tokens: list[str],
+    phrase: str,
+) -> int:
+    if not tokens:
+        return 0
+    score = 0
+    if len(tokens) > 1 and phrase:
+        if _token_in_field(phrase, name_search):
+            score += 24
+        if _token_in_field(phrase, positive_search):
+            score += 16
+    for tok in tokens:
+        if _token_in_field(tok, name_search):
+            score += 8
+        if _token_in_field(tok, positive_search):
+            score += 4
+        if _token_in_field(tok, classify_search):
+            score += 2
+    return score
+
+
+def _extract_star_rating(name_or_id: str) -> int:
+    match = _STAR_RATING_RE.search(name_or_id or "")
+    return int(match.group(1)) if match else 0
+
+
+def _star_quality_rank(name_or_id: str) -> int:
+    return _STAR_QUALITY_WEIGHT.get(_extract_star_rating(name_or_id), 0)
+
+
+def _diversity_group_key(ref: str, item_id: str, collections: list[str]) -> str:
+    if collections:
+        return f"col:{collections[0]}"
+    for pattern in _SERIES_PREFIX_PATTERNS:
+        match = pattern.match(item_id)
+        if match:
+            return f"series:{match.group(1).casefold()}"
+    return f"ref:{ref}"
+
+
+def _effective_max_per_group(filters: ActionSearchFilters) -> int | None:
+    if filters.max_per_group is None:
+        return None
+    if len(filters.source) == 1 and normalize_search_text(filters.source[0]) not in {
+        "new",
+        "action new",
+        "legacy action folders",
+    }:
+        return None
+    return filters.max_per_group
+
+
+def _select_diverse(
+    ranked: list[Any],
+    *,
+    limit: int,
+    max_per_group: int | None,
+    group_key_fn,
+) -> list[Any]:
+    if max_per_group is None:
+        return ranked[:limit]
+    primary: list[Any] = []
+    overflow: list[Any] = []
+    counts: Counter[str] = Counter()
+    for entry in ranked:
+        key = group_key_fn(entry)
+        if counts[key] < max_per_group:
+            counts[key] += 1
+            primary.append(entry)
+            if len(primary) >= limit:
+                return primary
+        else:
+            overflow.append(entry)
+    if len(primary) < limit and overflow:
+        primary.extend(overflow[: limit - len(primary)])
+    return primary
+
+
+def _is_preview_noise_tag(tag: str) -> bool:
+    norm = clean_fts_text(tag)
+    if not norm:
+        return True
+    if norm in _PREVIEW_NOISE_EXACT:
+        return True
+    if _PREVIEW_YEAR_RE.match(norm):
+        return True
+    return False
+
+
+def _format_preview_terms(terms: list[str]) -> str:
+    if not terms:
+        return ""
+    filtered = [t for t in terms if not _is_preview_noise_tag(t)]
+    chosen = filtered or terms
+    sliced = chosen[:_PREVIEW_MAX_TERMS]
+    text = ", ".join(sliced)
+    if len(chosen) > _PREVIEW_MAX_TERMS:
+        text += ", ..."
+    if len(text) > _PREVIEW_MAX_CHARS:
+        text = text[: _PREVIEW_MAX_CHARS - 3].rstrip(" ,") + "..."
+    return text
+
+
+def _positive_preview(item: ActionCatalogItem) -> str:
+    if item.action.positive_terms:
+        return _format_preview_terms(item.action.positive_terms)
+    return _positive_preview_from_text(item.action.positive_text)
+
+
+def _positive_preview_from_text(text: str) -> str:
+    if not text:
+        return ""
+    parts = [p.strip() for p in text.split(",") if p.strip()]
+    return _format_preview_terms(parts)
+
+
+def _search_summary(item: ActionCatalogItem, score: int) -> dict[str, Any]:
+    description = None if is_boilerplate_description(item.action.description) else item.action.description
+    summary: dict[str, Any] = {
+        "score": score,
+        "ref": item.ref,
+        "id": item.id,
+        "name": item.action.name,
+        "description": description,
+        "source": item.source.model_dump(mode="json"),
+        "tag_count": item.tag_count or len(item.action.positive_terms),
+        "classification": item.classification.model_dump(mode="json"),
+        "character_scope": item.action.character_scope,
+        "positive_preview": _positive_preview(item),
+        "collections": item.collections,
+        "alias_group": item.alias_group,
+        "canonical_ref": item.canonical_ref,
+        "aliases": item.aliases,
+        "warnings": item.warnings,
+    }
+    star = item.star_rating or extract_star_rating(item.id)
+    if star:
+        summary["star_rating"] = star
+    hygiene = _hygiene_notes(item)
+    if hygiene:
+        summary["hygiene_notes"] = hygiene
+    if item.action.clothing_state:
+        summary["clothing_state"] = item.action.clothing_state
+    return summary
 
 
 def _matches_filters(item: ActionCatalogItem, filters: ActionSearchFilters) -> bool:
@@ -213,43 +1263,6 @@ def _matches_filters(item: ActionCatalogItem, filters: ActionSearchFilters) -> b
         if requested and not _has_any(item_values, requested):
             return False
     return True
-
-
-def _text_score(item: ActionCatalogItem, text: str | None) -> int:
-    if not text:
-        return 0
-    needle = normalize_search_text(text)
-    if not needle:
-        return 0
-    score = 0
-    for value, weight in (
-        (item.id, 8),
-        (item.action.name, 8),
-        (item.action.description, 4),
-    ):
-        if needle in normalize_search_text(value):
-            score += weight
-    for term in item.action.positive_terms:
-        if needle in normalize_search_text(term):
-            score += 2
-    return score
-
-
-def _search_summary(item: ActionCatalogItem, score: int) -> dict[str, Any]:
-    return {
-        "score": score,
-        "ref": item.ref,
-        "id": item.id,
-        "name": item.action.name,
-        "description": item.action.description,
-        "source": item.source.model_dump(mode="json"),
-        "classification": item.classification.model_dump(mode="json"),
-        "character_scope": item.action.character_scope,
-        "alias_group": item.alias_group,
-        "canonical_ref": item.canonical_ref,
-        "aliases": item.aliases,
-        "warnings": item.warnings,
-    }
 
 
 def _has_any(values: list[object], requested: list[str]) -> bool:
@@ -299,9 +1312,10 @@ def _read_text_source(
 ) -> str | None:
     if not relative_path:
         return None
-    path = (action_root / relative_path).resolve()
+    logical_root = _lexical_abspath(action_root)
+    path = _lexical_abspath(logical_root / relative_path)
     try:
-        path.relative_to(action_root)
+        path.relative_to(logical_root)
     except ValueError as exc:
         raise ValueError(f"catalog source path escapes action_root: {relative_path}") from exc
     if not path.is_file():

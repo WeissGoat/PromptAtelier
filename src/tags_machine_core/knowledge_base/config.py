@@ -1,11 +1,21 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
+from typing import Literal
 
 import yaml
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 KNOWLEDGE_BASE_SCHEMA = "tags-machine-core.knowledge-base/v1"
+KB_CONFIG_ENV_VAR = "TAGS_MACHINE_KB_CONFIG"
+APP_CONFIG_ENV_VAR = "TAGS_MACHINE_CONFIG"
+DEFAULT_KB_CONFIGS = (Path("configs/knowledge_base.yaml"),)
+DEFAULT_APP_CONFIGS = (
+    Path("configs/local.yaml"),
+    Path("configs/cloud.yaml"),
+    Path("configs/local.example.yaml"),
+)
 
 
 class KnowledgeBaseSourceConfig(BaseModel):
@@ -13,6 +23,15 @@ class KnowledgeBaseSourceConfig(BaseModel):
     path: str | None = None
     pattern: str | None = None
     enabled: bool = True
+    kind: Literal["action", "collection"] = "action"
+    collection: bool = False
+
+    @field_validator("collection", mode="before")
+    @classmethod
+    def normalize_collection_flag(cls, value: object) -> bool:
+        if isinstance(value, dict):
+            return bool(value.get("enabled", False))
+        return bool(value)
 
     @model_validator(mode="after")
     def validate_source(self) -> KnowledgeBaseSourceConfig:
@@ -21,12 +40,16 @@ class KnowledgeBaseSourceConfig(BaseModel):
             raise ValueError("knowledge base source id cannot be empty")
         if bool(self.path) == bool(self.pattern):
             raise ValueError(f"source {self.id!r} must define exactly one of path or pattern")
+        if self.kind == "collection":
+            self.collection = True
         return self
 
 
 class ResolvedSourceRoot(BaseModel):
     root_id: str
     path: Path
+    kind: Literal["action", "collection"] = "action"
+    collection: bool = False
 
 
 class KnowledgeBaseConfig(BaseModel):
@@ -53,45 +76,72 @@ class KnowledgeBaseConfig(BaseModel):
     def resolve_source_roots(
         self,
     ) -> tuple[list[ResolvedSourceRoot], list[tuple[str, str, str]]]:
+        """解析需要导入动作节点的来源目录（仅包含 kind='action'）。"""
+        return self._resolve_roots(kind_filter="action")
+
+    def resolve_collection_roots(
+        self,
+    ) -> tuple[list[ResolvedSourceRoot], list[tuple[str, str, str]]]:
+        """解析需要导入故事集/动作组的来源目录（kind='collection' 或 collection=True）。"""
+        return self._resolve_roots(kind_filter="collection")
+
+    def _resolve_roots(
+        self,
+        *,
+        kind_filter: Literal["action", "collection"],
+    ) -> tuple[list[ResolvedSourceRoot], list[tuple[str, str, str]]]:
         roots: list[ResolvedSourceRoot] = []
         issues: list[tuple[str, str, str]] = []
-        seen: dict[Path, str] = {}
+        seen: dict[str, str] = {}
+        logical_action_root = _lexical_abspath(self.action_root)
         for source in self.sources:
             if not source.enabled:
                 continue
+            if kind_filter == "action" and source.kind != "action":
+                continue
+            if kind_filter == "collection" and not (source.kind == "collection" or source.collection):
+                continue
             candidates: list[Path]
             if source.path:
-                candidates = [self.action_root / source.path]
+                candidates = [logical_action_root / source.path]
             else:
                 candidates = sorted(
-                    (path for path in self.action_root.glob(source.pattern or "") if path.is_dir()),
+                    (path for path in logical_action_root.glob(source.pattern or "") if path.is_dir()),
                     key=lambda path: path.name.casefold(),
                 )
                 if not candidates:
                     issues.append((source.id, source.pattern or "", "source_missing"))
             for candidate in candidates:
-                resolved = candidate.resolve()
-                _ensure_within_root(resolved, self.action_root)
-                if not resolved.is_dir():
-                    relative = candidate.relative_to(self.action_root).as_posix()
+                logical = _lexical_abspath(candidate)
+                _ensure_within_root(logical, logical_action_root)
+                if not logical.is_dir():
+                    relative = logical.relative_to(logical_action_root).as_posix()
                     issues.append((source.id, relative, "source_missing"))
                     continue
-                if resolved in seen:
+                dedupe_key = os.path.normcase(str(logical))
+                if dedupe_key in seen:
                     issues.append(
                         (
                             source.id,
-                            resolved.relative_to(self.action_root).as_posix(),
+                            logical.relative_to(logical_action_root).as_posix(),
                             "duplicate_source_match",
                         )
                     )
                     continue
-                seen[resolved] = source.id
-                roots.append(ResolvedSourceRoot(root_id=source.id, path=resolved))
+                seen[dedupe_key] = source.id
+                roots.append(
+                    ResolvedSourceRoot(
+                        root_id=source.id,
+                        path=logical,
+                        kind=source.kind,
+                        collection=source.collection,
+                    )
+                )
         return roots, issues
 
 
 def load_knowledge_base_config(path: str | Path) -> KnowledgeBaseConfig:
-    config_path = Path(path).expanduser().resolve()
+    config_path = _lexical_abspath(Path(path).expanduser())
     with config_path.open("r", encoding="utf-8") as stream:
         raw = yaml.safe_load(stream) or {}
     if not isinstance(raw, dict):
@@ -108,17 +158,104 @@ def load_knowledge_base_config(path: str | Path) -> KnowledgeBaseConfig:
     return KnowledgeBaseConfig.model_validate(payload)
 
 
+def load_default_knowledge_base_config(
+    config_path: str | Path | None = None,
+    *,
+    cwd: Path | None = None,
+) -> KnowledgeBaseConfig:
+    """按显式路径 -> 环境变量 -> configs/knowledge_base.yaml -> 应用配置自动推导加载 KB 配置。"""
+    if config_path is not None:
+        return load_knowledge_base_config(config_path)
+
+    base = _lexical_abspath(cwd or Path.cwd())
+    env_kb = os.environ.get(KB_CONFIG_ENV_VAR, "").strip()
+    if env_kb:
+        return load_knowledge_base_config(Path(env_kb))
+
+    for rel in DEFAULT_KB_CONFIGS:
+        candidate = base / rel
+        if candidate.is_file():
+            return load_knowledge_base_config(candidate)
+
+    return _derive_from_app_config(base)
+
+
+def _derive_from_app_config(base: Path) -> KnowledgeBaseConfig:
+    app_config_candidates: list[Path] = []
+    env_app = os.environ.get(APP_CONFIG_ENV_VAR, "").strip()
+    if env_app:
+        app_config_candidates.append(Path(env_app))
+    app_config_candidates.extend(base / rel for rel in DEFAULT_APP_CONFIGS)
+
+    app_config_path = next((p for p in app_config_candidates if p.is_file()), None)
+    if app_config_path is None:
+        raise FileNotFoundError(
+            "未找到知识库配置（configs/knowledge_base.yaml）或应用配置（configs/local.yaml），"
+            "请通过 --config 指定知识库配置文件"
+        )
+
+    with app_config_path.open("r", encoding="utf-8") as stream:
+        raw = yaml.safe_load(stream) or {}
+    if not isinstance(raw, dict):
+        raise TypeError(f"app config must be a YAML mapping: {app_config_path}")
+
+    legacy = raw.get("legacy") or {}
+    design_root_raw = legacy.get("design_root")
+    if not design_root_raw:
+        raise ValueError(f"应用配置缺少 legacy.design_root，无法自动推导动作库路径: {app_config_path}")
+    design_root = _resolve_config_path(design_root_raw, base, "legacy.design_root")
+    action_root = _lexical_abspath(design_root / "动作改2")
+
+    runtime = raw.get("runtime") or {}
+    cache_dir_raw = runtime.get("cache_dir") or "cache"
+    cache_dir = _resolve_config_path(cache_dir_raw, base, "runtime.cache_dir")
+    catalog_dir = _lexical_abspath(cache_dir / "action_catalog")
+
+    sources = [
+        {"id": "action_new", "path": "new", "kind": "action", "enabled": True},
+        {
+            "id": "legacy_action_folders",
+            "pattern": "st_*",
+            "kind": "action",
+            "collection": True,
+            "enabled": True,
+        },
+        {
+            "id": "new_story_sets",
+            "pattern": "stn_*",
+            "kind": "collection",
+            "enabled": True,
+        },
+    ]
+    return KnowledgeBaseConfig.model_validate(
+        {
+            "schema": KNOWLEDGE_BASE_SCHEMA,
+            "action_root": action_root,
+            "catalog_dir": catalog_dir,
+            "sources": sources,
+            "config_path": _lexical_abspath(app_config_path),
+        }
+    )
+
+
 def _resolve_config_path(value: object, base_dir: Path, field_name: str) -> Path:
     if value is None or not str(value).strip():
         raise ValueError(f"knowledge base config requires {field_name}")
     path = Path(str(value)).expanduser()
     if not path.is_absolute():
         path = base_dir / path
-    return path.resolve()
+    return _lexical_abspath(path)
+
+
+def _lexical_abspath(path: Path) -> Path:
+    """规范化绝对路径并消解 `..`，但不跟随 symlink/Windows Junction，保留逻辑目录归属。"""
+    return Path(os.path.normpath(os.path.abspath(str(path))))
 
 
 def _ensure_within_root(path: Path, root: Path) -> None:
+    logical_path = _lexical_abspath(path)
+    logical_root = _lexical_abspath(root)
     try:
-        path.relative_to(root)
+        logical_path.relative_to(logical_root)
     except ValueError as exc:
         raise ValueError(f"knowledge base source escapes action_root: {path}") from exc

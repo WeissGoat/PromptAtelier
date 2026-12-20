@@ -194,7 +194,7 @@ def render_tools_prompt(
             f"1. 先读 Skill：{skill_path}；首次编写/写词前再读 `src/tags_machine_core/compose_contracts/authoring_guide.md`（写初稿阶段无需预读复核规范）。",
             f"2. `{cli} contract show {contract_id}{config_arg}` 看请求和已写的帧；`{cli} contract context {contract_id} --summary{config_arg}` 看角色/素材与主动作组结构，"
             f"再用 `--members 1-20` 分段取提示词（避免一次取全组被截断）。需要跨组借用其他 `st_*` / `stn_*` 动作组时用 `{cli} contract action-group <组ref> --summary{config_arg}` 与 `--members` 分段查阅。已写的帧多时用 `--summary` / `--frames f01-f30` 分段看。",
-            f"3. 在对话中提出创作方案并等待用户确认（需要跨组单节点或新增帧参考时可用 `{cli} kb search` / `{cli} kb show` 检索；跨组直接采用的动作写入 `source: <动作节点ref>`，纯原创或融合多动作写 `source: custom` 并在 `inspired_by` 列参考）。确认后写计划区，并按目标格式读完对应提示词 Skill（`nai45-prompt` / `nai5-prompting`）再逐帧拼词。",
+            f"3. 在对话中提出创作方案并等待用户确认（遇到自由/跨组编排、新增含新体位/道具/构图的 `custom` 帧，或大改骨架时，先用 `{cli} kb search` / `{cli} kb show` / `{cli} kb collections` 免配置检索已验证动作骨架；跨组直接采用的动作写入 `source: <动作节点ref>`，纯原创或融合多动作写 `source: custom` 并在 `inspired_by` 列参考）。确认后写计划区，并按目标格式读完对应提示词 Skill（`nai45-prompt` / `nai5-prompting`）再逐帧拼词。",
             f"4. `{cli} contract check {contract_id}{config_arg}` 修到无 error 并逐条审阅 warn。有状态变化规划或进入修订时，再按需阅读 `src/tags_machine_core/compose_contracts/review_guide.md` 安排独立复核与裁决，复核报告落盘到 `<出图目录>/.contract_review/{contract_id}/reports/`，完成后将 `status: pending` 改为 `status: done`。",
             f"5. 试画或出图前先询问用户指定画风，用 `{cli} contract artists --query <搜索词>` 查 ref；先 `--dry-run` 预检再去掉 `--dry-run` 提交（`{cli} contract generate` / `contract job <任务id> --wait`）。出图后用 `{cli} contract review {contract_id} --sheets{config_arg}` 准备材料并按 `compose-contract-review` Skill 安排图片复核。",
             "",
