@@ -6,6 +6,15 @@ import { NodePreviewImage } from "./NodePreviewImage";
 describe("NodePreviewImage", () => {
   afterEach(cleanup);
 
+  it("uses the history thumbnail and zooms the matching original if local artwork fails", () => {
+    render(<NodePreviewImage name="portrait" nodeRef="roles/portrait" historyPath="/results/frame.png" />);
+    fireEvent.error(screen.getByRole("img", { name: "portrait 预览图" }));
+    expect(screen.getByRole("img", { name: "portrait 历史出图" }).getAttribute("src"))
+      .toContain("/results/thumb?path=%2Fresults%2Fframe.png");
+    fireEvent.click(screen.getByRole("button", { name: "查看 portrait 预览大图" }));
+    expect(screen.getByRole("dialog").querySelector("img")?.src).toContain("/results/image?path=%2Fresults%2Fframe.png");
+  });
+
   it("shows the cached thumbnail and opens the original in a lightbox", () => {
     render(<NodePreviewImage name="standing" nodeRef="F:/design/动作/standing" />);
 

@@ -12,6 +12,14 @@ from tags_machine_core.web.errors import ApiError
 router = APIRouter()
 
 
+@router.get("/node-pools/catalog")
+def node_pool_catalog(role: str, request: Request, refresh: bool = False) -> dict[str, Any]:
+    try:
+        return request.app.state.node_pool_service.catalog(role, refresh=refresh)
+    except (OSError, ValueError) as exc:
+        raise ApiError(code="node_pool_catalog_failed", message=str(exc), status_code=400) from exc
+
+
 @router.get("/node-pools/collections")
 def list_collections(role: str, request: Request) -> dict[str, Any]:
     try:
@@ -57,6 +65,7 @@ def list_all_pool_nodes(data: dict[str, Any], request: Request) -> dict[str, Any
         return request.app.state.node_pool_service.list_all(
             role=str(data.get("role") or "").strip(),
             spec=NodePoolSpec.model_validate(data.get("spec") or {}),
+            refresh=bool(data.get("refresh", False)),
         )
     except (FileNotFoundError, ValueError, ValidationError) as exc:
         raise ApiError(code="node_pool_list_all_failed", message=str(exc), status_code=400) from exc

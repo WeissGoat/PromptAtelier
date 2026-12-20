@@ -159,6 +159,8 @@ export type NodePoolListAllResponse = {
   total: number;
   items: NodePoolCandidate[];
   stats: NodePoolStats;
+  facets?: Record<string, string[]>;
+  warnings?: string[];
 };
 
 export type NodePoolScanRequest = {

@@ -4,10 +4,11 @@ from tags_machine_core import background
 
 import hashlib
 import json
+import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from threading import RLock
+from threading import Lock, RLock
 from typing import Any
 
 from tags_machine_core.node_pools import (
@@ -16,7 +17,9 @@ from tags_machine_core.node_pools import (
     NodePoolSpec,
     ProjectCollectionLoader,
 )
+from tags_machine_core.nodes.role_paths import primary_role_root
 
+from .node_previews import IMAGE_SUFFIXES
 from .node_workspace import NodeWorkspace
 
 
@@ -43,6 +46,9 @@ class NodePoolService:
         self.cache_ttl_seconds = cache_ttl_seconds
         self._cache: dict[str, _CacheEntry] = {}
         self._lock = RLock()
+        self._catalogs: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._background_catalog_version: str | None = None
+        self._catalog_locks = {role: Lock() for role in VALID_ROLES}
 
     def collections(self, role: str) -> list[dict[str, Any]]:
         self._validate_role(role)
@@ -51,6 +57,62 @@ class NodePoolService:
             {"name": name, "item_count": len(items) if isinstance(items, list) else 0}
             for name, items in sorted(values.items())
         ]
+
+    def catalog(self, role: str, *, refresh: bool = False) -> dict[str, Any]:
+        self._validate_role(role)
+        with self._catalog_locks[role]:
+            cached = self._catalogs.get(role)
+            if role == "background":
+                manifest = background.catalog(self.workspace.design_root / "背景")
+                version = manifest.version if manifest else None
+                if version != self._background_catalog_version:
+                    self._catalogs.pop(role, None)
+                    cached = None
+                    self._background_catalog_version = version
+            if not refresh and cached and time.monotonic() - cached[0] < self.cache_ttl_seconds:
+                return cached[1]
+            result = self._read_catalog(role)
+            self._catalogs[role] = time.monotonic(), result
+            return result
+
+    def _read_catalog(self, role: str) -> dict[str, Any]:
+        """一次读取每个目录的文件名，供选组、选单个节点共用。保留同一节点在不同组里的路径。"""
+        root = primary_role_root(self.workspace.design_root, role)
+        if not root.is_dir():
+            raise FileNotFoundError(f"{role} node root not found: {root}")
+        nodes = []
+        # 使用逻辑路径构造 ref。只检查当前分支的祖先，避免联接成环或丢掉别组的同名链接。
+        stack: list[tuple[Path, frozenset[tuple[int, int]]]] = [(root, frozenset())]
+        while stack:
+            current, ancestors = stack.pop()
+            try:
+                with os.scandir(current) as entries:
+                    files = set()
+                    children = []
+                    for entry in entries:
+                        if entry.is_dir():
+                            if entry.name != ".git" and background.visible(Path(entry.path)):
+                                children.append(Path(entry.path))
+                        elif entry.is_file():
+                            files.add(os.path.normcase(entry.name))
+                if files.intersection({"meta.yaml", "node.yaml", "tags.txt"}):
+                    nodes.append({
+                        "relative": current.relative_to(root).as_posix(),
+                        "ref": str(current),
+                        "has_preview": any(os.path.splitext(name)[1].lower() in IMAGE_SUFFIXES for name in files),
+                    })
+                if children:
+                    info = current.stat()
+                    identity = (info.st_dev, info.st_ino)
+                    if identity not in ancestors:
+                        branch = ancestors | {identity}
+                        stack.extend((child, branch) for child in children)
+            except OSError:
+                if current == root:
+                    raise
+                # 损坏的链接、无权限的目录不影响其它节点。
+                continue
+        return {"schema": "tags-machine-core.web.node-pool-catalog/v1", "role": role, "nodes": nodes}
 
     def scan(
         self,
@@ -112,11 +174,11 @@ class NodePoolService:
             "stats": result.stats.model_dump(mode="json"),
         }
 
-    def list_all(self, *, role: str, spec: NodePoolSpec) -> dict[str, Any]:
+    def list_all(self, *, role: str, spec: NodePoolSpec, refresh: bool = False) -> dict[str, Any]:
         """Return the complete ordered candidate list for sequential draw mode."""
         self._validate_role(role)
         cache_key = self._cache_key(role, spec)
-        result = self._cached(cache_key)
+        result = None if refresh else self._cached(cache_key)
         if result is None:
             result = self._resolver().scan(role, spec)
             with self._lock:
@@ -127,6 +189,8 @@ class NodePoolService:
             "total": result.stats.total,
             "items": [item.model_dump(mode="json") for item in result.candidates],
             "stats": result.stats.model_dump(mode="json"),
+            "facets": result.facets,
+            "warnings": result.warnings,
         }
 
     def _has_preview(self, ref: str) -> bool:

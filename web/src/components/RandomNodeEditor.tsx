@@ -1,16 +1,18 @@
-import { ChevronDown, ListOrdered, RefreshCw, RotateCcw, Shuffle, X } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { ChevronDown, FolderOpen, Library, ListOrdered, RotateCcw, Shuffle, SlidersHorizontal, X } from "lucide-react";
+import { useState } from "react";
 
-import { errorMessage } from "../api/client";
-import type { NodePoolScanResponse } from "../api/types";
-import { listNodePoolCollections, scanNodePool } from "../randomNodes/api";
-import { withoutSelection } from "../randomNodes/resolve";
-import { useCustomWorkspace } from "../workspace/CustomWorkspaceProvider";
+import type { NodePoolListAllResponse } from "../api/types";
 import { SEQUENTIAL_ROLE_ORDER } from "../generation/sequentialPlan";
+import type { OpenHistoryForNode } from "../history/historyFilter";
+import { sourceLabel, sourceNames } from "../nodes/catalog";
 import { isSequentialSlot } from "../randomNodes/resolve";
+import { createEmptyClassifyFilter } from "../randomNodes/spec";
+import { useCustomWorkspace } from "../workspace/CustomWorkspaceProvider";
 import type { NodePoolSpec, NodeVariantSlot } from "../workspace/types";
 import { ClassifyFilterEditor } from "./ClassifyFilterEditor";
+import { WorkspaceGroupCover } from "./NodeGroupCover";
 import { GroupMembers } from "./GroupMembers";
+import { NodeBrowser } from "./NodeBrowser";
 
 const roleLabels: Record<NodeVariantSlot["role"], string> = {
   artist: "画风 Artist",
@@ -19,78 +21,37 @@ const roleLabels: Record<NodeVariantSlot["role"], string> = {
   clothing: "服装 Clothing",
 };
 
-function splitPatterns(value: string): string[] {
-  return value.split(/[,\n]/).map((item) => item.trim()).filter(Boolean);
+function PatternField({ title, value, onChange }: { title: string; value: string[]; onChange: (values: string[]) => void }) {
+  // 保留正在输入的分隔符，在离开输入框或按回车时再提交。
+  const [text, setText] = useState(value.join(", "));
+  return (
+    <label className="field compact">
+      <span>{title}</span>
+      <input onBlur={() => {
+        const next = text.split(/[,，\n]/).map((part) => part.trim()).filter(Boolean);
+        if (next.join(", ") !== value.join(", ")) onChange(next);
+        setText(next.join(", "));
+      }} onChange={(event) => setText(event.target.value)}
+        onKeyDown={(event) => { if (event.key === "Enter" && !event.nativeEvent.isComposing) event.currentTarget.blur(); }}
+        placeholder="用逗号分隔，可用 *" value={text} />
+    </label>
+  );
 }
 
-/** 节点组设置：来源、过滤、抽取方式，下面是整组成员（可勾选、可逐个编辑）。 */
-export function RandomNodeEditor({ slot }: { slot: NodeVariantSlot }) {
+export function RandomNodeEditor({ slot, onOpenHistory }: { slot: NodeVariantSlot; onOpenHistory?: OpenHistoryForNode }) {
   const workspace = useCustomWorkspace();
   const spec = slot.randomSpec;
-  const [collections, setCollections] = useState<Array<{ name: string; item_count: number }>>([]);
-  const [scan, setScan] = useState<NodePoolScanResponse | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const [sourceOpen, setSourceOpen] = useState(!spec?.source.value.trim());
-  const requestId = useRef(0);
-  // 统计数字看整组（勾选不影响），勾选后的数量由成员列表显示。
-  const scanSignature = useMemo(() => JSON.stringify(spec ? withoutSelection(spec) : null), [spec]);
-
-  useEffect(() => {
-    let active = true;
-    void listNodePoolCollections(slot.role).then((response) => {
-      if (active) setCollections(response.items);
-    }).catch((requestError) => {
-      if (active) setError(errorMessage(requestError));
-    });
-    return () => { active = false; };
-  }, [slot.role]);
-
-  useEffect(() => {
-    if (!spec?.source.value.trim()) {
-      setScan(null);
-      return;
-    }
-    const timer = window.setTimeout(() => void runScan(true), 300);
-    return () => window.clearTimeout(timer);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [scanSignature]);
-
-  useEffect(() => {
-    // 来源读不出来时把设置区展开，方便直接改。
-    if (error) setSourceOpen(true);
-  }, [error]);
-
+  const [browserOpen, setBrowserOpen] = useState(false);
+  const [scan, setScan] = useState<NodePoolListAllResponse | null>(null);
   if (!spec) return null;
+  const { source } = spec;
+  const isFolder = source.type === "folder";
+  const sourceKey = JSON.stringify([source.type, source.value]);
+  const filterCount = (isFolder ? source.include_names.length + source.exclude_names.length : 0)
+    + Object.values(spec.filters.classify).flat().length;
 
   function update(next: NodePoolSpec) {
     workspace.updateRandomSpec(slot.slotId, next);
-  }
-
-  function updateSource(patch: Partial<NodePoolSpec["source"]>) {
-    // 换来源后原来勾选的成员多半不在了，勾选记录一起清掉。
-    const changesPool = "type" in patch || "value" in patch;
-    const base = changesPool ? withoutSelection(spec!) : spec!;
-    update({ ...base, source: { ...spec!.source, ...patch } });
-  }
-
-  async function runScan(refresh: boolean) {
-    const current = spec;
-    if (!current?.source.value.trim()) return;
-    const id = ++requestId.current;
-    setBusy(true);
-    setError("");
-    try {
-      const response = await scanNodePool({ role: slot.role, spec: withoutSelection(current), offset: 0, limit: 1, refresh });
-      if (id !== requestId.current) return;
-      setScan(response);
-    } catch (requestError) {
-      if (id !== requestId.current) return;
-      setError(errorMessage(requestError));
-      setScan(null);
-    } finally {
-      if (id === requestId.current) setBusy(false);
-    }
   }
 
   const isSequential = spec.drawMode === "sequential";
@@ -109,10 +70,8 @@ export function RandomNodeEditor({ slot }: { slot: NodeVariantSlot }) {
   const crossHint = isSequential && slot.mode === "primary" && sequentialRoles.length > 1
     ? `和 ${sequentialRoles.filter((role) => role !== slot.role).map((role) => roleLabels[role as NodeVariantSlot["role"]]).join("、")} 一起按顺序：两两交叉跑，${roleLabels[sequentialRoles[sequentialRoles.length - 1] as NodeVariantSlot["role"]]} 变化最快。`
     : "";
-  const selectedTotal = spec.selection ? spec.selection.refs.length : scan?.stats.total ?? 0;
-  const sourceSummary = spec.source.value
-    ? `${spec.source.type === "collection" ? "Collection" : spec.source.type === "glob" ? "Glob" : "文件夹"} · ${spec.source.value}${spec.source.recursive ? " · 递归" : ""}`
-    : "未配置来源";
+  const selectedRefs = spec.selection && new Set(spec.selection.refs);
+  const selectedTotal = selectedRefs ? scan?.items.filter((node) => selectedRefs.has(node.ref)).length ?? 0 : scan?.total ?? 0;
 
   return (
     <section className="random-node-editor">
@@ -152,69 +111,55 @@ export function RandomNodeEditor({ slot }: { slot: NodeVariantSlot }) {
       {crossHint ? <div className="editor-hint">{crossHint}</div> : null}
       {isSequential && slot.mode === "compare" ? <div className="editor-hint">Compare 里的节点组按随机抽取；按顺序只用于普通出图（Generate Next / Run All）。</div> : null}
 
-      <details className="group-source" onToggle={(event) => setSourceOpen((event.target as HTMLDetailsElement).open)} open={sourceOpen}>
-        <summary>
-          <ChevronDown className="chevron" size={14} />
-          <span className="group-source-title">来源与过滤</span>
-          <span className="group-source-summary" title={sourceSummary}>{sourceSummary}</span>
-        </summary>
-        <div className="group-source-body">
-          <div className="random-source-grid">
-            <label className="field compact">
-              <span>来源</span>
-              <select
-                aria-label="随机节点来源"
-                onChange={(event) => {
-                  const nextType = event.target.value as NodePoolSpec["source"]["type"];
-                  const defaultValue = nextType === "folder" ? (slot.role === "action" ? "new" : ".") : "";
-                  updateSource({ type: nextType, value: defaultValue });
-                }}
-                value={spec.source.type}
-              >
-                <option value="folder">Folder</option>
-                <option value="collection">Collection</option>
-                <option value="glob">Glob</option>
-              </select>
-            </label>
-            {spec.source.type === "collection" ? (
-              <label className="field compact random-source-value">
-                <span>Collection</span>
-                <select aria-label="随机节点 Collection" onChange={(event) => updateSource({ value: event.target.value })} value={spec.source.value}>
-                  <option value="">选择 Collection</option>
-                  {collections.map((item) => <option key={item.name} value={item.name}>{item.name} ({item.item_count})</option>)}
-                </select>
-              </label>
-            ) : (
-              <label className="field compact random-source-value">
-                <span>{spec.source.type === "folder" ? "相对角色根目录的文件夹" : "相对角色根目录的 Glob"}</span>
-                <input aria-label="随机节点来源值" onChange={(event) => updateSource({ value: event.target.value })} placeholder={spec.source.type === "folder" ? (slot.role === "action" ? "new" : ".") : (slot.role === "action" ? "new/*足部*" : "*")} value={spec.source.value} />
-              </label>
-            )}
-            <button aria-label="重新扫描" className="icon-button random-refresh" disabled={busy || !spec.source.value.trim()} onClick={() => void runScan(true)} title="重新扫描" type="button"><RefreshCw className={busy ? "spin" : ""} size={16} /></button>
-          </div>
-
-          {spec.source.type === "folder" ? (
-            <div className="random-folder-options">
-              <label className="toggle-row"><input checked={spec.source.recursive} onChange={(event) => updateSource({ recursive: event.target.checked })} type="checkbox" />递归扫描子文件夹</label>
-              <label className="field compact"><span>名称包含</span><input onChange={(event) => updateSource({ include_names: splitPatterns(event.target.value) })} placeholder="pn_*，逗号分隔" value={spec.source.include_names.join(", ")} /></label>
-              <label className="field compact"><span>名称排除</span><input onChange={(event) => updateSource({ exclude_names: splitPatterns(event.target.value) })} placeholder="old, temp" value={spec.source.exclude_names.join(", ")} /></label>
-            </div>
-          ) : null}
-
-          {slot.role === "action" ? (
-            <section className="random-classify-filters">
-              <div className="section-title-row"><div><h3>classify.yaml 二次过滤</h3><small>同字段任意命中，不同字段同时满足；不选择则不启用过滤。</small></div></div>
-              <ClassifyFilterEditor
-                facets={scan?.facets ?? {}}
-                onChange={(classify) => update({ ...spec, filters: { classify } })}
-                value={spec.filters.classify}
-              />
-            </section>
-          ) : null}
+      <section aria-label="来源与过滤" className="group-source">
+        <div className="group-source-heading">
+          {source.value ? <WorkspaceGroupCover role={slot.role} editable items={scan?.items} source={source} /> : null}
+          <button aria-label="选择节点组来源" className="group-source-trigger" onClick={() => setBrowserOpen(true)} type="button">
+            {source.value ? null : isFolder ? <FolderOpen size={20} /> : <Library size={20} />}
+            <span>
+              <small>{sourceNames[source.type]}{isFolder && source.recursive ? " · 含子目录" : ""}</small>
+              <strong title={source.value}>{sourceLabel(source) || "选择来源"}</strong>
+            </span>
+            <span className="group-source-swap">换组 <ChevronDown size={14} /></span>
+          </button>
         </div>
-      </details>
+        {isFolder || slot.role === "action" ? (
+          <details key={sourceKey}>
+            <summary>
+              <SlidersHorizontal size={14} /> 来源与过滤 {filterCount ? <span className="chip accent">{filterCount} 项</span> : null}
+              <ChevronDown className="chevron" size={14} />
+            </summary>
+            <div className="group-source-body">
+              {isFolder ? (
+                <div className="random-folder-options">
+                  <label className="toggle-row"><input checked={source.recursive} onChange={(event) => update({ ...spec, source: { ...source, recursive: event.target.checked } })} type="checkbox" />递归扫描子文件夹</label>
+                  <PatternField key={JSON.stringify(source.include_names)} title="名称包含" value={source.include_names} onChange={(include_names) => update({ ...spec, source: { ...source, include_names } })} />
+                  <PatternField key={"exclude-" + JSON.stringify(source.exclude_names)} title="名称排除" value={source.exclude_names} onChange={(exclude_names) => update({ ...spec, source: { ...source, exclude_names } })} />
+                </div>
+              ) : null}
+              {slot.role === "action" ? (
+                <section className="random-classify-filters">
+                  <h3>动作分类</h3>
+                  <small>同字段匹配任意一项，不同字段同时满足。</small>
+                  <ClassifyFilterEditor facets={scan?.facets ?? {}}
+                    onChange={(classify) => update({ ...spec, filters: { classify } })} value={spec.filters.classify} />
+                </section>
+              ) : null}
+              {filterCount ? <button className="btn-sm" onClick={() => update({
+                ...spec, source: { ...source, include_names: [], exclude_names: [] }, filters: { classify: createEmptyClassifyFilter() },
+              })} type="button">清空过滤条件</button> : null}
+            </div>
+          </details>
+        ) : null}
+      </section>
+      {browserOpen ? (
+        <NodeBrowser current={source} mode="group" onChoose={(next) => {
+          workspace.createRandom(slot.slotId, next);
+          setBrowserOpen(false);
+        }} onClose={() => setBrowserOpen(false)} onOpenHistory={onOpenHistory} role={slot.role} />
+      ) : null}
 
-      {scan ? (
+      {scan && scan.stats.raw_total !== scan.stats.total ? (
         <div className="random-scan-stats">
           <span>原始 {scan.stats.raw_total}</span>
           <span>可用 {scan.stats.total}</span>
@@ -223,10 +168,10 @@ export function RandomNodeEditor({ slot }: { slot: NodeVariantSlot }) {
           {scan.stats.invalid_classify + scan.stats.invalid_node ? <span>无效 {scan.stats.invalid_classify + scan.stats.invalid_node}</span> : null}
         </div>
       ) : null}
-      {error ? <div className="alert error-alert" role="alert">{error}</div> : null}
-
-      {spec.source.value.trim() ? <GroupMembers slot={slot} variant="grid" /> : <div className="empty-workspace">先配置来源，节点组成员会显示在这里。</div>}
-      {scan?.warnings.length ? <details className="random-scan-warnings"><summary>扫描警告 {scan.warnings.length}</summary><pre>{scan.warnings.join("\n")}</pre></details> : null}
+      {source.value.trim() ? (
+        <GroupMembers key={sourceKey} onLoad={setScan} onOpenHistory={onOpenHistory} slot={slot} variant="grid" />
+      ) : <div className="empty-workspace">选择来源后即可查看成员。</div>}
+      {scan?.warnings?.length ? <details className="random-scan-warnings"><summary>扫描警告 {scan.warnings.length}</summary><pre>{scan.warnings.join("\n")}</pre></details> : null}
     </section>
   );
 }

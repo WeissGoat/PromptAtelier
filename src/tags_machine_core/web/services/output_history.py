@@ -223,6 +223,10 @@ class OutputHistory:
             limit=limit,
         )
 
+    def node_covers(self, role: str) -> list[dict[str, str]]:
+        self._ensure_synced()
+        return self._index.node_covers(role)
+
     def list_indexed_nodes(
         self,
         *,

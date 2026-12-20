@@ -42,6 +42,19 @@ class OutputHistoryTest(TestCase):
     def tearDown(self):
         self._tmp.cleanup()
 
+    def test_node_covers_prefer_latest_image_and_separate_same_named_members(self):
+        for index, ref in enumerate(["a/Sky", "b/Sky", "A/sky", ""]):
+            image = self.root / f"{index}.png"
+            write_png(image, seed=index, nodes=[{"role": "character", "id": "Sky", "ref": ref}])
+            os.utime(image, (100 + index, 100 + index))
+        history = OutputHistory(self.root)
+        self.addCleanup(history.close)
+        self.assertEqual(history.node_covers("action"), [])
+        self.assertEqual(
+            {item["ref"]: Path(item["path"]).name for item in history.node_covers("character")},
+            {"A/sky": "2.png", "b/Sky": "1.png", "": "3.png"},
+        )
+
     def test_lists_runs_newest_first_and_groups_loose_images_by_day(self):
         write_png(self.root / "compares" / "random_20261001000000_aaaa" / "group_001_seed_1" / "a.png", seed=1)
         time.sleep(0.05)

@@ -1,13 +1,15 @@
 import { ImageOff, X } from "lucide-react";
 import { useEffect, useState } from "react";
 
-import { nodePreviewUrl } from "../api/client";
+import { imageUrl, nodePreviewUrl, thumbUrl } from "../api/client";
 
 type Props = {
   nodeRef: string;
   name: string;
   /** 列表接口已经告诉我们有没有图；不知道时（undefined）先试着加载，404 再显示占位。 */
   hasPreview?: boolean;
+  historyPath?: string;
+  onPreviewMissing?: (ref: string) => void;
   size?: number;
   className?: string;
   /** 点击看大图；关掉时只显示缩略图。 */
@@ -35,20 +37,31 @@ export function ImageLightbox({ src, title, onClose }: { src: string; title: str
   );
 }
 
-/** 节点预览图（规则：目录里最早的原图，没有就最早的任意图，再没有显示占位）。 */
-export function NodePreviewImage({ nodeRef, name, hasPreview, size = 240, className = "", zoomable = true }: Props) {
-  const [failed, setFailed] = useState(false);
+/** 先看节点目录，有缺图或损坏的图片时尝试历史生成图。 */
+export function NodePreviewImage({ nodeRef, name, hasPreview, historyPath, onPreviewMissing, size = 240, className = "", zoomable = true }: Props) {
+  const [failed, setFailed] = useState<string[]>([]);
   const [open, setOpen] = useState(false);
-  useEffect(() => setFailed(false), [nodeRef]);
+  useEffect(() => { setFailed([]); setOpen(false); }, [nodeRef]);
 
-  if (hasPreview === false || failed) {
+  const preview = nodePreviewUrl(nodeRef, size);
+  const local = hasPreview !== false && !failed.includes(preview);
+  const src = local ? preview : historyPath ? thumbUrl(historyPath, size) : "";
+  if (!src || failed.includes(src)) {
     return (
       <span aria-label={`${name} 没有预览图`} className={`node-preview node-preview-empty ${className}`} role="img" title="节点目录里没有图片">
         <ImageOff size={16} />
       </span>
     );
   }
-  const image = <img alt={`${name} 预览图`} decoding="async" loading="lazy" onError={() => setFailed(true)} src={nodePreviewUrl(nodeRef, size)} />;
+  const image = (
+    <>
+      <img alt={name + (local ? " 预览图" : " 历史出图")} decoding="async" loading="lazy" onError={() => {
+        setFailed((old) => [...old, src]);
+        if (local) onPreviewMissing?.(nodeRef);
+      }} src={src} />
+      {!local ? <span className="node-art-history">历史</span> : null}
+    </>
+  );
   if (!zoomable) return <span className={`node-preview ${className}`}>{image}</span>;
   return (
     <>
@@ -63,7 +76,7 @@ export function NodePreviewImage({ nodeRef, name, hasPreview, size = 240, classN
       >
         {image}
       </button>
-      {open ? <ImageLightbox onClose={() => setOpen(false)} src={nodePreviewUrl(nodeRef, 0)} title={name} /> : null}
+      {open ? <ImageLightbox onClose={() => setOpen(false)} src={local ? nodePreviewUrl(nodeRef, 0) : imageUrl(historyPath!)} title={name} /> : null}
     </>
   );
 }

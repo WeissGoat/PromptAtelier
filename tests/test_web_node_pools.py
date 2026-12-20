@@ -78,6 +78,35 @@ class WebNodePoolTest(TestCase):
             self.assertEqual(data["stats"]["classify_mismatch"], 1)
             self.assertIn("sole_focus", data["facets"]["subtype"])
 
+    def test_catalog_keeps_nested_groups_and_previews_and_list_refreshes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            actions = root / "design" / "动作改2"
+            self._node(actions, "one")
+            nested = self._node(actions / "group" / "sub", "one")
+            (nested / "cover.JPG").write_bytes(b"preview")
+            (actions / "empty").mkdir()
+            collections = root / "collections.yaml"
+            collections.write_text("{}", encoding="utf-8")
+            client = self._client(root, collections)
+
+            catalog = client.get("/api/node-pools/catalog", params={"role": "action"}).json()
+            self.assertEqual(
+                {node["relative"]: node["has_preview"] for node in catalog["nodes"]},
+                {"one": False, "group/sub/one": True},
+            )
+            self.assertIn(str(nested.resolve()), {node["ref"] for node in catalog["nodes"]})
+            self.assertEqual(client.get("/api/node-pools/catalog?role=bogus").status_code, 400)
+            data = {"role": "action", "spec": {"source": {"type": "folder", "value": "group/sub"}}}
+            self.assertEqual(client.post("/api/node-pools/list-all", json=data).json()["total"], 1)
+            self._node(nested.parent, "two")
+            self.assertEqual(len(client.get("/api/node-pools/catalog?role=action").json()["nodes"]), 2)
+            self.assertEqual(len(client.get("/api/node-pools/catalog?role=action&refresh=true").json()["nodes"]), 3)
+            refreshed = client.post("/api/node-pools/list-all", json={**data, "refresh": True}).json()
+            self.assertEqual(refreshed["total"], 2)
+            self.assertEqual(refreshed["warnings"], [])
+            self.assertEqual(refreshed["facets"], {})
+
     def test_sample_returns_full_nodes_without_replacement(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

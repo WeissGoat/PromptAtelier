@@ -1,14 +1,17 @@
-import { CheckSquare, EyeOff, History, Pencil, Play, RefreshCw, Search, Square, Undo2 } from "lucide-react";
+import { CheckSquare, EyeOff, History, Pencil, Play, RefreshCw, Search, Square, Undo2, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { apiGet, errorMessage } from "../api/client";
-import type { NodePoolCandidate, NodeReadResponse } from "../api/types";
+import type { NodePoolCandidate, NodePoolListAllResponse, NodeReadResponse } from "../api/types";
 import type { OpenHistoryForNode } from "../history/historyFilter";
+import { cachedCatalog, useNodeCovers } from "../nodes/catalog";
 import { listAllPoolNodes } from "../randomNodes/api";
 import { withoutSelection } from "../randomNodes/resolve";
 import { useCustomWorkspace } from "../workspace/CustomWorkspaceProvider";
 import type { NodeVariantSlot } from "../workspace/types";
-import { NodePreviewImage } from "./NodePreviewImage";
+import { NodeArtwork } from "./NodeArtwork";
+import { NodeDetailsDialog } from "./NodeDetailsDialog";
+import { NodeGridMore } from "./NodeGridMore";
 
 type MemberFilter = "all" | "selected" | "unselected" | "edited";
 
@@ -39,15 +42,17 @@ export function GroupMembers({
   slot,
   variant = "list",
   onOpenHistory,
+  onLoad,
 }: {
   slot: NodeVariantSlot;
   variant?: "list" | "grid";
   onOpenHistory?: OpenHistoryForNode;
+  onLoad?: (response: NodePoolListAllResponse | null) => void;
 }) {
   const workspace = useCustomWorkspace();
   const spec = slot.randomSpec;
   const browseSpec = useMemo(() => (spec ? withoutSelection(spec) : null), [spec]);
-  const browseSignature = useMemo(() => JSON.stringify(browseSpec), [browseSpec]);
+  const browseSignature = JSON.stringify([spec?.source, spec?.filters]);
   const [members, setMembers] = useState<NodePoolCandidate[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -56,7 +61,12 @@ export function GroupMembers({
   const [filter, setFilter] = useState<MemberFilter>("all");
   const [visible, setVisible] = useState(PAGE);
   const [opening, setOpening] = useState("");
+  const [detail, setDetail] = useState<{ group: NodePoolCandidate[]; index: number } | null>(null);
+  const detailNode = detail?.group[detail.index];
+  const lookup = useNodeCovers(slot.role, 0, loaded, members);
+  const catalog = cachedCatalog(slot.role);
   const requestId = useRef(0);
+  const editId = useRef(0);
 
   const selection = spec?.selection;
   const explicit = Boolean(selection);
@@ -75,22 +85,36 @@ export function GroupMembers({
     setBusy(true);
     setError("");
     try {
-      const response = await listAllPoolNodes(slot.role, refresh ? { ...browseSpec } : browseSpec);
+      const response = await listAllPoolNodes(slot.role, browseSpec, refresh);
       if (id !== requestId.current) return;
       setMembers(response.items);
       setLoaded(true);
+      onLoad?.(response);
     } catch (requestError) {
       if (id !== requestId.current) return;
       setError(errorMessage(requestError));
       setMembers([]);
+      setLoaded(false);
+      onLoad?.(null);
     } finally {
       if (id === requestId.current) setBusy(false);
     }
   }
 
   useEffect(() => {
-    const timer = window.setTimeout(() => void load(), 250);
-    return () => window.clearTimeout(timer);
+    setMembers([]);
+    setLoaded(false);
+    setBusy(true);
+    setDetail(null);
+    setOpening("");
+    setError("");
+    onLoad?.(null);
+    const timer = window.setTimeout(() => void load(), 120);
+    return () => {
+      requestId.current++;
+      editId.current++;
+      window.clearTimeout(timer);
+    };
     // browseSpec 用签名比较，勾选变化不需要重新读成员。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [browseSignature, slot.role]);
@@ -122,36 +146,32 @@ export function GroupMembers({
   const shown = filtered.slice(0, visible);
   const editedCount = members.filter((member) => memberEdited(slot, member.ref)).length;
 
-  function commitSelection(refs: string[]) {
+  function commitSelection(refs: Set<string>) {
     // 全部勾上就回到"整组"状态，之后组里新增的节点也会自动参与。
-    if (refs.length >= members.length && members.every((member) => refs.includes(member.ref))) {
-      workspace.setGroupSelection(slot.slotId, null);
-      return;
-    }
-    workspace.setGroupSelection(slot.slotId, members.filter((member) => refs.includes(member.ref)).map((member) => member.ref));
+    const selected = members.filter((member) => refs.has(member.ref)).map((member) => member.ref);
+    workspace.setGroupSelection(slot.slotId, selected.length === members.length ? null : selected);
   }
 
   function toggle(ref: string) {
-    const current = explicit ? [...selectedSet] : members.map((member) => member.ref);
-    commitSelection(current.includes(ref) ? current.filter((item) => item !== ref) : [...current, ref]);
+    const current = new Set(explicit ? selectedSet : members.map((member) => member.ref));
+    if (!current.delete(ref)) current.add(ref);
+    commitSelection(current);
   }
 
-  function setVisibleChecked(checked: boolean) {
+  function setVisibleChecked(checked: boolean | "invert") {
     // 批量操作只作用于当前筛选/搜索出来的成员。
     const targets = new Set(filtered.map((member) => member.ref));
     const current = new Set(explicit ? selectedSet : members.map((member) => member.ref));
     for (const ref of targets) {
-      if (checked) current.add(ref);
+      if (checked === "invert" ? !current.has(ref) : checked) current.add(ref);
       else current.delete(ref);
     }
-    commitSelection([...current]);
-  }
-
-  function invert() {
-    commitSelection(members.filter((member) => !isChecked(member.ref)).map((member) => member.ref));
+    commitSelection(current);
   }
 
   async function editMember(member: NodePoolCandidate) {
+    const id = ++editId.current;
+    setDetail(null);
     if (slot.memberDrafts?.[member.ref]) {
       workspace.openMemberEditor(slot.slotId, member.ref, member.name);
       return;
@@ -160,11 +180,12 @@ export function GroupMembers({
     setError("");
     try {
       const response = await apiGet<NodeReadResponse>(`/nodes/read?${new URLSearchParams({ ref: member.ref, role: slot.role })}`);
+      if (id !== editId.current) return;
       workspace.openMemberEditor(slot.slotId, member.ref, member.name, response);
     } catch (requestError) {
-      setError(errorMessage(requestError));
+      if (id === editId.current) setError(errorMessage(requestError));
     } finally {
-      setOpening("");
+      if (id === editId.current) setOpening("");
     }
   }
 
@@ -190,6 +211,7 @@ export function GroupMembers({
         <label className="search-input">
           <Search size={14} />
           <input aria-label="搜索节点组成员" onChange={(event) => setQuery(event.target.value)} placeholder="搜索成员" value={query} />
+          {query ? <button aria-label="清空成员搜索" className="btn-ghost icon-button" onClick={() => setQuery("")} type="button"><X size={14} /></button> : null}
         </label>
         <button aria-label="重新读取成员" className="icon-button btn-ghost" disabled={busy} onClick={() => void load(true)} title="重新读取成员" type="button">
           <RefreshCw className={busy ? "spin" : ""} size={14} />
@@ -209,24 +231,16 @@ export function GroupMembers({
         </span>
       </div>
       <div className="group-members-actions">
-        <button className="btn-sm btn-ghost" disabled={!members.length} onClick={() => setVisibleChecked(true)} type="button"><CheckSquare size={13} /> {needle || filter !== "all" ? "勾选筛出的" : "全选"}</button>
-        <button className="btn-sm btn-ghost" disabled={!members.length} onClick={() => setVisibleChecked(false)} type="button"><Square size={13} /> {needle || filter !== "all" ? "取消筛出的" : "全不选"}</button>
-        <button className="btn-sm btn-ghost" disabled={!members.length} onClick={invert} type="button">反选</button>
+        <button className="btn-sm btn-ghost" disabled={!filtered.length} onClick={() => setVisibleChecked(true)} type="button"><CheckSquare size={13} /> {needle || filter !== "all" ? `勾选筛出的 ${filtered.length} 个` : "全选"}</button>
+        <button className="btn-sm btn-ghost" disabled={!filtered.length} onClick={() => setVisibleChecked(false)} type="button"><Square size={13} /> {needle || filter !== "all" ? "取消筛出的" : "全不选"}</button>
+        <button className="btn-sm btn-ghost" disabled={!filtered.length} onClick={() => setVisibleChecked("invert")} type="button">{needle || filter !== "all" ? "反选筛出的" : "反选"}</button>
         {explicit ? <button className="btn-sm btn-ghost" onClick={() => workspace.setGroupSelection(slot.slotId, null)} title="清除勾选记录，整组都参与" type="button"><Undo2 size={13} /> 恢复整组</button> : null}
       </div>
       {explicit && selectedCount === 0 && loaded ? <div className="inline-warning">一个成员都没勾选，出图前至少勾选一个。</div> : null}
       {error ? <div className="alert error-alert" role="alert">{error}</div> : null}
 
-      <div
-        className="group-members-scroll"
-        onScroll={(event) => {
-          const element = event.currentTarget;
-          if (visible < filtered.length && element.scrollTop + element.clientHeight >= element.scrollHeight - 120) {
-            setVisible((current) => current + PAGE);
-          }
-        }}
-      >
-        {shown.map((member) => {
+      <div className="group-members-scroll">
+        {shown.map((member, index) => {
           const checked = isChecked(member.ref);
           const order = orderByRef.get(member.ref);
           const isNext = sequential && order === cursor;
@@ -238,8 +252,11 @@ export function GroupMembers({
               <label className="group-member-check">
                 <input aria-label={`勾选 ${member.name}`} checked={checked} onChange={() => toggle(member.ref)} type="checkbox" />
               </label>
-              <NodePreviewImage className="group-member-thumb" name={member.name} nodeRef={member.ref} size={variant === "grid" ? 240 : 96} />
-              <div className="group-member-body">
+              <button aria-label={`查看成员详情 ${member.name}`} className="group-member-open" onClick={() => setDetail({ group: filtered, index })} title="查看详情与出图历史" type="button">
+                <NodeArtwork className="group-member-thumb" label={member.name} lookup={lookup} node={catalog?.nodes.get(member.ref) ?? member} size={variant === "grid" ? 320 : 96} />
+                {variant === "grid" ? <span className="group-member-peek"><History size={13} /> 详情</span> : null}
+              </button>
+              <button className="group-member-body" onClick={() => setDetail({ group: filtered, index })} type="button">
                 <span className="group-member-name">
                   {member.name}
                   {edited ? <span aria-label="已修改" className="dirty-dot" title="有临时修改，抽到它时用修改后的节点" /> : null}
@@ -249,12 +266,12 @@ export function GroupMembers({
                   {isNext ? <span className="chip accent">下一个</span> : null}
                   {member.relative && member.relative !== member.name ? <span className="path">{member.relative}</span> : null}
                 </span>
-              </div>
+              </button>
               <div className="group-member-actions">
                 {sequential && checked && !isNext && order !== undefined ? (
                   <button aria-label={`从 ${member.name} 开始`} className="icon-button btn-ghost" onClick={() => workspace.setPoolCursor(slot.slotId, order)} title="从这里开始按顺序跑" type="button"><Play size={13} /></button>
                 ) : null}
-                {onOpenHistory ? (
+                {variant === "list" && onOpenHistory ? (
                   <button
                     aria-label={`查看成员 ${member.name} 出图历史`}
                     className="icon-button btn-ghost"
@@ -275,8 +292,18 @@ export function GroupMembers({
         })}
         {busy && !members.length ? <div className="group-members-empty">正在读取成员…</div> : null}
         {!busy && loaded && !filtered.length ? <div className="group-members-empty">{members.length ? "没有符合条件的成员。" : "节点组里没有节点。"}</div> : null}
-        {visible < filtered.length ? <div className="group-members-more">还有 {filtered.length - visible} 个，继续滚动加载</div> : null}
+        {visible < filtered.length ? <NodeGridMore count={filtered.length - visible} onMore={() => setVisible((n) => n + PAGE)} /> : null}
       </div>
+      {detail && detailNode ? (
+        <NodeDetailsDialog groupSource={spec.source}
+          count={detail.group.length} key={detailNode.ref} lookup={lookup}
+          node={catalog?.nodes.get(detailNode.ref) ?? detailNode} onClose={() => setDetail(null)}
+          onOpenHistory={onOpenHistory} onStep={(delta) => setDetail({ ...detail, index: detail.index + delta })}
+          position={detail.index} role={slot.role}>
+          <label className="toggle-row"><input checked={isChecked(detailNode.ref)} onChange={() => toggle(detailNode.ref)} type="checkbox" />参与抽取</label>
+          <button className="btn-sm" onClick={() => void editMember(detailNode)} type="button"><Pencil size={13} /> 编辑成员</button>
+        </NodeDetailsDialog>
+      ) : null}
     </section>
   );
 }

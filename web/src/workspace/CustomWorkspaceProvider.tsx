@@ -58,7 +58,7 @@ type CustomWorkspaceContextValue = {
   selectNode(slotId: string, ref: string, node: NodeDocument, editor?: NodeEditorDocument | null): void;
   applySavedNode(slotId: string, response: NodeReadResponse): void;
   createBlank(slotId: string): void;
-  createRandom(slotId: string): void;
+  createRandom(slotId: string, source?: NodePoolSpec["source"]): void;
   updateRandomSpec(slotId: string, spec: NodePoolSpec): void;
   updateDraft(slotId: string, node: NodeDocument): void;
   restoreSlot(slotId: string): void;
@@ -462,16 +462,22 @@ export function CustomWorkspaceProvider({ children }: { children: ReactNode }) {
       sourceEditor: null,
       draftEditorValues: null,
     }))),
-    createRandom: (slotId) => setState((current) => {
+    createRandom: (slotId, source) => setState((current) => {
       const next = mapSlot(current, slotId, (slot) => {
         const defaultSpec = createDefaultNodePoolSpec(slot.role);
-        const randomSpec = slot.randomSpec?.source?.value?.trim()
-          ? structuredClone(slot.randomSpec)
-          : defaultSpec;
+        const currentSpec = slot.randomSpec;
+        const sameSource = currentSpec && source
+          && currentSpec.source.type === source.type && currentSpec.source.value === source.value
+          && currentSpec.source.recursive === source.recursive;
+        if (sameSource) return slot;
+        const randomSpec = source
+          ? { ...defaultSpec, source, drawMode: currentSpec?.drawMode ?? defaultSpec.drawMode }
+          : currentSpec?.source.value.trim() ? structuredClone(currentSpec) : defaultSpec;
         return {
           ...slot,
           sourceKind: "random",
           randomSpec,
+          poolCursor: source ? 0 : slot.poolCursor,
           sourceRef: null,
           sourceNode: null,
           draftNode: null,

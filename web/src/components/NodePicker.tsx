@@ -1,8 +1,9 @@
-import { X } from "lucide-react";
+import { LayoutGrid, X } from "lucide-react";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 
 import { apiGet, errorMessage } from "../api/client";
 import type { NodeListResponse, NodeSummary } from "../api/types";
+import { useNodeCovers } from "../nodes/catalog";
 import {
   filterNodePickerHistory,
   loadNodePickerHistory,
@@ -19,13 +20,14 @@ type NodePickerProps = {
   displayValue?: string;
   placeholder: string;
   onSelect: (node: NodeSummary) => void;
+  onBrowse?: () => void;
   onClear: () => void;
 };
 
 const PAGE_SIZE = 20;
 const DEDUPE_ROLES = new Set(["character", "action", "background", "clothing"]);
 
-export function NodePicker({ label, role, value, displayValue, placeholder, onSelect, onClear }: NodePickerProps) {
+export function NodePicker({ label, role, value, displayValue, placeholder, onSelect, onClear, onBrowse }: NodePickerProps) {
   const pickerId = useId().replace(/:/g, "");
   const resultsId = `${role}-node-results-${pickerId}`;
   const rootRef = useRef<HTMLDivElement>(null);
@@ -36,6 +38,7 @@ export function NodePicker({ label, role, value, displayValue, placeholder, onSe
   const [nodes, setNodes] = useState<NodeSummary[]>([]);
   const [historyNodes, setHistoryNodes] = useState<NodeSummary[]>([]);
   const [open, setOpen] = useState(false);
+  const [highlight, setHighlight] = useState(-1);
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [hasMore, setHasMore] = useState(false);
@@ -49,6 +52,7 @@ export function NodePicker({ label, role, value, displayValue, placeholder, onSe
   useEffect(() => {
     if (!open) return;
     setHistoryNodes(loadNodePickerHistory(role));
+    setHighlight(-1);
     const query = text === value ? "" : text.trim();
     requestId.current += 1;
     activeQueryRef.current = query;
@@ -79,10 +83,11 @@ export function NodePicker({ label, role, value, displayValue, placeholder, onSe
       document.removeEventListener("pointerdown", handlePointerDown);
       document.removeEventListener("keydown", handleKeyDown);
     };
-  }, [open]);
+  }, [open, displayValue, value]);
 
   function closeResults() {
     requestId.current += 1;
+    setText(displayValue ?? value);
     setOpen(false);
     setLoading(false);
     setLoadingMore(false);
@@ -186,12 +191,19 @@ export function NodePicker({ label, role, value, displayValue, placeholder, onSe
     () => mergeHistoryAndResults(matchingHistory, nodes),
     [matchingHistory, nodes],
   );
+  const lookup = useNodeCovers(role === "background" ? undefined : role, 0, !!onBrowse && open && displayNodes.length > 0, displayNodes);
+
+  useEffect(() => {
+    if (highlight < 0) return;
+    resultsRef.current?.querySelectorAll('[role="option"]')[highlight]?.scrollIntoView?.({ block: "nearest" });
+  }, [highlight]);
 
   return (
     <div className="field node-picker" ref={rootRef}>
       <span>{label}</span>
-      <div className="node-picker-row">
+      <div className={onBrowse ? "node-picker-row with-browser" : "node-picker-row"}>
         <input
+          aria-activedescendant={open && highlight >= 0 ? `${resultsId}-${highlight}` : undefined}
           aria-controls={resultsId}
           aria-expanded={open}
           aria-label={label}
@@ -202,10 +214,28 @@ export function NodePicker({ label, role, value, displayValue, placeholder, onSe
             setOpen(true);
           }}
           onFocus={() => setOpen(true)}
+          onClick={() => setOpen(true)}
+          onKeyDown={(event) => {
+            if (event.nativeEvent.isComposing) return;
+            if (event.key === "Tab") closeResults();
+            if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+              event.preventDefault();
+              setOpen(true);
+              if (displayNodes.length) setHighlight((index) => event.key === "ArrowDown"
+                ? (index + 1) % displayNodes.length : (index <= 0 ? displayNodes.length : index) - 1);
+            }
+            if (event.key === "Enter" && open && displayNodes[highlight] && !loading && !error) {
+              event.preventDefault();
+              selectNode(displayNodes[highlight]);
+            }
+          }}
           placeholder={placeholder}
           role="combobox"
           value={text}
         />
+        {onBrowse ? (
+          <button aria-label={`浏览${label}节点`} className="node-picker-browse" onClick={() => { closeResults(); onBrowse(); }} title="按目录和封面挑选" type="button"><LayoutGrid size={15} />浏览</button>
+        ) : null}
         <button
           aria-label={`Clear ${label} node`}
           className="icon-button"
@@ -226,18 +256,24 @@ export function NodePicker({ label, role, value, displayValue, placeholder, onSe
           {loading ? <div className="node-picker-message">正在搜索...</div> : null}
           {!loading && error ? <div className="node-picker-message field-error">{error}</div> : null}
           {!loading && !error && displayNodes.length === 0 ? <div className="node-picker-message">没有匹配节点</div> : null}
-          {!loading && !error ? displayNodes.map((node) => (
+          {!loading && !error ? displayNodes.map((node, index) => (
             <button
               aria-label={node.name}
+              aria-selected={highlight === index}
+              id={`${resultsId}-${index}`}
               key={node.ref}
+              onClick={(event) => { if (event.detail === 0) selectNode(node); }}
               onMouseDown={(event) => {
                 event.preventDefault();
                 selectNode(node);
               }}
               role="option"
+              tabIndex={-1}
+              title={node.relative ?? node.name}
               type="button"
             >
-              <NodePreviewImage className="node-picker-thumb" hasPreview={node.has_preview ?? false} name={node.name} nodeRef={node.ref} size={160} zoomable={false} />
+              <NodePreviewImage className="node-picker-thumb" hasPreview={node.has_preview ?? false} historyPath={onBrowse ? lookup(node) : undefined}
+                name={node.name} nodeRef={node.ref} size={160} zoomable={false} />
               <span className="node-picker-name">{node.name}</span>
               {recentRefs.has(node.ref) ? <small className="node-badge node-badge-recent">最近</small> : null}
               {node.backends?.includes("comfyui") ? <small className="node-badge">ComfyUI</small> : null}

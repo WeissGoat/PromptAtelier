@@ -1,13 +1,16 @@
-import { ChevronDown, FilePlus2, History, Layers, Pencil, Plus, RotateCcw, Trash2 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { ChevronDown, FilePlus2, FolderOpen, History, Layers, Pencil, Plus, RotateCcw, Trash2 } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import { apiGet, errorMessage } from "../api/client";
-import type { NodeReadResponse, NodeSummary } from "../api/types";
+import type { NodePoolCandidate, NodeReadResponse, NodeSummary } from "../api/types";
 import type { OpenHistoryForNode } from "../history/historyFilter";
+import { cachedCatalog, useNodeCovers, type Source } from "../nodes/catalog";
+import { recordNodePickerSelection } from "../nodes/pickerHistory";
 import { nodeSlotStatus } from "../nodes/temporaryNodes";
 import type { NodeDocument } from "../nodes/types";
 import type { NodeVariantSlot } from "../workspace/types";
 import { GroupMembers, memberEdited } from "./GroupMembers";
+import { NodeBrowser } from "./NodeBrowser";
 import { NodeGroupSummary } from "./NodeGroupSummary";
 import { NodePicker } from "./NodePicker";
 import { NodePreviewImage } from "./NodePreviewImage";
@@ -18,7 +21,7 @@ type NodeSlotProps = {
   placeholder: string;
   onSelect: (response: NodeReadResponse) => void;
   onCreateBlank: () => void;
-  onCreateRandom?: () => void;
+  onCreateRandom?: (source: Source) => void;
   onRestore: () => void;
   onClear: () => void;
   onEdit: (response?: NodeReadResponse) => void;
@@ -30,7 +33,7 @@ type NodeSlotProps = {
   onRemoveClothingCompare?: (clothingSlotId: string) => void;
   onSelectClothingSlot?: (slotId: string, response: NodeReadResponse) => void;
   onCreateBlankClothing?: (slotId: string) => void;
-  onCreateRandomClothing?: (slotId: string) => void;
+  onCreateRandomClothing?: (slotId: string, source: Source) => void;
   onRestoreClothing?: (slotId: string) => void;
   onClearClothing?: (slotId: string) => void;
   onEditClothing?: (slotId: string, response?: NodeReadResponse) => void;
@@ -100,7 +103,12 @@ export function NodeSlot({
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
   const [membersOpen, setMembersOpen] = useState(false);
+  const [browser, setBrowser] = useState<"single" | "group" | null>(null);
   const readRequestId = useRef(0);
+  const [missingPreview, setMissingPreview] = useState("");
+  const current = useMemo(() => slot.sourceRef ? [{ ref: slot.sourceRef, name: refBaseName(slot.sourceRef) }] : [], [slot.sourceRef]);
+  const selected = slot.sourceRef ? cachedCatalog(slot.role)?.nodes.get(slot.sourceRef) : undefined;
+  const lookup = useNodeCovers(slot.role, 0, selected?.has_preview === false || slot.sourceRef === missingPreview, current);
 
   useEffect(() => {
     readRequestId.current += 1;
@@ -112,14 +120,16 @@ export function NodeSlot({
     setLoading(false);
   }
 
-  async function handleSelect(node: NodeSummary) {
+  async function handleSelect(node: NodePoolCandidate) {
     if (requiresConfirmation(slot) && !window.confirm("当前临时修改将被替换，是否继续？")) return;
+    setBrowser(null);
     const requestId = ++readRequestId.current;
     setLoading(true);
     setError("");
     try {
       const response = await apiGet<NodeReadResponse>(`/nodes/read?${new URLSearchParams({ ref: node.ref, role: slot.role })}`);
       if (requestId !== readRequestId.current) return;
+      if (browser === "single") recordNodePickerSelection(slot.role, { ...node, relative: node.relative ?? undefined });
       onSelect(response);
     } catch (requestError) {
       if (requestId !== readRequestId.current) return;
@@ -198,7 +208,7 @@ export function NodeSlot({
               className={isGroup ? "active" : ""}
               onClick={() => {
                 if (isGroup) onEditRandom?.();
-                else runReplacingAction(onCreateRandom, "当前节点将被替换为节点组，是否继续？");
+                else setBrowser("group");
               }}
               title="节点组：一组节点随机或按顺序抽取"
               type="button"
@@ -212,6 +222,9 @@ export function NodeSlot({
           {!isGroup ? <span className={`node-status chip${status === "modified" ? " accent" : status === "temporary" ? " warning" : ""}`}>{statusLabel(slot)}</span> : null}
         </div>
         <div className="node-slot-actions">
+          {isGroup && onCreateRandom ? (
+            <button aria-label={`更换${label}节点组`} className="btn-sm btn-ghost" onClick={() => setBrowser("group")} type="button"><FolderOpen size={14} /> 换组</button>
+          ) : null}
           <button aria-label={`编辑${label}节点`} className="icon-button btn-ghost" disabled={(!slot.draftNode && !isGroup) || loading} onClick={() => void handleEdit()} title={isGroup ? "节点组设置" : "编辑节点"} type="button"><Pencil size={15} /></button>
           {!isGroup ? <button aria-label={`新建空白${label}节点`} className="icon-button btn-ghost" onClick={() => runReplacingAction(onCreateBlank, "当前临时修改将被替换，是否继续？")} title="新建空白临时节点" type="button"><FilePlus2 size={15} /></button> : null}
           {!isGroup ? <button aria-label={`还原${label}节点`} className="icon-button btn-ghost" disabled={!slot.sourceNode || status === "original"} onClick={() => runReplacingAction(onRestore, "当前临时修改将被还原，是否继续？")} title="还原原始节点" type="button"><RotateCcw size={15} /></button> : null}
@@ -220,6 +233,19 @@ export function NodeSlot({
           ) : null}
         </div>
       </div>
+      {browser === "group" && onCreateRandom ? (
+        <NodeBrowser current={slot.randomSpec?.source} mode="group" onChoose={(source) => {
+          runReplacingAction(() => {
+            setBrowser(null);
+            setError("");
+            onCreateRandom(source);
+          }, "当前临时修改将被替换为节点组，是否继续？");
+        }} onClose={() => setBrowser(null)} onOpenHistory={onOpenHistory} role={slot.role} />
+      ) : null}
+      {browser === "single" ? (
+        <NodeBrowser current={slot.sourceRef} mode="single" onChoose={(node) => void handleSelect(node)}
+          onClose={() => setBrowser(null)} onOpenHistory={onOpenHistory} role={slot.role} />
+      ) : null}
       {isGroup ? (
         <div className="slot-group">
           <NodeGroupSummary onOpen={onEditRandom} slot={slot} />
@@ -235,7 +261,10 @@ export function NodeSlot({
                 {membersOpen ? "收起成员" : "展开成员"}
                 {memberCount ? <span className="chip accent">{memberCount} 个改过</span> : null}
               </button>
-              {membersOpen ? <GroupMembers onOpenHistory={onOpenHistory} slot={slot} variant="list" /> : null}
+              {membersOpen ? (
+                <GroupMembers key={JSON.stringify([slot.randomSpec.source.type, slot.randomSpec.source.value])}
+                  onOpenHistory={onOpenHistory} slot={slot} variant="list" />
+              ) : null}
             </>
           ) : null}
         </div>
@@ -243,6 +272,7 @@ export function NodeSlot({
         <>
           <NodePicker
             label={label}
+            onBrowse={() => setBrowser("single")}
             onClear={() => runReplacingAction(onClear, "当前临时修改将被清除，是否继续？")}
             onSelect={(node) => void handleSelect(node)}
             placeholder={placeholder}
@@ -251,7 +281,8 @@ export function NodeSlot({
           />
           {slot.sourceRef ? (
             <div className="slot-node-card">
-              <NodePreviewImage className="node-slot-preview" name={displayName(slot) || slot.sourceRef} nodeRef={slot.sourceRef} size={240} />
+              <NodePreviewImage className="node-slot-preview" name={displayName(slot) || slot.sourceRef} nodeRef={slot.sourceRef}
+                hasPreview={selected?.has_preview} historyPath={lookup(selected ?? current[0])} onPreviewMissing={setMissingPreview} size={240} />
               <div className="slot-node-meta">
                 <span className="slot-node-name">{displayName(slot)}</span>
                 <span className="slot-node-path" title={slot.sourceRef}>{shortPath(slot.sourceRef)}</span>
@@ -306,7 +337,7 @@ export function NodeSlot({
                     }
                   }}
                   onCreateBlank={() => onCreateBlankClothing?.(clothingSlot.slotId)}
-                  onCreateRandom={onCreateRandomClothing ? () => onCreateRandomClothing(clothingSlot.slotId) : undefined}
+                  onCreateRandom={onCreateRandomClothing ? (source) => onCreateRandomClothing(clothingSlot.slotId, source) : undefined}
                   onEdit={(response) => onEditClothing?.(clothingSlot.slotId, response)}
                   onEditRandom={onEditRandomClothing ? () => onEditRandomClothing(clothingSlot.slotId) : undefined}
                   onOpenHistory={onOpenHistory}

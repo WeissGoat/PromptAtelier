@@ -142,6 +142,23 @@ describe("NodePicker", () => {
     expect(screen.queryByRole("listbox")).toBeNull();
   });
 
+  it("navigates search results with arrow keys and selects the exact reference with Enter", async () => {
+    vi.useFakeTimers();
+    const onSelect = renderPicker();
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(response([
+      { role: "action", name: "same", ref: "first" },
+      { role: "action", name: "same", ref: "second" },
+    ]));
+    const input = screen.getByRole("combobox", { name: "Action" });
+    fireEvent.focus(input);
+    await runSearchDebounce();
+    fireEvent.keyDown(input, { key: "ArrowUp" });
+    expect(input.getAttribute("aria-activedescendant")).toBe(screen.getAllByRole("option")[1].id);
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(onSelect).toHaveBeenCalledWith(expect.objectContaining({ ref: "second" }));
+    expect(screen.queryByRole("listbox")).toBeNull();
+  });
+
   it("closes on Escape and outside pointer down", async () => {
     vi.useFakeTimers();
     vi.spyOn(globalThis, "fetch").mockResolvedValue(response([]));

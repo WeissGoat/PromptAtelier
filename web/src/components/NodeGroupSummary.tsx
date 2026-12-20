@@ -3,9 +3,11 @@ import { useEffect, useMemo, useState } from "react";
 
 import { errorMessage } from "../api/client";
 import type { NodePoolCandidate } from "../api/types";
+import { sourceLabel, sourceNames, useNodeCovers } from "../nodes/catalog";
 import { scanNodePool } from "../randomNodes/api";
 import type { NodeVariantSlot } from "../workspace/types";
-import { NodePreviewImage } from "./NodePreviewImage";
+import { NodeArtwork } from "./NodeArtwork";
+import { WorkspaceGroupCover } from "./NodeGroupCover";
 
 const STRIP_SIZE = 6;
 
@@ -27,13 +29,13 @@ export function NodeGroupSummary({ slot, onOpen }: { slot: NodeVariantSlot; onOp
   const [unselected, setUnselected] = useState(0);
   const [error, setError] = useState("");
   const noneSelected = Boolean(spec?.selection && spec.selection.refs.length === 0);
+  const lookup = useNodeCovers(slot.role, 0, members.length > 0, members);
 
   useEffect(() => {
-    if (!spec?.source.value.trim() || noneSelected) {
-      setMembers([]);
-      setTotal(null);
-      return;
-    }
+    setError("");
+    setMembers([]);
+    setTotal(null);
+    if (!spec?.source.value.trim() || noneSelected) return;
     let active = true;
     const timer = window.setTimeout(() => {
       void scanNodePool({ role: slot.role, spec, offset: cursor, limit: STRIP_SIZE })
@@ -41,7 +43,7 @@ export function NodeGroupSummary({ slot, onOpen }: { slot: NodeVariantSlot; onOp
           if (!active) return;
           setMembers(response.items);
           setTotal(response.total);
-          setUnselected(response.stats.unselected ?? 0);
+          setUnselected(response.stats?.unselected ?? 0);
           setError("");
         })
         .catch((requestError) => {
@@ -69,24 +71,24 @@ export function NodeGroupSummary({ slot, onOpen }: { slot: NodeVariantSlot; onOp
 
   return (
     <button aria-label={`编辑节点组：${source?.value ?? "未配置"}`} className="node-group-summary" onClick={onOpen} type="button">
+      {source?.value ? <WorkspaceGroupCover role={slot.role} items={total !== null || noneSelected ? members : undefined} source={source} /> : null}
       <span className="node-group-title">
         <Layers size={15} />
         <strong>节点组 · {nodeGroupModeLabel(slot)}</strong>
-        {source?.value ? <small title={source.value}>{source.type} · {source.value}</small> : null}
+        {source?.value ? <small title={source.value}>{sourceNames[source.type]} · {sourceLabel(source)}</small> : null}
       </span>
       <span className="node-group-detail">{detail}</span>
       {error ? <span className="field-error">{error}</span> : null}
-      {members.length ? (
+      {members.length && (sequential || members.some((member) => member.has_preview || lookup(member))) ? (
         <span className="node-group-strip">
           {members.map((member, index) => (
-            <NodePreviewImage
+            <NodeArtwork
               className={sequential && index === 0 ? "node-group-thumb next" : "node-group-thumb"}
-              hasPreview={member.has_preview}
               key={member.ref}
-              name={member.name}
-              nodeRef={member.ref}
+              label={member.name}
+              lookup={lookup}
+              node={member}
               size={160}
-              zoomable={false}
             />
           ))}
           {total !== null && total > cursor + members.length ? <small>+{total - cursor - members.length}</small> : null}

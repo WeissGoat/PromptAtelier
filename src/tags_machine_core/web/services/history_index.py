@@ -143,6 +143,8 @@ class HistoryIndex:
         with self._lock:
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute("PRAGMA synchronous=NORMAL")
+            # 历史封面会读取同一角色的许多索引页。映射只读页，避免反复随机读盘。
+            self._conn.execute("PRAGMA mmap_size=67108864")
             self._init_schema()
 
     def close(self) -> None:
@@ -413,27 +415,20 @@ class HistoryIndex:
         base_params: list[Any] = []
 
         for nf in node_filters or []:
-            sub_clauses: list[str] = ["n.path = i.path"]
-            sub_params: list[Any] = []
             role = nf.role.strip().lower()
             name = nf.name.strip().lower()
             ref_norm = normalize_node_ref(nf.ref)
-            if role:
-                sub_clauses.append("n.role = ?")
-                sub_params.append(role)
-            if ref_norm and name:
-                sub_clauses.append("(n.ref_norm = ? OR n.name_lower = ?)")
-                sub_params.extend([ref_norm, name])
-            elif ref_norm:
-                sub_clauses.append("n.ref_norm = ?")
-                sub_params.append(ref_norm)
-            elif name:
-                sub_clauses.append("n.name_lower = ?")
-                sub_params.append(name)
-            else:
-                continue
-            base_clauses.append(f"EXISTS (SELECT 1 FROM image_nodes n WHERE {' AND '.join(sub_clauses)})")
-            base_params.extend(sub_params)
+            # 按角色+路径、角色+名称各查一次索引。相关 EXISTS 加 OR 会为每张图重扫整个角色。
+            matches = []
+            for field, value in (("ref_norm", ref_norm), ("name_lower", name)):
+                if not value:
+                    continue
+                matches.append(f"SELECT path FROM image_nodes WHERE {'role = ? AND ' if role else ''}{field} = ?")
+                if role:
+                    base_params.append(role)
+                base_params.append(value)
+            if matches:
+                base_clauses.append(f"i.path IN ({' UNION ALL '.join(matches)})")
 
         for term in q.strip().lower().split():
             like = f"%{term}%"
@@ -516,6 +511,24 @@ class HistoryIndex:
             ],
             "images": images,
         }
+
+    def node_covers(self, role: str) -> list[dict[str, str]]:
+        """每个节点最近的一张图。旧记录没有 ref 时才按名称归组。"""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT ref, name, path FROM (
+                    SELECT n.ref, n.name, n.path, ROW_NUMBER() OVER (
+                        PARTITION BY n.ref_norm, CASE WHEN n.ref_norm IS NULL THEN n.name_lower END
+                        ORDER BY i.created_at DESC, n.path
+                    ) AS position
+                    FROM image_nodes n JOIN images i ON n.path = i.path
+                    WHERE n.role = ?
+                ) WHERE position = 1
+                """,
+                (role.strip().lower(),),
+            ).fetchall()
+        return [{"ref": row["ref"] or "", "name": row["name"], "path": row["path"]} for row in rows]
 
     def list_nodes(self, *, role: str = "", q: str = "", limit: int = 100) -> dict[str, Any]:
         clauses: list[str] = []

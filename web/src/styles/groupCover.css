@@ -1,0 +1,171 @@
+/* 节点组缩略图和书架共用同一张封面。 */
+.node-group-cover {
+  aspect-ratio: 4 / 5;
+  border-radius: 6px;
+  container-type: inline-size;
+  flex: none;
+  position: relative;
+}
+
+.node-cover-use .node-group-cover { border-radius: 0; }
+.node-cover-use .node-group-cover:has(.node-poster) ~ .node-cover-current {
+  bottom: auto;
+  top: 51px;
+}
+.node-poster, .node-poster > svg {
+  display: block;
+  height: 100%;
+  inset: 0;
+  position: absolute;
+  width: 100%;
+}
+
+.node-poster-caption {
+  background: linear-gradient(transparent, rgb(9 14 34 / 82%));
+  bottom: 0;
+  color: #fff;
+  padding: 26% 9% 10%;
+  position: absolute;
+  width: 100%;
+}
+
+.node-poster-name {
+  -webkit-box-orient: vertical;
+  display: -webkit-box;
+  font-size: clamp(14px, 11cqw, 20px);
+  font-weight: 650;
+  -webkit-line-clamp: 2;
+  line-height: 1.16;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  text-align: left;
+  text-shadow: 0 1px 4px #16153064;
+  text-transform: uppercase;
+  white-space: normal;
+}
+
+.node-poster-name.long { font-size: clamp(12px, 9.5cqw, 18px); -webkit-line-clamp: 3; }
+.node-art:has(.node-poster-member) { container-type: inline-size; }
+.node-poster-member > svg { filter: saturate(.68); }
+.group-members-grid .node-poster-member .node-poster-caption { padding-bottom: 34px; }
+
+@container (width < 100px) {
+  .node-poster-caption, .node-group-cover .node-art-history { display: none; }
+}
+
+.node-tree .node-group-cover {
+  border-radius: 4px;
+  margin-block: 4px;
+  width: 28px;
+}
+
+.node-tree .node-group-cover + .node-tree-name { font-size: 12px; }
+
+.group-source-heading {
+  align-items: center;
+  background: var(--surface);
+  border-radius: var(--radius);
+  display: flex;
+}
+
+.group-cover-trigger {
+  background: transparent;
+  border: 0;
+  flex: none;
+  overflow: hidden;
+  padding: 0;
+  position: relative;
+}
+
+.group-cover-trigger .node-group-cover { width: 38px; }
+.group-cover-trigger > svg {
+  background: rgb(15 20 32 / 75%);
+  border-radius: 5px 0 0;
+  bottom: 0;
+  box-sizing: content-box;
+  color: white;
+  padding: 4px;
+  position: absolute;
+  right: 0;
+}
+
+.group-cover-trigger:hover > svg { background: var(--accent); }
+.group-source-heading .group-cover-trigger { margin: 8px 0 8px 10px; }
+.group-source-heading .node-group-cover { width: 50px; }
+.group-source-heading .group-cover-trigger + .group-source-trigger {
+  align-self: stretch;
+  grid-template-columns: minmax(0, 1fr) auto;
+  min-width: 0;
+}
+
+.node-group-summary:has(> .node-group-cover) {
+  align-items: center;
+  display: grid;
+  gap: 4px 10px;
+  grid-template-columns: auto minmax(0, 1fr);
+}
+
+.node-group-summary > .node-group-cover { grid-row: 1 / 3; width: 54px; }
+.node-group-summary > .node-group-cover + .node-group-title { align-self: end; }
+.node-group-summary:has(> .node-group-cover) > .node-group-detail { align-self: start; }
+.node-group-summary:has(> .node-group-cover) > :is(.node-group-strip, .field-error) { grid-column: 1 / -1; }
+
+/* 封面设置 */
+.node-dialog.group-cover-dialog {
+  height: fit-content;
+  max-height: 90dvh;
+  width: min(540px, 94vw);
+}
+
+.group-cover-options {
+  align-items: center;
+  display: grid;
+  gap: 22px;
+  grid-template-columns: 36% minmax(0, 1fr);
+  overflow: auto;
+  padding: 22px;
+}
+
+.group-cover-options .node-group-cover { width: 100%; border-radius: 10px; }
+.group-cover-options h3 { margin: 0; overflow-wrap: anywhere; }
+.group-cover-options p {
+  color: var(--text-2);
+  font-size: var(--text-md);
+  line-height: 1.6;
+  margin: 8px 0 14px;
+}
+.group-cover-options button { margin: 0 6px 6px 0; }
+.group-cover-options small { color: var(--text-3); display: block; margin-top: 5px; }
+.group-cover-options .field-error { color: var(--danger, #c44c54); }
+
+/* 历史图和查看大图使用独立的按钮，设封面不会打开大图或切换节点。 */
+.group-history-pin {
+  background: rgb(14 19 32 / 76%);
+  border: 1px solid rgb(255 255 255 / 32%);
+  border-radius: 7px;
+  color: white;
+  height: 30px;
+  min-height: 0;
+  padding: 0;
+  position: absolute;
+  right: 7px;
+  top: 7px;
+  width: 30px;
+}
+
+.group-history-pin:is(:hover, [aria-pressed="true"]):not(:disabled) { background: var(--accent); color: white; }
+.group-cover-save[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent-text); }
+
+@media (hover: hover) {
+  .node-cover-card:not(:hover, :focus-within) .group-cover-edit,
+  .node-history-tile:not(:hover, :focus-within) .group-history-pin[aria-pressed="false"] {
+    opacity: 0;
+    pointer-events: none;
+  }
+}
+
+@media (max-width: 560px) {
+  .group-cover-options { gap: 12px; grid-template-columns: 31% minmax(0, 1fr); padding: 16px; }
+  .group-cover-options p { margin: 6px 0 10px; }
+  .node-folder-heading .group-cover-trigger .node-group-cover { width: 29px; }
+}

@@ -71,12 +71,23 @@ describe("NodeSlot", () => {
 
   it("reads and commits the exact selected ref", async () => {
     vi.useFakeTimers();
-    const fetchMock = vi.spyOn(globalThis, "fetch")
-      .mockResolvedValueOnce(response({ schema: "list", role: "character", nodes: [{ role: "character", name: "same", ref: "F:/nodes/second" }] }))
-      .mockResolvedValueOnce(response({ schema: "node", ref: "F:/nodes/second", node: { ...sourceNode, id: "second" }, form: {} }));
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+      const path = new URL(String(url), "http://localhost").pathname;
+      if (path.endsWith("/history/node-covers")) {
+        return response({ items: [{ ref: "F:/nodes/second", name: "same", path: "/runs/second.png" }] });
+      }
+      if (path.endsWith("/nodes")) {
+        return response({ schema: "list", role: "character", nodes: [{ role: "character", name: "same", ref: "F:/nodes/second", has_preview: false }] });
+      }
+      if (path.endsWith("/nodes/read")) {
+        return response({ schema: "node", ref: "F:/nodes/second", node: { ...sourceNode, id: "second" }, form: {} });
+      }
+      throw new Error("Unexpected request " + path);
+    });
     const props = renderSlot();
     fireEvent.focus(screen.getByRole("combobox", { name: "Character" }));
     await runSearchDebounce();
+    expect(screen.getByRole("img", { name: "same 历史出图" }).getAttribute("src")).toContain(encodeURIComponent("/runs/second.png"));
     await act(async () => {
       fireEvent.mouseDown(screen.getByRole("option", { name: "same" }));
       await Promise.resolve();
@@ -85,8 +96,10 @@ describe("NodeSlot", () => {
       ref: "F:/nodes/second",
       node: expect.objectContaining({ id: "second" }),
     }));
-    expect(String(fetchMock.mock.calls[1][0])).toContain(encodeURIComponent("F:/nodes/second"));
-    expect(String(fetchMock.mock.calls[1][0])).toContain("role=character");
+    const reads = fetchMock.mock.calls.map(([url]) => String(url)).filter((url) => url.includes("/nodes/read?"));
+    expect(reads).toHaveLength(1);
+    expect(reads[0]).toContain(encodeURIComponent("F:/nodes/second"));
+    expect(reads[0]).toContain("role=character");
   });
 
   it("reloads a cached source node before opening an editor when sourceEditor is missing", async () => {

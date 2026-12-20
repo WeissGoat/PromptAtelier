@@ -20,6 +20,6 @@ export function sampleNodePool(role: string, spec: NodePoolSpec, count: number):
   return apiPost("/node-pools/sample", { role, spec, count });
 }
 
-export function listAllPoolNodes(role: string, spec: NodePoolSpec): Promise<NodePoolListAllResponse> {
-  return apiPost("/node-pools/list-all", { role, spec });
+export function listAllPoolNodes(role: string, spec: NodePoolSpec, refresh = false): Promise<NodePoolListAllResponse> {
+  return apiPost("/node-pools/list-all", { role, spec, ...(refresh ? { refresh } : {}) });
 }

@@ -36,7 +36,7 @@ export function NodeRoleGroup({
         label={label}
         onClear={() => workspace.clearSlot(slot.slotId)}
         onCreateBlank={() => workspace.createBlank(slot.slotId)}
-        onCreateRandom={() => workspace.createRandom(slot.slotId)}
+        onCreateRandom={(source) => workspace.createRandom(slot.slotId, source)}
         onEdit={(response) => onEditSlot ? onEditSlot(slot.slotId, response) : workspace.openEditor(slot.slotId, response)}
         onEditRandom={() => workspace.openRandomEditor(slot.slotId)}
         onOpenHistory={onOpenHistory}
@@ -51,7 +51,7 @@ export function NodeRoleGroup({
         onRemoveClothingCompare={role === "character" ? (clothingSlotId) => workspace.removeClothingCompare(slot.slotId, clothingSlotId) : undefined}
         onSelectClothingSlot={role === "character" ? (clothingSlotId, response) => workspace.selectNode(clothingSlotId, response.ref, response.node, response.editor) : undefined}
         onCreateBlankClothing={role === "character" ? (clothingSlotId) => workspace.createBlank(clothingSlotId) : undefined}
-        onCreateRandomClothing={role === "character" ? (clothingSlotId) => workspace.createRandom(clothingSlotId) : undefined}
+        onCreateRandomClothing={role === "character" ? (clothingSlotId, source) => workspace.createRandom(clothingSlotId, source) : undefined}
         onRestoreClothing={role === "character" ? (clothingSlotId) => workspace.restoreSlot(clothingSlotId) : undefined}
         onClearClothing={role === "character" ? (clothingSlotId) => workspace.clearSlot(clothingSlotId) : undefined}
         onEditClothing={role === "character" ? (clothingSlotId, response) => onEditSlot ? onEditSlot(clothingSlotId, response) : workspace.openEditor(clothingSlotId, response) : undefined}

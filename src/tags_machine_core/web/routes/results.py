@@ -118,6 +118,11 @@ def search_history_images(
     )
 
 
+@router.get("/history/node-covers")
+def node_covers(role: str, request: Request) -> dict:
+    return {"role": role, "items": _history(request).node_covers(role)}
+
+
 @router.get("/history/nodes")
 def list_history_nodes(
     request: Request,

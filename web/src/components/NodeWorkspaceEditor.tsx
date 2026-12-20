@@ -137,7 +137,7 @@ export function NodeWorkspaceEditor({ onOpenHistory }: { onOpenHistory?: OpenHis
   }, [editor.editValues, editor.tab, target?.role, target?.sourceEditor, target?.sourceRef, targetKey]);
 
   if (slot?.sourceKind === "random" && editor.kind === "random" && !editor.memberRef) {
-    return <section className="panel node-workspace-panel inspector-group" ref={panelRef}><RandomNodeEditor slot={slot} /></section>;
+    return <section className="panel node-workspace-panel inspector-group" ref={panelRef}><RandomNodeEditor key={slot.slotId} onOpenHistory={onOpenHistory} slot={slot} /></section>;
   }
 
   if (!slot || !target || !editor.draftNode) return <IdleEditor />;
