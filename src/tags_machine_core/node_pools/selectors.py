@@ -110,13 +110,17 @@ def _discover_nodes(root: Path, source: NodePoolSource) -> list[str]:
         raise FileNotFoundError(f"Selector root not found: {root}")
     if root.is_file():
         return [str(root.parent)] if background.visible(root.parent) else []
-    candidates = [root]
-    candidates.extend(
-        path for path in (root.rglob("*") if source.recursive else root.iterdir()) if path.is_dir()
-    )
+    scan = background.ViewScan()
+    views = scan.candidates(root, source.recursive)
+    candidates = views
+    if candidates is None:
+        candidates = [root]
+        candidates.extend(
+            path for path in (root.rglob("*") if source.recursive else root.iterdir()) if path.is_dir()
+        )
     result: list[str] = []
     for candidate in sorted(candidates, key=_natural_sort_key):
-        if not background.visible(candidate):
+        if views is None and not background.visible(candidate):
             continue
         if _matches_any(candidate.name, source.exclude_names):
             continue
@@ -128,7 +132,11 @@ def _discover_nodes(root: Path, source: NodePoolSource) -> list[str]:
                 source.model_copy(update={"include_names": [], "exclude_names": []}),
             ))
             continue
-        if _has_node_file(candidate):
+        # Resolver checks each selected manifest target, including the canonical tags.txt.
+        if views is not None:
+            if scan.is_member(candidate):
+                result.append(str(candidate))
+        elif _has_node_file(candidate):
             result.append(str(candidate))
     return _dedupe(result)
 
@@ -136,10 +144,12 @@ def _discover_nodes(root: Path, source: NodePoolSource) -> list[str]:
 def _glob_nodes(pattern: str, base_dir: Path, source: NodePoolSource) -> list[str]:
     resolved = pattern if Path(pattern).is_absolute() else str(base_dir / pattern)
     result: list[str] = []
+    scan = background.ViewScan()
     for value in sorted(glob.glob(resolved, recursive=True), key=_natural_sort_key):
         path = Path(value)
         candidate = path.parent if path.is_file() else path
-        if background.visible(candidate) and _has_node_file(candidate):
+        found = scan.locate(candidate)
+        if (found and found[1] in found[2].items) or (not found and _has_node_file(candidate)):
             result.append(str(candidate))
     return _dedupe(result)
 

@@ -54,7 +54,8 @@ def switch(root: Path, revision: str, backup: Path, *, rollback: bool = False) -
         raise ValueError("Expected a pinned SHA and a new backup directory outside the repository")
     if Path(_git(root, "rev-parse", "--show-toplevel")).resolve() != root:
         raise ValueError("The background directory must be a Git worktree")
-    if subprocess.run(["git", "-C", str(root), "cat-file", "-e", revision + "^{commit}"]).returncode:
+    if subprocess.run(["git", "-C", str(root), "cat-file", "-e", revision + "^{commit}"],
+                      stderr=subprocess.DEVNULL).returncode:
         _git(root, "fetch", "--no-recurse-submodules", "origin", revision)
     old = _git(root, "rev-parse", "HEAD")
     if old == revision:

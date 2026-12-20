@@ -110,16 +110,26 @@ def _detach(dst: Path, expected: Path) -> None:
         dst.unlink()
 
 
+def _remove_empty(directory: Path) -> None:
+    try:
+        directory.rmdir()
+    except OSError:
+        pass  # A user file may coexist with the generated links.
+
+
 def _reconcile(root: Path, data: dict | None, *, verify: bool = False) -> int:
     """Preflight every change, then undo only our own changes on failure."""
     state = root / STATE
     old = parse(json.loads(state.read_bytes())).items if state.is_file() else {}
     wanted = parse(data).items if data else {}
     changes = []
+    checked = set()
     for name in sorted(old.keys() | wanted.keys()):
         dst = root / name
-        if dst.parent.resolve() != dst.parent:
-            raise ValueError(f"Redirected view folder: {dst.parent}")
+        if dst.parent not in checked:
+            if dst.parent.resolve() != dst.parent:
+                raise ValueError(f"Redirected view folder: {dst.parent}")
+            checked.add(dst.parent)
         before = _target(dst)
         after = root / wanted[name]["source"] if name in wanted else None
         if before == after:
@@ -136,7 +146,9 @@ def _reconcile(root: Path, data: dict | None, *, verify: bool = False) -> int:
                 _detach(dst, before)
                 undo.append((_link, before, dst))
             if after:
-                dst.parent.mkdir(exist_ok=True)
+                if not dst.parent.exists():
+                    dst.parent.mkdir()
+                    undo.append((_remove_empty, dst.parent))
                 _link(after, dst)
                 undo.append((_detach, dst, after))
                 if _target(dst) != after or not (dst / "tags.txt").is_file():
@@ -146,14 +158,11 @@ def _reconcile(root: Path, data: dict | None, *, verify: bool = False) -> int:
         else:
             state.unlink(missing_ok=True)
     except BaseException:
-        for operation, first, second in reversed(undo):
-            operation(first, second)
+        for operation, *args in reversed(undo):
+            operation(*args)
         raise
     for group in {p.split("/")[0] for p in old} - {p.split("/")[0] for p in wanted}:
-        try:
-            (root / group).rmdir()  # empty folders only
-        except OSError:
-            pass
+        _remove_empty(root / group)
     return len(changes)
 
 
@@ -189,14 +198,18 @@ def sync(root: Path, mode: str = "sync") -> dict:
         return _sync(root, mode)
 
 
+def next_source_id(root: Path) -> str:
+    index = 1 + max(int(p.name.split("__", 1)[0][3:]) for p in (root / "nodes").iterdir())
+    return f"bg_{index:04d}"
+
+
 def fork(root: Path, item: dict, text: str) -> None:
     """Caller holds the view lock and has verified the edit preview."""
     _sync(root, "validate")
     src = root / item["source"]
     if {p.name for p in src.iterdir()} != {"tags.txt"}:
         raise ValueError("Only tags.txt sources support single-entry edits")
-    index = 1 + max(int(p.name.split("__")[0][3:]) for p in src.parent.iterdir())
-    ref = f"bg_{index:04d}"
+    ref = next_source_id(root)
     target = src.with_name(ref + "__" + src.name.split("__", 1)[1])
     path = root / "collections" / (item["collection"] + ".yaml")
     original = path.read_bytes()
@@ -235,13 +248,30 @@ def export(root: Path, output: Path) -> dict:
 
 def main() -> None:
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("mode", choices=["generate", "sync", "validate", "export", "update", "rollback"])
+    cli.add_argument("mode", choices=["generate", "sync", "validate", "export", "update", "rollback",
+                                        "list", "add", "move", "remove"])
     cli.add_argument("root", type=Path)
     cli.add_argument("--output", type=Path)
     cli.add_argument("--revision")
+    cli.add_argument("--group", help="List the members of one collection folder")
+    cli.add_argument("--ref", help="Existing background ID, e.g. bg_0263")
+    cli.add_argument("--tags-file", type=Path, help="Import a new source from a local .txt file")
+    cli.add_argument("--entry", help="Current path relative to the library, e.g. group/name")
+    cli.add_argument("--dest", help="New group/name, creates the group if needed")
+    cli.add_argument("--apply", action="store_true", help="Apply add/move/remove. Default is preview only")
     args = cli.parse_args()
     root = args.root.resolve(strict=True)
-    if args.mode == "export":
+    if args.mode in ("list", "add", "move", "remove"):
+        from .background_collections import edit, inventory
+        try:
+            if args.mode == "list":
+                result = inventory(root, group=args.group, ref=args.ref)
+            else:
+                result = edit(root, args.mode, entry=args.entry, dest=args.dest, ref=args.ref,
+                              tags_file=args.tags_file, apply=args.apply)
+        except (ValueError, OSError) as exc:
+            cli.error(str(exc))
+    elif args.mode == "export":
         if not args.output:
             cli.error("export requires --output")
         result = export(root, args.output)

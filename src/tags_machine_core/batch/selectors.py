@@ -205,15 +205,17 @@ def _discover_nodes(root: Path, spec: SelectorSpec) -> list[str]:
     if root.is_file():
         return [str(root)] if background.visible(root.parent) else []
 
-    candidates = [root]
-    if spec.recursive:
-        candidates.extend(path for path in root.rglob("*") if path.is_dir())
-    else:
-        candidates.extend(path for path in root.iterdir() if path.is_dir())
+    scan = background.ViewScan()
+    views = scan.candidates(root, spec.recursive)
+    candidates = views
+    if candidates is None:
+        candidates = [root]
+        paths = root.rglob("*") if spec.recursive else root.iterdir()
+        candidates.extend(path for path in paths if path.is_dir())
 
     result: list[str] = []
     for candidate in sorted(candidates, key=_natural_sort_key):
-        if not background.visible(candidate):
+        if views is None and not background.visible(candidate):
             continue
         if _excluded(candidate, spec):
             continue
@@ -222,7 +224,11 @@ def _discover_nodes(root: Path, spec: SelectorSpec) -> list[str]:
         if candidate != root and spec.include:
             result.extend(_discover_nodes(candidate, _child_discovery_spec(spec)))
             continue
-        if _has_node_file(candidate, spec.node_files):
+        if views is not None:
+            if not scan.is_member(candidate):
+                continue
+            scan.entry(candidate)
+        if (views is not None and "tags.txt" in spec.node_files) or _has_node_file(candidate, spec.node_files):
             result.append(str(candidate))
 
     if spec.unique_backgrounds:
@@ -242,12 +248,16 @@ def _glob_nodes(pattern: str, base_dir: Path, spec: SelectorSpec) -> list[str]:
     resolved_pattern = pattern if Path(pattern).is_absolute() else str(base_dir / pattern)
     matches = sorted(glob.glob(resolved_pattern, recursive=True), key=_natural_sort_key)
     result: list[str] = []
+    scan = background.ViewScan()
     for value in matches:
         path = Path(value)
         candidate = path.parent if path.is_file() else path
-        found = background.locate(candidate)
-        if not found or found[1] in found[2].items:
-            result.append(str(candidate))
+        found = scan.locate(candidate)
+        if found:
+            if found[1] not in found[2].items:
+                continue
+            scan.entry(candidate)
+        result.append(str(candidate))
     result = background.unique_refs(result) if spec.unique_backgrounds else _dedupe(result)
     if spec.limit is not None:
         result = result[: spec.limit]

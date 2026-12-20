@@ -57,16 +57,15 @@ class NodePoolResolver:
                 collections=self.collections,
             ),
         )
+        views = background.ViewScan()
         stats = NodePoolStats(raw_total=len(refs))
         warnings: list[str] = []
         candidates: list[CandidateNode] = []
         facets: dict[str, set[str]] = {field: set() for field in CLASSIFY_FIELDS}
         for raw_ref in refs:
             try:
-                ref = self._resolve_ref(role, raw_ref)
+                ref = self._resolve_ref(role, raw_ref, views)
                 path = Path(ref)
-                if not path.is_dir():
-                    raise ValueError("node candidate is not a directory")
             except Exception as exc:
                 stats.invalid_node += 1
                 if len(warnings) < 50:
@@ -96,7 +95,7 @@ class NodePoolResolver:
                 name=path.name,
                 relative=self._relative(path, root=relative_root),
             ))
-        candidates = self._apply_selection(candidates, spec, stats)
+        candidates = self._apply_selection(candidates, spec, stats, views)
         if role == "background" and spec.unique_backgrounds:
             by_ref = {candidate.ref: candidate for candidate in candidates}
             candidates = [by_ref[ref] for ref in background.unique_refs(list(by_ref))]
@@ -163,18 +162,19 @@ class NodePoolResolver:
         candidates: list[CandidateNode],
         spec: NodePoolSpec,
         stats: NodePoolStats,
+        views: background.ViewScan,
     ) -> list[CandidateNode]:
         # 只在勾选的成员里随机或按序；保持组内原来的次序，顺序模式的位置按勾选后的列表算。
         refs = spec.selection.refs
         if not refs:
             return candidates
-        wanted = {_normalized_ref(ref) for ref in refs}
-        selected = [candidate for candidate in candidates if _normalized_ref(candidate.ref) in wanted]
+        wanted = {_normalized_ref(ref, views) for ref in refs}
+        selected = [candidate for candidate in candidates if _normalized_ref(candidate.ref, views) in wanted]
         stats.unselected = len(candidates) - len(selected)
-        stats.selection_missing = len(wanted - {_normalized_ref(candidate.ref) for candidate in selected})
+        stats.selection_missing = len(wanted - {_normalized_ref(candidate.ref, views) for candidate in selected})
         return selected
 
-    def _resolve_ref(self, role: str, raw_ref: str) -> str:
+    def _resolve_ref(self, role: str, raw_ref: str, views: background.ViewScan) -> str:
         path = Path(raw_ref)
         if not path.is_absolute():
             if role == "artist":
@@ -187,16 +187,17 @@ class NodePoolResolver:
         contained = contained_path(self.design_root, path)
         if contained is None:
             raise ValueError("node pool candidate must be inside design_root")
-        background.entry(contained)
+        if not views.entry(contained) and not contained.is_dir():
+            raise ValueError("node candidate is not a directory")
         return str(contained)
 
     def _relative(self, path: Path, *, root: Path | None = None) -> str | None:
         return relative_within(root or self.design_root, path)
 
 
-def _normalized_ref(ref: str) -> str:
+def _normalized_ref(ref: str, views: background.ViewScan) -> str:
     path = Path(ref)
-    return str(path.absolute()) if background.locate(path) else str(path.resolve())
+    return str(path.absolute()) if views.locate(path) else str(path.resolve())
 
 
 def _matches_classify(classify: dict[str, set[str]], spec: NodePoolSpec) -> bool:
