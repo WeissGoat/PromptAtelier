@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 from tags_machine_core import background
+from tags_machine_core.nodes.action_legacy import is_legacy_source
 
 import hashlib
 import json
@@ -243,7 +244,7 @@ def iter_node_dirs(root: Path) -> Iterator[tuple[Path, tuple]]:
         for item in items:
             try:
                 if item.is_dir():
-                    if background.visible(Path(item.path)):
+                    if not is_legacy_source(Path(item.path)) and background.visible(Path(item.path)):
                         subdirs.append(item.path)
                 elif item.name in _WATCHED_FILES:
                     stat = item.stat()

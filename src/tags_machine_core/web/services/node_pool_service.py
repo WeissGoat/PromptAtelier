@@ -17,6 +17,7 @@ from tags_machine_core.node_pools import (
     NodePoolSpec,
     ProjectCollectionLoader,
 )
+from tags_machine_core.nodes.action_legacy import is_legacy_source
 from tags_machine_core.nodes.role_paths import primary_role_root
 
 from .node_previews import IMAGE_SUFFIXES
@@ -48,6 +49,7 @@ class NodePoolService:
         self._lock = RLock()
         self._catalogs: dict[str, tuple[float, dict[str, Any]]] = {}
         self._background_catalog_version: str | None = None
+        self._action_preview_version: tuple[int, ...] | None = None
         self._catalog_locks = {role: Lock() for role in VALID_ROLES}
 
     def collections(self, role: str) -> list[dict[str, Any]]:
@@ -69,6 +71,13 @@ class NodePoolService:
                     self._catalogs.pop(role, None)
                     cached = None
                     self._background_catalog_version = version
+            elif role == "action":
+                root = primary_role_root(self.workspace.design_root, role)
+                preview_version = self.workspace.previews.legacy_version(root)
+                if preview_version != self._action_preview_version:
+                    self._catalogs.pop(role, None)
+                    cached = None
+                    self._action_preview_version = preview_version
             if not refresh and cached and time.monotonic() - cached[0] < self.cache_ttl_seconds:
                 return cached[1]
             result = self._read_catalog(role)
@@ -91,15 +100,17 @@ class NodePoolService:
                     children = []
                     for entry in entries:
                         if entry.is_dir():
-                            if entry.name != ".git" and background.visible(Path(entry.path)):
-                                children.append(Path(entry.path))
+                            child = Path(entry.path)
+                            if entry.name != ".git" and not is_legacy_source(child) and background.visible(child):
+                                children.append(child)
                         elif entry.is_file():
                             files.add(os.path.normcase(entry.name))
                 if files.intersection({"meta.yaml", "node.yaml", "tags.txt"}):
                     nodes.append({
                         "relative": current.relative_to(root).as_posix(),
                         "ref": str(current),
-                        "has_preview": any(os.path.splitext(name)[1].lower() in IMAGE_SUFFIXES for name in files),
+                        "has_preview": any(os.path.splitext(name)[1].lower() in IMAGE_SUFFIXES for name in files)
+                        or (role == "action" and self.workspace.previews.source_preview_for(current) is not None),
                     })
                 if children:
                     info = current.stat()

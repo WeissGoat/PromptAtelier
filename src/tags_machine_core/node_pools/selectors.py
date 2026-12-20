@@ -2,11 +2,12 @@ from __future__ import annotations
 
 from tags_machine_core import background
 
-import glob
 import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from tags_machine_core.nodes.action_legacy import discovery_dirs, discovery_glob
 
 from .models import NodePoolSource
 
@@ -115,9 +116,7 @@ def _discover_nodes(root: Path, source: NodePoolSource) -> list[str]:
     candidates = views
     if candidates is None:
         candidates = [root]
-        candidates.extend(
-            path for path in (root.rglob("*") if source.recursive else root.iterdir()) if path.is_dir()
-        )
+        candidates.extend(discovery_dirs(root, source.recursive))
     result: list[str] = []
     for candidate in sorted(candidates, key=_natural_sort_key):
         if views is None and not background.visible(candidate):
@@ -145,7 +144,7 @@ def _glob_nodes(pattern: str, base_dir: Path, source: NodePoolSource) -> list[st
     resolved = pattern if Path(pattern).is_absolute() else str(base_dir / pattern)
     result: list[str] = []
     scan = background.ViewScan()
-    for value in sorted(glob.glob(resolved, recursive=True), key=_natural_sort_key):
+    for value in sorted(discovery_glob(resolved), key=_natural_sort_key):
         path = Path(value)
         candidate = path.parent if path.is_file() else path
         found = scan.locate(candidate)

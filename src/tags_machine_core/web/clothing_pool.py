@@ -22,6 +22,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from tags_machine_core.nodes.action_legacy import is_legacy_source
 from tags_machine_core.web.category_view import (
     file_lock,
     load_design_root,
@@ -62,6 +63,7 @@ def _newest_source_mtime(root: Path) -> float:
             name
             for name in dirnames
             if not name.startswith(SKIP_DIR_PREFIXES) and not name.startswith(".")
+            and not is_legacy_source(Path(dirpath) / name)
         ]
         for name in filenames:
             if name not in SOURCE_NAMES:

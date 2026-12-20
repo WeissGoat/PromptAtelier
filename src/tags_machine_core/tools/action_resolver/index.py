@@ -7,6 +7,8 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
+from tags_machine_core.nodes.action_legacy import is_legacy_source
+
 
 PHASE_PREFIXES = ("00_start", "01_pre", "02_core", "03_cum", "04_post")
 
@@ -111,7 +113,7 @@ class ActionNodeIndex:
 
     def _load_categories(self) -> None:
         for root in sorted(self.action_root.iterdir(), key=lambda item: item.name):
-            if not root.is_dir() or root.resolve() == self.new_root:
+            if is_legacy_source(root) or not root.is_dir() or root.resolve() == self.new_root:
                 continue
             for child in sorted(root.iterdir(), key=lambda item: item.name):
                 if not child.is_dir():

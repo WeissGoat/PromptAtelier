@@ -12,6 +12,7 @@ from pathlib import Path
 import yaml
 
 from tags_machine_core.logging_config import get_logger
+from tags_machine_core.nodes.action_legacy import is_legacy_source
 from tags_machine_core.nodes.tags_text import negative_tags, split_tags_text
 
 from .catalog import CatalogStore
@@ -230,7 +231,7 @@ def _discover_node_dirs(source_root: Path) -> list[Path]:
                 for entry in entries:
                     if entry.name in _NODE_FILENAME_SET and entry.is_file():
                         has_node_file = True
-                    elif entry.is_dir():
+                    elif entry.is_dir() and not is_legacy_source(current / entry.name):
                         subdirs.append(current / entry.name)
         except OSError:
             continue
@@ -258,7 +259,7 @@ def _build_collections(
         try:
             with os.scandir(col_dir) as entries:
                 for entry in entries:
-                    if entry.is_dir():
+                    if entry.is_dir() and not is_legacy_source(col_dir / entry.name):
                         child_dirs.append(col_dir / entry.name)
         except OSError:
             continue

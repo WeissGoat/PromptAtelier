@@ -14,6 +14,7 @@ from tags_machine_core.nodes.models import NodeDocument
 from tags_machine_core.nodes.novelai_artist import NovelAIArtistRepository, is_legacy_artist_dir
 from tags_machine_core.nodes.path_guard import contained_path, relative_within
 from tags_machine_core.nodes.reader import NodeReader
+from tags_machine_core.nodes.action_legacy import is_legacy_source
 from tags_machine_core.nodes.role_paths import role_roots
 from tags_machine_core.web.node_editing import FileMutation, NodeSourceAdapterRegistry, create_default_registry
 from tags_machine_core.web.node_editing.text_utils import source_hash
@@ -44,10 +45,10 @@ class NodeWorkspace:
         self.reader = reader or NodeReader()
         self.artist_repository = NovelAIArtistRepository(self.design_root)
         self.adapter_registry = adapter_registry or create_default_registry(self.design_root, self.reader)
-        self.previews = NodePreviewIndex()
+        self.previews = NodePreviewIndex(role_roots(self.design_root, "action"))
 
     def preview_image(self, ref: str | Path) -> Path | None:
-        """节点目录里用作预览的那张图；规则见 node_previews。
+        """返回节点本地图，旧动作没有本地图时按清单回查原稿图。
 
         /nodes/read 返回的是解析链接后的物理路径（如 design 里的目录链接指到 G:\\ 盘），
         所以 design_root 之外的路径只要本身是节点目录也认；其他路径抛 ValueError。
@@ -397,7 +398,7 @@ class NodeWorkspace:
             for entry in items:
                 try:
                     if entry.is_dir():
-                        if background.visible(Path(entry.path)):
+                        if not is_legacy_source(Path(entry.path)) and background.visible(Path(entry.path)):
                             subdirs.append(Path(entry.path))
                         continue
                     name = entry.name

@@ -17,6 +17,7 @@ from typing import Any
 import yaml
 
 from tags_machine_core.nodes import NodeReader
+from tags_machine_core.nodes.action_legacy import is_legacy_source
 from tags_machine_core.nodes.models import NodeDocument
 from tags_machine_core.nodes.role_paths import primary_role_root
 
@@ -278,7 +279,7 @@ class ContractSources:
             except OSError:
                 entries = []
             for entry in entries:
-                if is_action_group_name(entry.name):
+                if is_action_group_name(entry.name) or is_legacy_source(entry):
                     continue
                 target = link_target(entry)
                 if target is not None:

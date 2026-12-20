@@ -3,7 +3,6 @@ from __future__ import annotations
 from tags_machine_core import background
 
 import csv
-import glob
 import json
 import random
 import re
@@ -12,6 +11,8 @@ from pathlib import Path
 from typing import Any, Mapping
 
 import yaml
+
+from tags_machine_core.nodes.action_legacy import discovery_dirs, discovery_glob
 
 from .models import PromptItem, SelectorSpec
 from .spec_reader import resolve_path
@@ -133,7 +134,7 @@ def matching_directories(root: Path, spec: SelectorSpec) -> list[Path]:
         raise FileNotFoundError(f"Selector root not found: {root}")
     if not root.is_dir():
         return []
-    candidates = sorted((path for path in root.iterdir() if path.is_dir()), key=_natural_sort_key)
+    candidates = sorted(discovery_dirs(root, recursive=False), key=_natural_sort_key)
     return [path for path in candidates if background.visible(path) and not _excluded(path, spec) and _included(path, spec)]
 
 
@@ -210,8 +211,7 @@ def _discover_nodes(root: Path, spec: SelectorSpec) -> list[str]:
     candidates = views
     if candidates is None:
         candidates = [root]
-        paths = root.rglob("*") if spec.recursive else root.iterdir()
-        candidates.extend(path for path in paths if path.is_dir())
+        candidates.extend(discovery_dirs(root, spec.recursive))
 
     result: list[str] = []
     for candidate in sorted(candidates, key=_natural_sort_key):
@@ -246,7 +246,7 @@ def _child_discovery_spec(spec: SelectorSpec) -> SelectorSpec:
 
 def _glob_nodes(pattern: str, base_dir: Path, spec: SelectorSpec) -> list[str]:
     resolved_pattern = pattern if Path(pattern).is_absolute() else str(base_dir / pattern)
-    matches = sorted(glob.glob(resolved_pattern, recursive=True), key=_natural_sort_key)
+    matches = sorted(discovery_glob(resolved_pattern), key=_natural_sort_key)
     result: list[str] = []
     scan = background.ViewScan()
     for value in matches:

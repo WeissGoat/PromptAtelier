@@ -7,6 +7,8 @@ from typing import Literal
 import yaml
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from tags_machine_core.nodes.action_legacy import is_legacy_source
+
 KNOWLEDGE_BASE_SCHEMA = "tags-machine-core.knowledge-base/v1"
 KB_CONFIG_ENV_VAR = "TAGS_MACHINE_KB_CONFIG"
 APP_CONFIG_ENV_VAR = "TAGS_MACHINE_CONFIG"
@@ -106,7 +108,9 @@ class KnowledgeBaseConfig(BaseModel):
                 candidates = [logical_action_root / source.path]
             else:
                 candidates = sorted(
-                    (path for path in logical_action_root.glob(source.pattern or "") if path.is_dir()),
+                    (path for path in logical_action_root.glob(source.pattern or "")
+                     if not (path.is_relative_to(logical_action_root / "legacy")
+                             and is_legacy_source(logical_action_root / "legacy")) and path.is_dir()),
                     key=lambda path: path.name.casefold(),
                 )
                 if not candidates:
