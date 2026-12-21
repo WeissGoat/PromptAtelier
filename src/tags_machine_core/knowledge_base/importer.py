@@ -16,6 +16,7 @@ from tags_machine_core.nodes.action_legacy import is_legacy_source
 from tags_machine_core.nodes.tags_text import negative_tags, split_tags_text
 
 from .catalog import CatalogStore
+from .legacy_identity import matches_legacy_id
 from .config import KnowledgeBaseConfig, ResolvedSourceRoot, _lexical_abspath
 from .models import (
     ActionCatalogItem,
@@ -204,7 +205,7 @@ def import_catalog(config: KnowledgeBaseConfig) -> KnowledgeBaseImportResult:
 
 def _source_tier(ref: str) -> int:
     group = ref.split("/", 1)[0]
-    return 0 if group == "new" else 1
+    return 0 if group == "new" else (2 if group.startswith("pn_legacy_") else 1)
 
 
 def _dedupe_roots(roots: list[ResolvedSourceRoot]) -> list[ResolvedSourceRoot]:
@@ -407,7 +408,8 @@ def _read_catalog_item(
                 )
             )
         classify_node_id = str(classify_raw.get("node_id") or "").strip()
-        if classify_node_id and classify_node_id not in {ref, node_dir.name}:
+        if (classify_node_id and classify_node_id not in {ref, node_dir.name}
+                and not matches_legacy_id(node_dir, classify_node_id)):
             warnings.append(
                 CatalogWarning(
                     ref=ref,

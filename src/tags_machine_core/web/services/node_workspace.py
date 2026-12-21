@@ -144,7 +144,15 @@ class NodeWorkspace:
 
     def read_node(self, ref: str | Path, *, role: str | None = None) -> dict[str, Any]:
         member = background.entry(Path(ref))
-        path = Path(os.path.abspath(ref)) if member else Path(ref).resolve()
+        logical = Path(os.path.abspath(ref))
+        # Keep the collection path for preview fallback and subsequent edits.
+        # The physical action directory is outside design_root.
+        legacy_view = (
+            logical.parent.name.startswith(("st_", "story", "pn_legacy_"))
+            and logical.parent.parent in role_roots(self.design_root, "action")
+            and (logical.parent.parent / "legacy_manifest.json").is_file()
+        )
+        path = logical if member or legacy_view else Path(ref).resolve()
         node = self._read_node_document(path, role=role)
         effective_role = role or node.kind
         try:

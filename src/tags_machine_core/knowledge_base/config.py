@@ -231,6 +231,11 @@ def _derive_from_app_config(base: Path) -> KnowledgeBaseConfig:
             "enabled": True,
         },
     ]
+    if (action_root / "legacy_category_view_manifest.json").is_file():
+        # Include labeled originals without an st_* entry. Keep the original
+        # collection reference when one source can also be reached via pn_legacy_*.
+        sources.append({"id": "legacy_categories", "pattern": "pn_legacy_*", "kind": "action", "enabled": True})
+        sources.append({"id": "legacy_stories", "pattern": "story*", "kind": "collection", "enabled": True})
     return KnowledgeBaseConfig.model_validate(
         {
             "schema": KNOWLEDGE_BASE_SCHEMA,

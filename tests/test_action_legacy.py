@@ -81,6 +81,34 @@ class ActionLegacyTest(TestCase):
                                  context=SelectorContext(base_dir=self.root, collections={}))
         return {Path(p) for p in result}
 
+    def test_registered_collection_and_category_links_keep_their_identity(self):
+        from tags_machine_core.knowledge_base.legacy_identity import matches_legacy_id
+
+        if not (self.root / "legacy").exists():
+            link(self.root / "legacy", self.source)
+        for folder in ("pn_legacy_human", "st_linked"):
+            directory = self.root / folder
+            directory.mkdir()
+            link(directory / "alias", self.other)
+        (self.root / "legacy_manifest.json").write_text(json.dumps({
+            "schema": "action-legacy/v1", "source": {"commit": "1" * 40},
+            "derived_from": {"second": "original-name"},
+            "groups": [{"name": "st_linked", "members": [{"name": "alias", "source": "second"}]}]
+        }), encoding="utf-8")
+        (self.root / "legacy_category_view_manifest.json").write_text(json.dumps({
+            "source_root": "legacy", "source_commit": "1" * 40,
+            "items": [{"dest": "pn_legacy_human/alias", "source": "legacy/second", "source_id": "second"}]
+        }), encoding="utf-8")
+        workspace = NodeWorkspace(design_root=self.root.parent)
+        for folder in ("pn_legacy_human", "st_linked"):
+            view = self.root / folder / "alias"
+            self.assertTrue(matches_legacy_id(view, "second"))
+            self.assertFalse(matches_legacy_id(view, "stale_id"))
+            result = workspace.read_node(view, role="action")
+            self.assertEqual(result["ref"], str(view))
+            self.assertEqual(workspace.preview_image(result["ref"]).resolve(), self.image.resolve())
+        self.assertFalse(matches_legacy_id(self.member, "second"))
+
     def test_implicit_scans_prune_before_traversal_and_keep_each_view(self):
         scan = os.scandir
         def guarded(path="."):

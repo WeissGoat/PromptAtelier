@@ -56,6 +56,14 @@ def _component(value: str) -> str:
 _PreviewSources = dict[tuple[str, str], tuple[str, ...]]
 
 
+def _category_stamp(root: Path) -> tuple[int, ...]:
+    try:
+        s = (root / "legacy_category_view_manifest.json").lstat()
+        return (s.st_ino, s.st_mtime_ns, s.st_size)
+    except OSError:
+        return ()
+
+
 def _source_map(path: Path) -> _PreviewSources:
     manifest = json.loads(path.read_bytes())
     if manifest["schema"] != "action-legacy/v1":
@@ -82,6 +90,22 @@ def _source_map(path: Path) -> _PreviewSources:
                     raise ValueError("Invalid preview parent")
                 candidates += (parent,)
             sources[key] = candidates
+    category_path = path.parent / "legacy_category_view_manifest.json"
+    if category_path.is_file() and stat.S_ISREG(category_path.lstat().st_mode):
+        categories = json.loads(category_path.read_bytes())
+        if (categories["source_root"] == "legacy" and
+                categories["source_commit"] == manifest["source"]["commit"]):
+            for item in categories["items"]:
+                album, name = item["dest"].split("/")
+                owner, source = item["source"].replace("\\", "/").split("/")
+                if not album.startswith("pn_legacy_") or owner != "legacy":
+                    raise ValueError("Invalid category view")
+                source = _component(source)
+                if source in origins:
+                    parent = _component(origins[source])
+                    if parent in origins or parent.casefold() == "_views":
+                        raise ValueError("Invalid preview parent")
+                    sources[(os.path.normcase(album), os.path.normcase(name))] = (source, parent)
     return sources
 
 
@@ -101,7 +125,7 @@ class NodePreviewIndex:
         except OSError:
             return None
         return (manifest.st_dev, manifest.st_ino, manifest.st_mtime_ns, manifest.st_size,
-                mount.st_dev, mount.st_ino, mount.st_mtime_ns)
+                mount.st_dev, mount.st_ino, mount.st_mtime_ns, *_category_stamp(root))
 
     def preview_for(self, node_dir: Path) -> Path | None:
         try:
@@ -112,14 +136,14 @@ class NodePreviewIndex:
 
     def source_preview_for(self, node_dir: Path) -> Path | None:
         root = node_dir.parent.parent
-        if root not in self._roots or not node_dir.parent.name.casefold().startswith(("st_", "story")):
+        if root not in self._roots or not node_dir.parent.name.casefold().startswith(("st_", "story", "pn_legacy_")):
             return None
         path = root / MANIFEST
         try:
             info = path.lstat()
             if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
                 return None
-            version = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
+            version = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size, *_category_stamp(root))
             with self._lock:
                 mapping = self._sources.get(root)
                 if mapping is None or mapping[0] != version:
