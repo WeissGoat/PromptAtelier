@@ -10,11 +10,12 @@ from typing import Any
 
 import yaml
 
+from tags_machine_core.nodes.character_views import entry as character_entry
 from tags_machine_core.nodes.models import NodeDocument
 from tags_machine_core.nodes.novelai_artist import NovelAIArtistRepository, is_legacy_artist_dir
 from tags_machine_core.nodes.path_guard import contained_path, relative_within
 from tags_machine_core.nodes.reader import NodeReader
-from tags_machine_core.nodes.action_legacy import is_legacy_source
+from tags_machine_core.nodes.action_legacy import is_internal_source
 from tags_machine_core.nodes.role_paths import role_roots
 from tags_machine_core.web.node_editing import FileMutation, NodeSourceAdapterRegistry, create_default_registry
 from tags_machine_core.web.node_editing.text_utils import source_hash
@@ -152,7 +153,7 @@ class NodeWorkspace:
             and logical.parent.parent in role_roots(self.design_root, "action")
             and (logical.parent.parent / "legacy_manifest.json").is_file()
         )
-        path = logical if member or legacy_view else Path(ref).resolve()
+        path = logical if member or legacy_view or character_entry(logical) else Path(ref).resolve()
         node = self._read_node_document(path, role=role)
         effective_role = role or node.kind
         try:
@@ -174,7 +175,8 @@ class NodeWorkspace:
 
     def read_runtime_node(self, ref: str | Path, *, role: str | None = None) -> NodeDocument:
         """读取生图链路使用的节点，不要求源文件具备 Web 编辑适配器。"""
-        path = background.public_path(Path(ref))
+        logical = Path(os.path.abspath(ref))
+        path = logical if character_entry(logical) else background.public_path(Path(ref))
         return self._read_node_document(path, role=role)
 
     def preview_editor(self, ref: str | Path, *, role: str, values: dict[str, Any]) -> dict[str, Any]:
@@ -318,6 +320,7 @@ class NodeWorkspace:
     def _source_dir(self, ref: str | Path) -> Path:
         node_dir = self.resolve_node_path(ref)
         background.entry(node_dir)
+        character_entry(node_dir)
         if not node_dir.is_dir() or not self._has_node_file(node_dir):
             raise ValueError(f"不是节点目录：{node_dir}")
         return node_dir
@@ -406,7 +409,7 @@ class NodeWorkspace:
             for entry in items:
                 try:
                     if entry.is_dir():
-                        if not is_legacy_source(Path(entry.path)) and background.visible(Path(entry.path)):
+                        if not is_internal_source(Path(entry.path)) and background.visible(Path(entry.path)):
                             subdirs.append(Path(entry.path))
                         continue
                     name = entry.name

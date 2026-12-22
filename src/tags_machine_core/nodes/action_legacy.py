@@ -7,6 +7,7 @@ import os
 from collections.abc import Iterator
 from pathlib import Path
 
+from .character_views import is_storage
 from .role_paths import role_dir_names
 
 ACTION_NAMES = frozenset(name.casefold() for name in role_dir_names("action"))
@@ -26,16 +27,20 @@ def is_legacy_source(path: Path) -> bool:
         return False
 
 
+def is_internal_source(path: Path) -> bool:
+    return is_legacy_source(path) or is_storage(path)
+
+
 def discovery_dirs(root: Path, recursive: bool) -> Iterator[Path]:
     """Explicit source roots are allowed. Prune only implicit children."""
     if not recursive:
         for child in root.iterdir():
-            if not is_legacy_source(child) and child.is_dir():
+            if not is_internal_source(child) and child.is_dir():
                 yield child
         return
     for parent, names, _ in os.walk(root):
         folder = Path(parent)
-        names[:] = [name for name in names if not is_legacy_source(folder / name)]
+        names[:] = [name for name in names if not is_internal_source(folder / name)]
         for name in names:
             yield folder / name
 
@@ -70,7 +75,7 @@ def discovery_glob(pattern: str) -> Iterator[str]:
                 yield from expand(folder, index + 1)
         for name in glob.iglob("*" if part == "**" else part, root_dir=folder):
             child = folder / name
-            if is_legacy_source(child):
+            if is_internal_source(child):
                 continue
             if part == "**" and child.is_dir():
                 yield from expand(child, index, ancestors)

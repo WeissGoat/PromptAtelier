@@ -6,6 +6,7 @@ from typing import Any
 import yaml
 
 from .action_profile import load_action_profile
+from .character_views import apply_entry
 from .models import LegacyNodeMeta, NodeDocument, NodePrompt
 from .tags_text import negative_tags, prompt_tags, split_tags_text
 
@@ -57,6 +58,8 @@ class NodeReader:
 
         node_dir = node_dir or path.parent
         data = self._normalize_yaml_data(data)
+        if data.get("kind") == "character":
+            apply_entry(data, node_dir)
         data.setdefault("id", node_dir.name)
         data.setdefault("path", node_dir)
         node = NodeDocument.model_validate(data)

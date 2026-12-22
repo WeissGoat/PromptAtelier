@@ -5,6 +5,7 @@ from typing import Any
 
 import yaml
 
+from tags_machine_core.nodes.character_views import entry as character_entry
 from tags_machine_core.nodes.models import NodeDocument
 from tags_machine_core.nodes.reader import NodeReader
 
@@ -69,17 +70,25 @@ class CharacterMetaYamlAdapter:
             raise ValueError(f"Expected YAML mapping: {path}")
         for key in RUNTIME_ONLY_KEYS:
             raw.pop(key, None)
+        # The visible id and field order belong to this entry, not to the shared profile.
+        alias = character_entry(node_dir)
+        tags = dict(values.get("tags") or {})
+        if alias:
+            if values.get("id") and values["id"] != alias["dest"].rsplit("/", 1)[-1]:
+                raise ValueError("请在角色集合定义中修改入口名称")
+            if alias.get("tag_order"):
+                tags = {key: tags[key] for key in dict.fromkeys([*raw.get("tags", {}), *tags]) if key in tags}
         raw.update(
             {
                 "schema": raw.get("schema") or "tags-machine.character/v1",
                 "kind": "character",
-                "id": str(values.get("id") or node_dir.name),
+                "id": raw["id"] if alias else str(values.get("id") or node_dir.name),
                 "name": values.get("name"),
                 "description": values.get("description"),
                 "negative_prompt": self._strings(values.get("negative")),
                 "identity_minimal": self._strings(values.get("identity_minimal")),
                 "relations": dict(values.get("relations") or {}),
-                "tags": dict(values.get("tags") or {}),
+                "tags": tags,
             }
         )
         positive = self._strings(values.get("positive"))

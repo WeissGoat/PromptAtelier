@@ -17,7 +17,7 @@ from tags_machine_core.node_pools import (
     NodePoolSpec,
     ProjectCollectionLoader,
 )
-from tags_machine_core.nodes.action_legacy import is_legacy_source
+from tags_machine_core.nodes.action_legacy import is_internal_source
 from tags_machine_core.nodes.role_paths import primary_role_root
 
 from .node_previews import IMAGE_SUFFIXES
@@ -101,7 +101,7 @@ class NodePoolService:
                     for entry in entries:
                         if entry.is_dir():
                             child = Path(entry.path)
-                            if entry.name != ".git" and not is_legacy_source(child) and background.visible(child):
+                            if entry.name != ".git" and not is_internal_source(child) and background.visible(child):
                                 children.append(child)
                         elif entry.is_file():
                             files.add(os.path.normcase(entry.name))
