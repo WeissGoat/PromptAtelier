@@ -3,12 +3,14 @@ import { useState } from "react";
 
 import type { PolicyRuleState, PromptBehaviorParams } from "../workspace/types";
 import { ArtistRefPicker } from "./ArtistRefPicker";
+import { NegativeSuppressionEditor } from "./NegativeSuppressionEditor";
 
 const POLICY_RULES = [
   "tag_normalize",
   "dedupe",
   "character_section_filter",
   "tag_conflict",
+  "negative_suppression",
   "character_count",
   "clothing_policy",
   "visibility_policy",
@@ -22,6 +24,7 @@ const ruleLabels: Record<string, string> = {
   dedupe: "Dedupe",
   character_section_filter: "Character Section Filter",
   tag_conflict: "Tag Conflict",
+  negative_suppression: "Negative Suppression",
   character_count: "Character Count",
   clothing_policy: "Clothing Policy",
   visibility_policy: "Visibility Policy",
@@ -31,6 +34,7 @@ const ruleLabels: Record<string, string> = {
 };
 
 const ruleOptions: Record<string, string[]> = {
+  negative_suppression: ["rules"],
   character_section_filter: ["blocked_sections"],
   clothing_policy: ["mode"],
   visibility_policy: ["mode"],
@@ -194,6 +198,12 @@ export function PromptBehaviorPanel({ value, characterSections, onChange, comfyu
                     {ruleId === "clothing_policy" || ruleId === "visibility_policy" ? <label className="field"><span>{ruleId === "clothing_policy" ? "Clothing mode" : "Visibility mode"}</span><select aria-label={ruleId === "clothing_policy" ? "Clothing mode" : "Visibility mode"} onChange={(event) => setRuleOption(ruleId, "mode", event.target.value)} value={String(options.mode ?? "enforce")}><option value="enforce">Enforce</option><option value="advisory">Advisory</option></select></label> : null}
                     {ruleId === "character_extension" ? <><label className="field"><span>Trigger mode</span><select aria-label="Trigger mode" onChange={(event) => setRuleOption(ruleId, "trigger_mode", event.target.value)} value={String(options.trigger_mode ?? "fixed")}><option value="fixed">Fixed</option><option value="fixed_plus_legacy">Fixed + legacy</option><option value="legacy">Legacy</option></select></label><label className="field"><span>Enabled slots</span><input aria-label="Enabled slots" onChange={(event) => setRuleOption(ruleId, "enabled_slots", event.target.value.split(",").map((item) => item.trim()).filter(Boolean))} value={Array.isArray(options.enabled_slots) ? options.enabled_slots.join(", ") : ""} placeholder="legwear, shoes, weapon" /></label><label className="toggle-row compact-toggle"><input aria-label="Include declaration materials" checked={Boolean(options.include_declaration_materials ?? true)} onChange={(event) => setRuleOption(ruleId, "include_declaration_materials", event.target.checked)} type="checkbox" /> Include declaration materials</label><label className="toggle-row compact-toggle"><input aria-label="Ignore disabled lines" checked={Boolean(options.ignore_disabled_lines ?? true)} onChange={(event) => setRuleOption(ruleId, "ignore_disabled_lines", event.target.checked)} type="checkbox" /> Ignore disabled lines</label></> : null}
                     {ruleId === "character_weight" ? <><label className="field"><span>Weight style</span><select aria-label="Weight style" onChange={(event) => setRuleOption(ruleId, "style", event.target.value)} value={String(options.style ?? "numeric")}><option value="numeric">Numeric</option><option value="braces">Braces</option></select></label><label className="field"><span>Weight level</span><input aria-label="Weight level" min={1} max={6} onChange={(event) => setRuleOption(ruleId, "level", Number(event.target.value))} type="number" value={String(options.level ?? 2)} /></label><label className="field"><span>Numeric weight</span><input aria-label="Numeric weight" min={0.1} max={10} onChange={(event) => setRuleOption(ruleId, "numeric_weight", Number(event.target.value))} step={0.1} type="number" value={String(options.numeric_weight ?? 2)} /></label><label className="field"><span>Existing weight</span><select aria-label="Existing weight" onChange={(event) => setRuleOption(ruleId, "existing_weight", event.target.value)} value={String(options.existing_weight ?? "replace")}><option value="replace">Replace</option><option value="keep">Keep</option><option value="increase">Increase</option></select></label><label className="field"><span>Missing identity</span><select aria-label="Missing identity" onChange={(event) => setRuleOption(ruleId, "missing_identity", event.target.value)} value={String(options.missing_identity ?? "ignore")}><option value="ignore">Ignore</option><option value="error">Error</option></select></label></> : null}
+                    {ruleId === "negative_suppression" ? (
+                      <NegativeSuppressionEditor
+                        rules={options.rules}
+                        onChange={(rules) => setRuleOption(ruleId, "rules", rules)}
+                      />
+                    ) : null}
                     {ruleId === "novelai_vibe" ? (
                       <>
                         <ArtistRefPicker

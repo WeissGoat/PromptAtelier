@@ -82,6 +82,25 @@ def _artist_node() -> NodeDocument:
 
 
 class MultiBackendRendererTest(unittest.TestCase):
+    def test_negative_suppression_before_sd_and_comfyui_binding(self):
+        bundle = ScriptComposer().compose_full_prompt(
+            prompt="(motion blur:1.2)", negative="1.2::motion_blur, blur, keep::"
+        )
+        policy = {"rules": {"negative_suppression": {"enabled": True, "options": {
+            "rules": [{"id": "action", "when_any": ["motion_blur"], "remove": ["blur"]}]
+        }}}}
+        service = GenerationService()
+        for backend, expected in (("sd", "1.2::keep::"), ("comfyui", "(keep:1.2)")):
+            with self.subTest(backend=backend):
+                request = service.build_render_request(
+                    bundle, backend=backend, artist=_artist_node(), prompt_policy=policy
+                )
+                self.assertEqual(request.negative_prompt, "1.2::keep::")
+                self.assertEqual(request.params["negative_prompt"], expected)
+                self.assertEqual(request.meta[f"{backend}_render_policy_trace"][0]["rule_id"], "action")
+                if backend == "comfyui":
+                    self.assertEqual(request.params["node_overrides"]["153.inputs.text"], expected)
+
     def test_negative_filter_runs_before_workflow_binding_and_weight_conversion(self):
         bundle = ScriptComposer().compose_full_prompt(
             prompt="Blue hair", negative="1.2::blue_hair, blur::"

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from unittest import TestCase
 
@@ -12,6 +14,16 @@ from tags_machine_core.web.services.node_workspace import NodeWorkspace
 
 
 class WebPromptBehaviorTest(TestCase):
+    @contextmanager
+    def _client(self) -> Iterator[tuple[TestClient, Path]]:
+        with tempfile.TemporaryDirectory() as tmp:
+            client, character = self._create_client(Path(tmp))
+            try:
+                yield client, character
+            finally:
+                client.close()
+                client.app.state.output_history.close()
+
     def _create_client(self, root: Path) -> tuple[TestClient, Path]:
         design = root / "design"
         character = design / "characters" / "homura"
@@ -89,9 +101,26 @@ class WebPromptBehaviorTest(TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         return response.json()
 
+    def test_preview_filters_only_rendered_negative_and_reports_rule(self):
+        with self._client() as (client, character):
+            body = self._preview(client, character, {
+                "extra_prompt": "{Motion Blur}",
+                "negative": "lowres, blurry, 1.5::blur, bad hands::",
+                "prompt_policy": {"rules": {"negative_suppression": {
+                    "enabled": True,
+                    "options": {"rules": [{
+                        "id": "action", "when_any": ["motion_blur"], "remove": ["blur", "blurry"],
+                    }]},
+                }}},
+            })
+            self.assertIn("blurry", body["prompt_bundle"]["prompt"]["negative"])
+            request = body["render_request"]
+            self.assertEqual(request["negative_prompt"], "lowres, 1.5::bad_hands::")
+            trace = request["meta"]["novelai_render_policy_trace"]
+            self.assertEqual([e["rule_id"] for e in trace], ["action", "action"])
+
     def test_compose_preview_passes_identity_minimal_sections_to_script_composer(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            client, character = self._create_client(Path(tmp))
+        with self._client() as (client, character):
 
             body = self._preview(
                 client,
@@ -107,8 +136,7 @@ class WebPromptBehaviorTest(TestCase):
             self.assertNotIn("magical_girl", body["prompt_bundle"]["prompt"]["positive"])
 
     def test_compose_preview_rejects_empty_identity_override(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            client, character = self._create_client(Path(tmp))
+        with self._client() as (client, character):
 
             response = client.post(
                 "/api/compose-preview",
@@ -128,8 +156,7 @@ class WebPromptBehaviorTest(TestCase):
             )
 
     def test_web_policy_override_inherits_project_legacy_compat(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            client, character = self._create_client(Path(tmp))
+        with self._client() as (client, character):
 
             body = self._preview(
                 client,
@@ -151,8 +178,7 @@ class WebPromptBehaviorTest(TestCase):
             )
 
     def test_web_policy_cannot_replace_project_template(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            client, character = self._create_client(Path(tmp))
+        with self._client() as (client, character):
 
             response = client.post(
                 "/api/compose-preview",
@@ -169,8 +195,7 @@ class WebPromptBehaviorTest(TestCase):
             self.assertIn("require", response.json()["error"]["message"])
 
     def test_character_prompts_auto_builds_v4_character_prompts(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            client, character = self._create_client(Path(tmp))
+        with self._client() as (client, character):
 
             body = self._preview(
                 client,
@@ -193,8 +218,7 @@ class WebPromptBehaviorTest(TestCase):
             self.assertGreaterEqual(request["meta"]["character_prompts"]["count"], 1)
 
     def test_character_prompts_off_keeps_character_tags_in_base_prompt(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            client, character = self._create_client(Path(tmp))
+        with self._client() as (client, character):
 
             body = self._preview(
                 client,

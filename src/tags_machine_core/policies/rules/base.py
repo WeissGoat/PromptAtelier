@@ -6,7 +6,7 @@ if TYPE_CHECKING:
     from tags_machine_core.policies.context import PromptRuleContext
 
 
-PolicyScope = Literal["prompt", "renderer"]
+PolicyScope = Literal["prompt", "renderer_prompt", "renderer"]
 
 RulePhase = Literal[
     "normalize_input",

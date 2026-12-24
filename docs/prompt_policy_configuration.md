@@ -496,3 +496,51 @@ prompt_policy:
 ```
 
 `selected_keys` 继续记录 action 请求的原始 section；最终结果记录在 `used_sections`、`suppressed_sections` 和 `blocked_sections` 中。AgentComposer 不经过该规则。
+
+## 14. 根据正向标签过滤负面词
+
+`negative_suppression` 在内置模板中默认关闭。已有的正负同名消除独立生效。
+
+本地配置加载[通用文字与分镜规则](../examples/prompt_policies/negative_suppression.yaml)，适用于所有画风。Web 使用 Inherit 即可。Script 和 Agent 契约生成均生效，完整提示词仍沿用原来的开关。画风文件保持原样。
+
+| 正向示例 | 画风自带的 `no text` | 全局负面 `multiple views` |
+| --- | --- | --- |
+| `portrait` 或 `comic` | 保留 | 补上 |
+| `speech bubble` 或 `sound effects` | 去掉 | 补上 |
+| `2koma` 或 `split screen` | 保留 | 去掉 |
+| `2panels, english text` | 去掉 | 去掉 |
+
+- `remove_artist_positive` 过滤 NovelAI 画风前缀、后缀、画风角色块和自动质量词。触发条件只看正文和角色提示词。画风自带的 `no text` 不会触发 `unless_any`，手写的 `no text` 会保留。
+- `remove` 过滤负面标签。`default_negative` 指定没有命中时补到全局负面的标签，必须包含在 `remove` 内。
+- `artist_ref` 可选，填写后按画风目录名或完整引用匹配。省略时无需绑定画风。
+
+下面的示例只处理画风正向的文字限制和已有的分镜负面词。
+
+```yaml
+prompt_policy:
+  rules:
+    negative_suppression:
+      enabled: true
+      options:
+        rules:
+          - id: text
+            when_any: [speech_bubble, sound_effects, english_text]
+            unless_any: [no_text, textless]
+            remove_artist_positive: [no_text]
+          - id: panels
+            when_any: [2koma, 4koma, 2panels, split_screen]
+            remove: [multiple_views]
+```
+
+- 每条规则需要唯一的 `id`、至少一种正向条件，以及至少一个非空的移除列表（`remove` 或 `remove_artist_positive`）。`when_any` 中命中任一项即可，`when_all` 需要全部命中。两者同时填写时都必须满足。`unless_any` 命中任一项就跳过该条规则的移除操作。
+- 列表中每项填写一个完整的无权重标签。匹配忽略提示词中的权重、大小写、空格、连字符与下划线的差异。`blur` 不会匹配 `motion_blur`。未展开的 `||a|b||` 保留原样。
+- NovelAI 的全局负面会参考全局和所有角色的正向标签。每个角色的负面只参考全局和该角色的正向标签。`legacy-final` 回放保留原文。ComfyUI 在权重转换和工作流绑定前过滤，SD 在写入参数前过滤。
+
+**配置入口**
+
+- Web 工作区的 Policy Rules 中，将 Negative Suppression 设为 Enabled，点击「添加过滤规则」。自定义列表会替换项目列表。删掉最后一条后沿用项目列表。Disabled 仅关闭条件过滤，Inherit 沿用项目设置。
+- 在项目配置中合并上面的 `prompt_policy.rules`，或从 `configs/local.yaml` 使用 `prompt_policy.require: ../examples/prompt_policies/negative_suppression.yaml` 加载[示例模板](../examples/prompt_policies/negative_suppression.yaml)。
+- Batch 可在 `defaults.prompt_policy` 中写同样的配置。模板相对路径以 Batch YAML 所在目录为准。默认模板只对 Script 生效。完整提示词需要设置 `prompt_policy.apply_to.full_prompt: true`，Agent 对应 `apply_to.agent`。
+- Python 分开调用 compose 和 render 时，将策略传给 `build_render_request(..., prompt_policy=..., policy_target=...)`。过滤只影响渲染请求，原始 `PromptBundle` 不变。
+
+实际移除的标签记录在 `RenderRequest.meta` 的 `novelai_render_policy_trace`、`comfyui_render_policy_trace` 或 `sd_render_policy_trace`。查看 `rule_id`、`token`、`scope` 和角色的 `character_index`（从 0 开始）。同名消除优先，多条规则命中同一标签时归因给第一条。

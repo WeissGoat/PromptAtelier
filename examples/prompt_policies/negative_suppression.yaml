@@ -1,0 +1,54 @@
+schema: tags-machine-core.prompt-policy-template/v1
+name: negative_suppression
+require: default
+apply_to:
+  agent: true
+rules:
+  negative_suppression:
+    enabled: true
+    options:
+      rules:
+        # 文字和多分镜独立判断。comic / manga 本身不能说明需要对白或多格。
+        - id: manga_text
+          when_any:
+            - text
+            - english_text
+            - japanese_text
+            - chinese_text
+            - korean_text
+            - speech_bubble
+            - speech_balloon
+            - thought_bubble
+            - dialogue
+            - sound_effects
+            - onomatopoeia
+          unless_any: [no_text, textless]
+          remove_artist_positive: [no_text]
+          remove: [no_text, text, speech_bubble, sound_effects]
+        - id: manga_panels
+          when_any:
+            - multiple_views
+            - split_screen
+            - horizontal_split_screen
+            - vertical_split_screen
+            - multiple_panels
+            - multi_panel
+            - multi_panel_comic
+            - comic_panels
+            - 2koma
+            - 3koma
+            - 4koma
+            - 2panels
+            - 3panels
+            - 4panels
+            - 2_panels
+            - 3_panels
+            - 4_panels
+            - two_panel
+            - two_panels
+            - three_panels
+            - four_panels
+            - before_and_after
+          unless_any: [single_panel, single_view]
+          default_negative: [multiple_views]
+          remove: [multiple_views, split_screen, multiple_panels, multi_panel, 2koma, 3koma, 4koma]

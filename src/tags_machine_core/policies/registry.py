@@ -26,7 +26,7 @@ class PromptPolicyRegistry:
         self.prompt_rules = list(rules or DEFAULT_RULES)
         if renderer_rules is None:
             try:
-                from tags_machine_core.policies.rendering.novelai import DEFAULT_RENDER_RULES
+                from tags_machine_core.policies.rendering import DEFAULT_RENDER_RULES
             except ImportError:
                 DEFAULT_RENDER_RULES = []
             renderer_rules = DEFAULT_RENDER_RULES

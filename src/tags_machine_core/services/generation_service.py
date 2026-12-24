@@ -330,8 +330,8 @@ class GenerationService:
             height,
             bundle.meta.composer_type,
         )
+        policy = self.policy_provider.resolve(prompt_policy)
         if backend == "novelai":
-            policy = self.policy_provider.resolve(prompt_policy)
             return self.novelai_adapter.build_request(
                 bundle,
                 seed=seed,
@@ -352,6 +352,8 @@ class GenerationService:
         if backend == "comfyui":
             return self.comfyui_adapter.build_request(
                 bundle,
+                prompt_policy=policy,
+                policy_target=policy_target,
                 seed=seed,
                 width=width,
                 height=height,
@@ -363,6 +365,8 @@ class GenerationService:
         if backend == "sd":
             return self.sd_adapter.build_request(
                 bundle,
+                prompt_policy=policy,
+                policy_target=policy_target,
                 seed=seed,
                 width=width,
                 height=height,

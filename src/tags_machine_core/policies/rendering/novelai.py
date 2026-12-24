@@ -290,7 +290,7 @@ class NovelAIRenderPolicyPipeline:
     """在基础 NovelAI RenderRequest 生成后执行后端专用规则。"""
 
     def __init__(self, registry: PromptPolicyRegistry | None = None):
-        self.registry = registry or PromptPolicyRegistry(renderer_rules=DEFAULT_RENDER_RULES)
+        self.registry = registry or PromptPolicyRegistry()
 
     def apply(
         self,
@@ -324,6 +324,6 @@ class NovelAIRenderPolicyPipeline:
             context = rule.apply(context)
         if context.trace:
             meta = copy.deepcopy(context.request.meta)
-            meta["novelai_render_policy_trace"] = context.trace
+            meta.setdefault("novelai_render_policy_trace", []).extend(context.trace)
             context.request = context.request.model_copy(update={"meta": meta})
         return context.request

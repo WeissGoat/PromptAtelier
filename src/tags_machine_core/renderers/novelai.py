@@ -20,7 +20,7 @@ from tags_machine_core.renderers.common import (
     renderer_artist_payload,
     renderer_artist_prompt_parts,
 )
-from tags_machine_core.renderers.negative_prompt import filter_negative, positive_tag_keys
+from tags_machine_core.renderers.negative_prompt import NegativePromptFilter, positive_tag_keys
 from tags_machine_core.renderers.sizes import resolve_render_size
 
 
@@ -396,8 +396,12 @@ class NovelAIRenderAdapter:
             params=render_params,
         )
         render_params.pop("model", None)
+        negative_filter = NegativePromptFilter(
+            prompt_policy, policy_target, str(artist_payload.get("artist_ref") or "")
+        )
         final_params = self._build_parameters(
             bundle=bundle,
+            negative_filter=negative_filter,
             artist=artist,
             artist_payload=artist_payload,
             seed=seed,
@@ -428,6 +432,8 @@ class NovelAIRenderAdapter:
             "character_scope": bundle.meta.composition.character_scope,
             "prompt_cache_key": bundle.cache.cache_key,
         }
+        if negative_filter.trace:
+            meta["novelai_render_policy_trace"] = negative_filter.trace
         trace_meta = self._node_trace_meta(bundle, resolved_nodes)
         if trace_meta:
             meta.update(trace_meta)
@@ -471,6 +477,7 @@ class NovelAIRenderAdapter:
     def _build_parameters(
         self,
         bundle: PromptBundle,
+        negative_filter: NegativePromptFilter,
         artist: NovelAIArtistInput,
         artist_payload: dict[str, Any],
         seed: int | None,
@@ -505,34 +512,46 @@ class NovelAIRenderAdapter:
             cleaned_bundle_positive, bundle_style_chars = _extract_style_character_blocks(
                 bundle.prompt.positive
             )
-            style_char_tags = [*prefix_style_chars, *suffix_style_chars, *bundle_style_chars]
-            cleaned_artist_prompt = {
-                **artist_prompt,
-                "prompt_prefix": cleaned_prefix,
-                "prompt_suffix": cleaned_suffix,
-            }
-            if legacy_artist:
-                positive = self._legacy_positive_prompt(
-                    bundle=bundle,
-                    artist_payload=artist_payload,
-                    artist_prompt=cleaned_artist_prompt,
-                    positive_override=cleaned_bundle_positive,
+            flags = set(artist_payload.get("flags") or [])
+            quality = ""
+            if legacy_artist and not flags.intersection({"not_quailty_prompts", "not_quality_prompts"}):
+                quality = LEGACY_NAI4_QUALITY_PROMPT
+
+            # 先按来源过滤，再合并画风与正文。角色块里的画风词和用户词也要分开。
+            # 只对条件匹配拆出角色正文，避免块首、块尾的标签带上 :: 定界符。
+            body, blocks = _extract_character_blocks(cleaned_bundle_positive)
+            user_prompts = [body, *bundle_style_chars, *(block["raw_content"] for block in blocks)]
+            character_config = params.get("character_prompts")
+            if isinstance(character_config, dict) and character_config.get("mode") == "explicit":
+                user_prompts.extend(
+                    str(item.get("positive") or "")
+                    for item in character_config.get("captions") or [] if isinstance(item, dict)
                 )
+            parts = negative_filter.artist_positive(
+                user_prompts,
+                artist_prefix=cleaned_prefix,
+                artist_suffix=cleaned_suffix,
+                artist_quality=[quality],
+                artist_character=[*prefix_style_chars, *suffix_style_chars],
+            )
+            style_char_tags = [tag for tag in parts["artist_character"] if tag] + bundle_style_chars
+            positive = _compose_positive_with_character_blocks(
+                prefix=parts["artist_prefix"],
+                positive=cleaned_bundle_positive,
+                suffix=parts["artist_suffix"],
+                quality=parts["artist_quality"][0],
+                legacy=legacy_artist,
+            )
+            if legacy_artist:
                 negative = self._legacy_negative_prompt(
                     bundle=bundle,
-                    artist_prompt=cleaned_artist_prompt,
+                    artist_prompt=artist_prompt,
                 )
             else:
-                positive = _compose_positive_with_character_blocks(
-                    prefix=cleaned_prefix,
-                    positive=cleaned_bundle_positive,
-                    suffix=cleaned_suffix,
-                    legacy=False,
-                )
                 negative = _join_prompt_parts(
                     bundle.prompt.negative,
-                    cleaned_artist_prompt["negative_prompt"],
-                    cleaned_artist_prompt["after_negative_prompt"],
+                    artist_prompt["negative_prompt"],
+                    artist_prompt["after_negative_prompt"],
                 )
 
         # 兼容仅提供 uc 的调用方。提前取回退值，避免过滤至空后客户端再次取旧值。
@@ -563,15 +582,18 @@ class NovelAIRenderAdapter:
         )
 
         # 画风和角色已合并，在生成 uc、V4 caption、characterPrompts 等副本前统一处理。
-        if prompt_mode != "legacy-final" and (negative or negative_char_captions):
+        if prompt_mode != "legacy-final" and (negative or negative_char_captions or negative_filter.rules):
             base_keys = positive_tag_keys(positive)
             all_keys = base_keys.copy()
-            for caption, uc in zip(char_captions, negative_char_captions, strict=True):
+            pairs = zip(char_captions, negative_char_captions, strict=True)
+            for index, (caption, uc) in enumerate(pairs):
                 character_keys = positive_tag_keys(caption["char_caption"])
                 all_keys.update(character_keys)
                 # 其他角色的特征可能正是当前角色要排除的内容。
-                uc["char_caption"] = filter_negative(uc["char_caption"], base_keys | character_keys)
-            negative = filter_negative(negative, all_keys)
+                uc["char_caption"] = negative_filter.apply(
+                    uc["char_caption"], base_keys | character_keys, character_index=index
+                )
+            negative = negative_filter.apply(negative, all_keys)
 
         width = _validate_int_parameter("width", width, minimum=64, maximum=49152)
         height = _validate_int_parameter("height", height, minimum=64, maximum=49152)
@@ -1073,28 +1095,6 @@ class NovelAIRenderAdapter:
             if materials:
                 result["character_materials"] = materials
         return result
-
-    def _legacy_positive_prompt(
-        self,
-        *,
-        bundle: PromptBundle,
-        artist_payload: dict[str, Any],
-        artist_prompt: dict[str, list[str]],
-        positive_override: str | None = None,
-    ) -> str:
-        flags = set(artist_payload.get("flags") or [])
-        quality_prompt = (
-            ""
-            if flags.intersection({"not_quailty_prompts", "not_quality_prompts"})
-            else LEGACY_NAI4_QUALITY_PROMPT
-        )
-        return _compose_positive_with_character_blocks(
-            prefix=artist_prompt["prompt_prefix"],
-            positive=bundle.prompt.positive if positive_override is None else positive_override,
-            suffix=artist_prompt["prompt_suffix"],
-            quality=quality_prompt,
-            legacy=True,
-        )
 
     def _legacy_negative_prompt(
         self,

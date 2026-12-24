@@ -6,12 +6,13 @@ from typing import Any
 
 from tags_machine_core.contracts import PromptBundle, RenderRequest, RenderSize
 from tags_machine_core.nodes.models import NodeDocument
+from tags_machine_core.policies.config import PolicyTarget, PromptPolicyConfig
 from tags_machine_core.renderers.common import (
     preserve_extra_params,
     render_meta,
     renderer_artist_payload,
 )
-from tags_machine_core.renderers.negative_prompt import filter_negative, positive_tag_keys
+from tags_machine_core.renderers.negative_prompt import NegativePromptFilter, positive_tag_keys
 from tags_machine_core.renderers.sizes import resolve_render_size
 
 _SIZE_RANDOM = random.SystemRandom()
@@ -32,6 +33,8 @@ class SDRenderAdapter:
         action: str = "render-plan",
         params: dict[str, Any] | None = None,
         artist: NodeDocument | dict[str, Any] | None = None,
+        prompt_policy: PromptPolicyConfig | None = None,
+        policy_target: PolicyTarget = "script",
     ) -> RenderRequest:
         artist_payload = renderer_artist_payload(artist, self.backend)
         artist_params = copy.deepcopy(artist_payload.get("params", {}) or {})
@@ -45,8 +48,15 @@ class SDRenderAdapter:
         meta = render_meta(bundle, action=action, backend=self.backend)
         if size_preset is not None:
             meta["size_preset"] = size_preset
+        negative_filter = NegativePromptFilter(prompt_policy, policy_target)
+        negative = negative_filter.apply(
+            bundle.prompt.negative, positive_tag_keys(bundle.prompt.positive)
+        )
+        if negative_filter.trace:
+            meta["sd_render_policy_trace"] = negative_filter.trace
         final_params = self._build_parameters(
             bundle=bundle,
+            negative=negative,
             seed=seed,
             width=width,
             height=height,
@@ -70,6 +80,7 @@ class SDRenderAdapter:
         self,
         *,
         bundle: PromptBundle,
+        negative: str,
         seed: int | None,
         width: int,
         height: int,
@@ -88,9 +99,7 @@ class SDRenderAdapter:
         final_params: dict[str, Any] = {
             "checkpoint": checkpoint,
             "positive_prompt": bundle.prompt.positive,
-            "negative_prompt": filter_negative(
-                bundle.prompt.negative, positive_tag_keys(bundle.prompt.positive)
-            ),
+            "negative_prompt": negative,
             "seed": seed if seed is not None else params.get("seed", 0),
             "width": width,
             "height": height,

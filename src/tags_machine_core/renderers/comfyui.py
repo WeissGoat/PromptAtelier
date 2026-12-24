@@ -8,13 +8,14 @@ from typing import Any
 
 from tags_machine_core.contracts import PromptBundle, RenderRequest, RenderSize
 from tags_machine_core.nodes.models import NodeDocument
+from tags_machine_core.policies.config import PolicyTarget, PromptPolicyConfig
 from tags_machine_core.renderers.common import (
     preserve_extra_params,
     render_meta,
     renderer_artist_payload,
 )
 from tags_machine_core.renderers.comfyui_prompt import novelai_to_comfyui_prompt
-from tags_machine_core.renderers.negative_prompt import filter_negative, positive_tag_keys
+from tags_machine_core.renderers.negative_prompt import NegativePromptFilter, positive_tag_keys
 from tags_machine_core.renderers.sizes import resolve_render_size
 from tags_machine_core.renderers.comfyui_workflow import (
     build_bound_overrides,
@@ -49,6 +50,8 @@ class ComfyUIRenderAdapter:
         action: str = "render-plan",
         params: dict[str, Any] | None = None,
         artist: NodeDocument | dict[str, Any] | None = None,
+        prompt_policy: PromptPolicyConfig | None = None,
+        policy_target: PolicyTarget = "script",
     ) -> RenderRequest:
         artist_payload = renderer_artist_payload(artist, self.backend)
         artist_params = copy.deepcopy(artist_payload.get("params", {}) or {})
@@ -65,7 +68,10 @@ class ComfyUIRenderAdapter:
             or artist_payload.get("model")
             or artist_payload.get("checkpoint")
         )
-        negative = filter_negative(bundle.prompt.negative, positive_tag_keys(bundle.prompt.positive))
+        negative_filter = NegativePromptFilter(prompt_policy, policy_target)
+        negative = negative_filter.apply(
+            bundle.prompt.negative, positive_tag_keys(bundle.prompt.positive)
+        )
         final_params = self._build_parameters(
             positive_prompt=bundle.prompt.positive,
             negative_prompt=negative,
@@ -78,6 +84,8 @@ class ComfyUIRenderAdapter:
             params=merged_params,
         )
         meta = render_meta(bundle, action=action, backend=self.backend)
+        if negative_filter.trace:
+            meta["comfyui_render_policy_trace"] = negative_filter.trace
         if size_preset is not None:
             meta["size_preset"] = size_preset
         return RenderRequest(

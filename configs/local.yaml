@@ -2,6 +2,9 @@ legacy:
   tags_machine_root: "F:/my_project/new/tags_machine"
   design_root: "F:/my_project/new/tags_machine/design"
 
+prompt_policy:
+  require: ../examples/prompt_policies/negative_suppression.yaml
+
 runtime:
   cache_dir: "cache"
   # 出图根目录（网页、CLI 共用）。仓库里的 outputs 是指向这里的目录链接，旧记录里的 outputs/... 路径照样能打开。
