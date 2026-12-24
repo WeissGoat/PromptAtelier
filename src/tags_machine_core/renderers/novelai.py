@@ -582,7 +582,7 @@ class NovelAIRenderAdapter:
         )
 
         # 画风和角色已合并，在生成 uc、V4 caption、characterPrompts 等副本前统一处理。
-        if prompt_mode != "legacy-final" and (negative or negative_char_captions or negative_filter.rules):
+        if prompt_mode != "legacy-final" and (negative or negative_char_captions):
             base_keys = positive_tag_keys(positive)
             all_keys = base_keys.copy()
             pairs = zip(char_captions, negative_char_captions, strict=True)

@@ -50,5 +50,4 @@ rules:
             - four_panels
             - before_and_after
           unless_any: [single_panel, single_view]
-          default_negative: [multiple_views]
           remove: [multiple_views, split_screen, multiple_panels, multi_panel, 2koma, 3koma, 4koma]

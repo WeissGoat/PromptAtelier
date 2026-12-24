@@ -104,7 +104,8 @@ def test_project_default_template_override_and_replay():
     ("portrait, ::character A: girl, speech bubble ::", False, True),
     ("no text, sound effects, 4koma", True, False),
 ])
-def test_manga_artist_defaults(prompt, no_text, multiple_views):
+@pytest.mark.parametrize("negative", ["", "lowres, logo", "lowres, logo, multiple views"])
+def test_manga_rules_only_remove_existing_tags(prompt, no_text, multiple_views, negative):
     example = Path(__file__).resolve().parents[1] / "examples/prompt_policies/negative_suppression.yaml"
     provider = PromptPolicyProvider(project_default_source={"require": str(example)})
     service = GenerationService(policy_provider=provider)
@@ -112,7 +113,7 @@ def test_manga_artist_defaults(prompt, no_text, multiple_views):
         "artist_ref": "design/画风/first",
         "prompt_prefix": ["1.2::ink, no_text::"],
         "prompt_suffix": ["masterpiece, no text"],
-        "negative_prompt": ["lowres, logo"],
+        "negative_prompt": [negative],
     }}
     bundle = ScriptComposer().compose_full_prompt(prompt)
     for target, ref in (("script", "design/画风/first"), ("agent", "other")):
@@ -122,8 +123,9 @@ def test_manga_artist_defaults(prompt, no_text, multiple_views):
         assert ("no_text" in request.prompt) == no_text
         if not no_text:
             assert "1.2::ink::" in request.prompt
-        assert ("multiple views" in request.negative_prompt) == multiple_views
-        assert "masterpiece" in request.prompt and "logo" in request.negative_prompt
+        expected = negative if multiple_views else negative.removesuffix(", multiple views")
+        assert request.negative_prompt == request.params["uc"] == expected
+        assert "masterpiece" in request.prompt
     assert artist["novelai"]["prompt_suffix"] == ["masterpiece, no text"]
     assert artist["novelai"]["prompt_prefix"] == ["1.2::ink, no_text::"]
 

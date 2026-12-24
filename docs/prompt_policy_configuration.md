@@ -503,15 +503,15 @@ prompt_policy:
 
 本地配置加载[通用文字与分镜规则](../examples/prompt_policies/negative_suppression.yaml)，适用于所有画风。Web 使用 Inherit 即可。Script 和 Agent 契约生成均生效，完整提示词仍沿用原来的开关。画风文件保持原样。
 
-| 正向示例 | 画风自带的 `no text` | 全局负面 `multiple views` |
+| 正向示例 | 画风自带的 `no text` | 负面已有的 `multiple views` |
 | --- | --- | --- |
-| `portrait` 或 `comic` | 保留 | 补上 |
-| `speech bubble` 或 `sound effects` | 去掉 | 补上 |
+| `portrait` 或 `comic` | 保留 | 保留 |
+| `speech bubble` 或 `sound effects` | 去掉 | 保留 |
 | `2koma` 或 `split screen` | 保留 | 去掉 |
 | `2panels, english text` | 去掉 | 去掉 |
 
 - `remove_artist_positive` 过滤 NovelAI 画风前缀、后缀、画风角色块和自动质量词。触发条件只看正文和角色提示词。画风自带的 `no text` 不会触发 `unless_any`，手写的 `no text` 会保留。
-- `remove` 过滤负面标签。`default_negative` 指定没有命中时补到全局负面的标签，必须包含在 `remove` 内。
+- `remove` 只移除负面中已有的标签。规则不会添加任何提示词。
 - `artist_ref` 可选，填写后按画风目录名或完整引用匹配。省略时无需绑定画风。
 
 下面的示例只处理画风正向的文字限制和已有的分镜负面词。

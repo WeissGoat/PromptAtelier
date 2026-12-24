@@ -87,11 +87,11 @@ class NegativePromptFilter:
         self.trace: list[dict[str, str | int]] = []
 
     def _record(
-        self, rule_id: str, action: str, key: str, scope: str, character_index: int | None = None
+        self, rule_id: str, key: str, scope: str, character_index: int | None = None
     ) -> None:
         entry: dict[str, str | int] = {
             "rule": f"{NegativeSuppressionRule.id}@{NegativeSuppressionRule.version}",
-            "rule_id": rule_id, "action": action, "token": key, "scope": scope,
+            "rule_id": rule_id, "action": "remove", "token": key, "scope": scope,
         }
         if character_index is not None:
             entry["character_index"] = character_index
@@ -118,7 +118,7 @@ class NegativePromptFilter:
         def keep(key: str, scope: str) -> bool:
             if key not in removals:
                 return True
-            self._record(removals[key], "remove", key, scope)
+            self._record(removals[key], key, scope)
             return False
 
         return {
@@ -126,29 +126,10 @@ class NegativePromptFilter:
             for scope, parts in sources.items()
         }
 
-    def _add_defaults(self, negative: str, excluded: set[str]) -> str:
-        defaults = [
-            (key, rule.id) for rule in self.rules for key in rule.default_negative
-            if key not in excluded
-        ]
-        if not defaults:
-            return negative
-        existing = positive_tag_keys(negative)
-        for key, rule_id in defaults:
-            if key in existing:
-                continue
-            existing.add(key)
-            negative = ", ".join(filter(None, [negative.rstrip(" ,"), key.replace("_", " ")]))
-            self._record(rule_id, "add", key, "base")
-        return negative
-
     def apply(
         self, negative: str, positive_keys: set[str], *, character_index: int | None = None
     ) -> str:
         removals = NegativeSuppressionRule.apply(positive_keys, self.rules)
-        excluded = positive_keys.union(removals) if removals else positive_keys
-        if character_index is None and self.rules:
-            negative = self._add_defaults(negative, excluded)
         if not removals:
             return filter_negative(negative, positive_keys)
 
@@ -156,6 +137,6 @@ class NegativePromptFilter:
             if key not in removals:
                 return
             scope = "base" if character_index is None else "character"
-            self._record(removals[key], "remove", key, scope, character_index)
+            self._record(removals[key], key, scope, character_index)
 
-        return filter_negative(negative, excluded, on_remove=trace_removal)
+        return filter_negative(negative, positive_keys.union(removals), on_remove=trace_removal)

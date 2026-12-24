@@ -14,14 +14,13 @@ class NegativeSuppressionSpec(BaseModel):
     id: str = Field(min_length=1)
     artist_ref: str | None = Field(default=None, min_length=1)
     remove_artist_positive: list[str] = Field(default_factory=list)
-    default_negative: list[str] = Field(default_factory=list)
     when_any: list[str] = Field(default_factory=list)
     when_all: list[str] = Field(default_factory=list)
     unless_any: list[str] = Field(default_factory=list)
     remove: list[str] = Field(default_factory=list)
 
     @field_validator(
-        "when_any", "when_all", "unless_any", "remove", "remove_artist_positive", "default_negative"
+        "when_any", "when_all", "unless_any", "remove", "remove_artist_positive"
     )
     @classmethod
     def normalize_tags(cls, tags: list[str]) -> list[str]:
@@ -36,8 +35,6 @@ class NegativeSuppressionSpec(BaseModel):
             raise ValueError("negative_suppression requires when_any or when_all")
         if not self.remove and not self.remove_artist_positive:
             raise ValueError("negative_suppression requires remove or remove_artist_positive")
-        if not set(self.default_negative).issubset(self.remove):
-            raise ValueError("default_negative must be a subset of remove")
         return self
 
     def matches(self, positive: set[str]) -> bool:
