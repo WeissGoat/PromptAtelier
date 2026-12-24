@@ -50,4 +50,11 @@ rules:
             - four_panels
             - before_and_after
           unless_any: [single_panel, single_view]
-          remove: [multiple_views, split_screen, multiple_panels, multi_panel, 2koma, 3koma, 4koma]
+          remove: [multiple_views, split_screen, multiple_panels, multi_panel, 2koma, 3koma, 4koma, collage]
+        - id: cross_section
+          when_any:
+            - cross_section
+            - x_ray
+            - internal_view
+            - uterine_cross_section
+          remove: [cross_section, x_ray]
