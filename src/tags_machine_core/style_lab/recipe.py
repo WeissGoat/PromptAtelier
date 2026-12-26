@@ -115,6 +115,7 @@ class Recipe(BaseModel):
     prefix: list[RecipeToken] = Field(default_factory=list)
     subject: list[RecipeToken] = Field(default_factory=list)
     suffix: list[RecipeToken] = Field(default_factory=list)
+    character_style: list[RecipeToken] = Field(default_factory=list)
     dropped: list[RecipeToken] = Field(default_factory=list)
     character: RecipeCharacter = Field(default_factory=RecipeCharacter)
     materials: list[RecipeMaterial] = Field(default_factory=list)
@@ -137,6 +138,7 @@ def style_signature(recipe: Recipe) -> dict[str, Any]:
     return {
         "prefix": tokens_text(recipe.prefix),
         "suffix": tokens_text(recipe.suffix),
+        "character_style": tokens_text(recipe.character_style),
         "negative": tokens_text(recipe.negative),
         "model": recipe.model,
         "params": recipe.params,
@@ -231,7 +233,10 @@ def artist_node(recipe: Recipe, *, source_path: str | None = None) -> dict[str, 
     if needs_straight_alpha and source_params is not None and "straight_alpha" in source_params:
         params["straight_alpha"] = source_params["straight_alpha"]
     prefix = line_text(recipe.prefix)
-    suffix = line_text(recipe.suffix)
+    suffix_base = line_text(recipe.suffix)
+    char_style = line_text(recipe.character_style)
+    char_style_block = f"::character: {char_style}::" if char_style else ""
+    suffix = ", ".join(part for part in (suffix_base, char_style_block) if part)
     negative = line_text(recipe.negative)
     ref = f"style_lab/{recipe.id}"
     return {

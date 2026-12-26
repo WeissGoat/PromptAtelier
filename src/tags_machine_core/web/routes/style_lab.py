@@ -22,6 +22,7 @@ from tags_machine_core.style_lab.preparation import PreparationService
 from tags_machine_core.style_lab.test_plans import TestPlanService
 from tags_machine_core.style_lab.custom_groups import digest
 from tags_machine_core.style_lab.export import ExportConflictError, ExportError, ExportRequest
+from tags_machine_core.style_lab.material_tests import library_groups
 from tags_machine_core.style_lab.library import LibraryIndex, parse_facet_params
 from tags_machine_core.style_lab.recipe import Recipe, RecipeConflictError
 from tags_machine_core.style_lab.service import DuplicateRequestError
@@ -60,13 +61,45 @@ def _analyze(request: Request, info: WorkspaceInfo) -> str | None:
         return None
 
 
-def _workspace_payload(store: WorkspaceStore, info: WorkspaceInfo) -> dict[str, Any]:
+# Fields used by the grid, filters, and full-screen viewer. Prompt search loads its own index.
+_CARD_FIELDS = {"id", "path", "rel_path", "post", "model", "flags", "vibe", "seed", "steps", "scale", "sampler", "has_metadata"}
+_COMPACT_THRESHOLD = 100
+_JS_MAX_SAFE_INTEGER = 2**53 - 1
+
+
+def _web_seed(seed: int) -> int | str:
+    # JSON.parse rounds integers larger than Number.MAX_SAFE_INTEGER.
+    return str(seed) if seed > _JS_MAX_SAFE_INTEGER else seed
+
+
+def _web_seed_fields(data: dict[str, Any]) -> dict[str, Any]:
+    for key in ("seed", "extra_noise_seed"):
+        value = data.get(key)
+        if isinstance(value, int) and value > _JS_MAX_SAFE_INTEGER:
+            data = {**data, key: str(value)}
+    return data
+
+
+def _web_run(run: dict[str, Any]) -> dict[str, Any]:
+    return {
+        **run,
+        "settings": _web_seed_fields(run.get("settings") or {}),
+        "items": [_web_seed_fields(item) for item in run["items"]],
+    }
+
+
+def _workspace_payload(store: WorkspaceStore, info: WorkspaceInfo, compact: bool = False) -> dict[str, Any]:
     index = store.load_index(info)
+    cards = compact and len(index.images) > _COMPACT_THRESHOLD
     return {
         "schema": "tags-machine-core.web.style-lab-workspace/v1",
+        "image_view": "cards" if cards else "full",
         "workspace": info.model_dump(mode="json", by_alias=True),
         "scanned_at": index.scanned_at,
-        "images": [record.model_dump(mode="json") for record in index.images],
+        "images": [
+            _web_seed_fields(record.model_dump(mode="json", include=_CARD_FIELDS if cards else None))
+            for record in index.images
+        ],
     }
 
 
@@ -79,7 +112,7 @@ def list_workspaces(request: Request) -> dict[str, Any]:
 
 
 @router.post("/workspaces")
-def open_workspace(data: dict[str, Any], request: Request) -> dict[str, Any]:
+def open_workspace(data: dict[str, Any], request: Request, compact: bool = False) -> dict[str, Any]:
     store = _store(request)
     root = str(data.get("root") or "").strip().strip('"')
     files = data.get("files")
@@ -97,16 +130,22 @@ def open_workspace(data: dict[str, Any], request: Request) -> dict[str, Any]:
     stats = None
     if index.scanned_at is None or data.get("rescan") or store.needs_rescan(info):
         _, stats = store.scan(info)
-    return {**_workspace_payload(store, info), "scan": stats, "analysis_job_id": _analyze(request, info)}
+    return {**_workspace_payload(store, info, compact), "scan": stats, "analysis_job_id": _analyze(request, info)}
 
 
 @router.get("/workspaces/{workspace_id}")
-def get_workspace(workspace_id: str, request: Request) -> dict[str, Any]:
+def get_workspace(workspace_id: str, request: Request, compact: bool = False) -> dict[str, Any]:
     store = _store(request)
     info = _workspace(request, workspace_id)
     if store.needs_rescan(info):
         store.scan(info)
-    return _workspace_payload(store, info)
+    return _workspace_payload(store, info, compact)
+
+
+@router.get("/workspaces/{workspace_id}/prompts")
+def workspace_prompts(workspace_id: str, request: Request) -> dict[str, str]:
+    records = _store(request).load_index(_workspace(request, workspace_id)).images
+    return {record.id: record.prompt for record in records}
 
 
 @router.put("/workspaces/{workspace_id}/name")
@@ -132,11 +171,11 @@ def delete_workspace(workspace_id: str, request: Request) -> dict[str, Any]:
 
 
 @router.post("/workspaces/{workspace_id}/scan")
-def scan_workspace(workspace_id: str, request: Request) -> dict[str, Any]:
+def scan_workspace(workspace_id: str, request: Request, compact: bool = False) -> dict[str, Any]:
     store = _store(request)
     info = _workspace(request, workspace_id)
     _, stats = store.scan(info)
-    return {**_workspace_payload(store, info), "scan": stats, "analysis_job_id": _analyze(request, info)}
+    return {**_workspace_payload(store, info, compact), "scan": stats, "analysis_job_id": _analyze(request, info)}
 
 
 @router.post("/workspaces/{workspace_id}/analyze")
@@ -152,7 +191,7 @@ def get_analysis(workspace_id: str, request: Request) -> dict[str, Any]:
 
 
 @router.post("/workspaces/{workspace_id}/upload")
-async def upload_images(workspace_id: str, request: Request) -> dict[str, Any]:
+async def upload_images(workspace_id: str, request: Request, compact: bool = False) -> dict[str, Any]:
     store = _store(request)
     info = _workspace(request, workspace_id)
     if info.kind != "files":
@@ -177,7 +216,7 @@ async def upload_images(workspace_id: str, request: Request) -> dict[str, Any]:
         raise ApiError(code="no_images_uploaded", message="No PNG/WebP/JPEG files in upload", status_code=400)
     _, stats = store.scan(info)
     return {
-        **_workspace_payload(store, info),
+        **_workspace_payload(store, info, compact),
         "scan": stats,
         "uploaded": saved,
         "analysis_job_id": _analyze(request, info),
@@ -185,7 +224,7 @@ async def upload_images(workspace_id: str, request: Request) -> dict[str, Any]:
 
 
 @router.post("/workspaces/{workspace_id}/images/remove")
-def remove_images(workspace_id: str, data: dict[str, Any], request: Request) -> dict[str, Any]:
+def remove_images(workspace_id: str, data: dict[str, Any], request: Request, compact: bool = False) -> dict[str, Any]:
     store = _store(request)
     info = _workspace(request, workspace_id)
     image_ids = data.get("image_ids")
@@ -193,30 +232,33 @@ def remove_images(workspace_id: str, data: dict[str, Any], request: Request) -> 
         raise ApiError(code="invalid_image_ids", message="Provide image_ids", status_code=400)
     info, removed = store.remove_images(info, [str(item) for item in image_ids])
     _, stats = store.scan(info)
-    return {**_workspace_payload(store, info), "scan": stats, "removed": removed}
+    return {**_workspace_payload(store, info, compact), "scan": stats, "removed": removed}
 
 
 @router.post("/workspaces/{workspace_id}/images/restore")
-def restore_images(workspace_id: str, request: Request) -> dict[str, Any]:
+def restore_images(workspace_id: str, request: Request, compact: bool = False) -> dict[str, Any]:
     store = _store(request)
     info = store.restore_images(_workspace(request, workspace_id))
     _, stats = store.scan(info)
-    return {**_workspace_payload(store, info), "scan": stats, "analysis_job_id": _analyze(request, info)}
+    return {**_workspace_payload(store, info, compact), "scan": stats, "analysis_job_id": _analyze(request, info)}
 
 
 @router.get("/workspaces/{workspace_id}/images/{image_id}")
-def get_image_detail(workspace_id: str, image_id: str, request: Request) -> dict[str, Any]:
+def get_image_detail(workspace_id: str, image_id: str, request: Request, raw: bool = True) -> dict[str, Any]:
     store = _store(request)
     info = _workspace(request, workspace_id)
     try:
         record = store.find_image(info, image_id)
     except KeyError as exc:
         raise ApiError(code="image_not_found", message=f"Image not found: {image_id}", status_code=404) from exc
+    image = _web_seed_fields(record.model_dump(mode="json"))
+    if not raw:
+        return {"image": image}
     params, png_text = read_source_parameters(Path(record.path))
     return {
         "schema": "tags-machine-core.web.style-lab-image/v1",
-        "image": record.model_dump(mode="json"),
-        "raw_parameters": sanitize_json_for_display(params),
+        "image": image,
+        "raw_parameters": _web_seed_fields(sanitize_json_for_display(params)),
         "png_text_keys": sorted(png_text),
     }
 
@@ -338,7 +380,7 @@ def regenerate(workspace_id: str, data: dict[str, Any], request: Request) -> dic
         raise ApiError(code="image_not_found", message=f"Image not found: {image_id}", status_code=404) from exc
     except ValueError as exc:
         raise ApiError(code="regenerate_failed", message=str(exc), status_code=400) from exc
-    return {"schema": "tags-machine-core.web.style-lab-run/v1", "run": run}
+    return {"schema": "tags-machine-core.web.style-lab-run/v1", "run": _web_run(run)}
 
 
 @router.get("/workspaces/{workspace_id}/runs")
@@ -348,7 +390,7 @@ def list_runs(
     info = _workspace(request, workspace_id)
     service = _service(request)
     runs = [
-        service.reconcile_run(info, run)
+        _web_run(service.reconcile_run(info, run))
         for run in _store(request).list_runs(info, image_id=image_id, recipe_id=recipe_id)
     ]
     return {"schema": "tags-machine-core.web.style-lab-runs/v1", "runs": runs}
@@ -361,7 +403,7 @@ def get_run(workspace_id: str, run_id: str, request: Request) -> dict[str, Any]:
         run = _store(request).get_run(info, run_id)
     except KeyError as exc:
         raise ApiError(code="run_not_found", message=f"Run not found: {run_id}", status_code=404) from exc
-    return {"schema": "tags-machine-core.web.style-lab-run/v1", "run": _service(request).reconcile_run(info, run)}
+    return {"schema": "tags-machine-core.web.style-lab-run/v1", "run": _web_run(_service(request).reconcile_run(info, run))}
 
 
 def _recipe_summary(recipe: Recipe) -> dict[str, Any]:
@@ -528,7 +570,15 @@ def generate_recipe(workspace_id: str, recipe_id: str, data: dict[str, Any], req
         raise ApiError(code="invalid_regen_settings", message=str(exc), status_code=400) from exc
     except ValueError as exc:
         raise ApiError(code="recipe_generate_failed", message=str(exc), status_code=400) from exc
-    return {"schema": "tags-machine-core.web.style-lab-run/v1", "run": run}
+    return {"schema": "tags-machine-core.web.style-lab-run/v1", "run": _web_run(run)}
+
+
+@router.get("/library/groups")
+def material_groups(role: str, request: Request):
+    if role not in {"character", "action"}:
+        raise ApiError(code="invalid_role", message="role must be character or action", status_code=400)
+    groups = library_groups(_library(request), role)
+    return {"groups": [{"id": key, "count": len(groups[key])} for key in sorted(groups)]}
 
 
 @router.get("/library/search")
@@ -716,7 +766,7 @@ def artist_test(workspace_id: str, recipe_id: str, data: dict[str, Any], request
         raise _duplicate_error(exc) from exc
     except ValueError as exc:
         raise ApiError(code="artist_test_failed", message=str(exc), status_code=400) from exc
-    return {"schema": "tags-machine-core.web.style-lab-run/v1", "run": run}
+    return {"schema": "tags-machine-core.web.style-lab-run/v1", "run": _web_run(run)}
 
 
 @router.post("/workspaces/{workspace_id}/recipes/{recipe_id}/probe")
@@ -734,7 +784,7 @@ def recipe_probe(workspace_id: str, recipe_id: str, data: dict[str, Any], reques
         raise _duplicate_error(exc) from exc
     except ValueError as exc:
         raise ApiError(code="probe_failed", message=str(exc), status_code=400) from exc
-    return {"schema": "tags-machine-core.web.style-lab-run/v1", "run": run}
+    return {"schema": "tags-machine-core.web.style-lab-run/v1", "run": _web_run(run)}
 
 
 def _duplicate_error(exc: DuplicateRequestError) -> ApiError:

@@ -15,6 +15,9 @@ import {
 import { useCallback, useEffect, useRef, useState, type MouseEvent, type WheelEvent } from "react";
 
 import { imageUrl } from "../../../api/client";
+import { pairPositionDiff } from "../pairPositions";
+import { ActualDiffBadge } from "./ActualDiffBadge";
+import { PositionContext } from "./PositionEditor";
 import {
   formatActualDiffBadges,
   formatSimilarityPercent,
@@ -41,6 +44,7 @@ export function DeepCompareModalV2({
   onNoteItem,
 }: DeepCompareModalV2Props) {
   const [index, setIndex] = useState(initialIndex);
+  const [peerId, setPeerId] = useState("");
   const [mode, setMode] = useState<DeepCompareVisualMode>("split");
   const [sliderPos, setSliderPos] = useState(50);
   const [isDragging, setIsDragging] = useState(false);
@@ -56,10 +60,13 @@ export function DeepCompareModalV2({
   useEffect(() => {
     if (isOpen) {
       setIndex(Math.min(Math.max(0, initialIndex), Math.max(0, items.length - 1)));
+      setPeerId("");
     }
   }, [initialIndex, isOpen, items.length]);
 
-  const currentItem = items[index] ?? null;
+  const original = items[index];
+  const peer = original?.positionPeers?.find(p => p.variantId === peerId);
+  const currentItem = peer ? { ...original, left: peer, leftVariantId: peer.variantId, similarity: undefined } : original;
 
   useEffect(() => {
     setNoteDraft(currentItem?.note ?? "");
@@ -147,9 +154,8 @@ export function DeepCompareModalV2({
 
   const leftUrl = imageUrl(currentItem.left.path);
   const rightUrl = imageUrl(currentItem.right.path);
-  const diffBadges = currentItem.right.actualDiff
-    ? formatActualDiffBadges(currentItem.right.actualDiff)
-    : [];
+  const diff = pairPositionDiff(currentItem.left, currentItem.right) ?? currentItem.right.actualDiff;
+  const diffBadges = diff ? formatActualDiffBadges(diff) : [];
 
   return (
     <div className="cv2-modal-backdrop" role="dialog">
@@ -161,6 +167,13 @@ export function DeepCompareModalV2({
               {currentItem.caseName} · <strong>{currentItem.left.label}</strong> vs{" "}
               <strong>{currentItem.right.label}</strong>
             </span>
+            {!!original.positionPeers?.length && (
+              <select className="cv2-input compact cv2-position-peer" aria-label="左图对比列"
+                value={peer?.variantId ?? ""} onChange={e => setPeerId(e.target.value)}>
+                <option value="">左图 · {original.left.label}</option>
+                {original.positionPeers.map(p => <option key={p.variantId} value={p.variantId}>左图 · {p.label}</option>)}
+              </select>
+            )}
             {items.length > 1 ? (
               <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
                 <button
@@ -350,14 +363,22 @@ export function DeepCompareModalV2({
           )}
         </div>
 
+        {!!diff?.positions?.length && <details className="cv2-position-detail">
+          <summary>查看词块位置 {peer && "· 同一词块，新增 0，删除 0"}</summary>
+          {diff.positions.map((c, i) => <div key={i} className="cv2-position-pair">
+            <div>{c.start != null || c.previous ? <>
+              <strong>{c.origin ?? "原词序"}</strong>
+              <PositionContext text={currentItem.left[c.channel] ?? ""} index={c.start ?? c.at} size={c.block.length} />
+            </> : "原图未插入"}</div>
+            <div><strong>{c.target}</strong>
+              <PositionContext text={currentItem.right[c.channel] ?? ""} index={c.at} size={c.block.length} />
+            </div>
+          </div>)}
+        </details>}
         <div className="cv2-dc-footer">
           <div className="cv2-badges-wrap">
             {diffBadges.length > 0 ? (
-              diffBadges.map((b, i) => (
-                <span className={`cv2-badge ${b.tone}`} key={i}>
-                  {b.text}
-                </span>
-              ))
+              diffBadges.map((badge, i) => <ActualDiffBadge badge={badge} key={i} />)
             ) : (
               <span className="cv2-badge muted">无实际参数/提示词差异</span>
             )}

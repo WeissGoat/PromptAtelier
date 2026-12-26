@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import type { ImageRecord, Recipe, RecipeToken } from "./api";
+import type { Recipe, RecipeToken } from "./api";
 import {
   addBlock,
   addTokens,
@@ -235,16 +235,32 @@ describe("split stage", () => {
   });
 
   it("counts frequency per post, not per image", () => {
-    const image = (id: string, post: string, prompt: string) =>
-      ({ id, prompt, post: { dir_name: post, date: null, post_id: null, title: null } }) as unknown as ImageRecord;
-    const frequency = postFrequency([
+    const image = (id: string, post: string, prompt: string) => ({
+      id, prompt, rel_path: `${post}/${id}.png`, char_captions: [],
+      post: { dir_name: post, date: null, post_id: null, title: null },
+    });
+    const { posts, frequency } = postFrequency([
       image("a", "p1", "shirabi, 1girl"),
       image("b", "p1", "shirabi, 1girl"),
       image("c", "p2", "[[shirabi]], solo"),
       image("d", "p3", "other"),
     ]);
+    expect(posts).toBe(3);
     expect(frequency.get("shirabi")).toBeCloseTo(2 / 3);
     expect(frequency.get("1girl")).toBeCloseTo(1 / 3);
+  });
+
+  it("distinguishes same-name post folders and counts loose images and captions", () => {
+    const post = { dir_name: "p1", date: null, post_id: null, title: null };
+    const { posts, frequency } = postFrequency([
+      { id: "a", rel_path: "first\\p1\\a.png", post, prompt: "ink", char_captions: [] },
+      { id: "b", rel_path: "first/p1/b.png", post, prompt: "", char_captions: [{ positive: "ink", negative: "", centers: [] }] },
+      { id: "c", rel_path: "second/p1/c.png", post, prompt: "", char_captions: [{ positive: "ink", negative: "", centers: [] }] },
+      { id: "d", rel_path: "d.png", post: null, prompt: "other", char_captions: [] },
+    ]);
+    expect(posts).toBe(3);
+    expect(frequency.get("ink")).toBeCloseTo(2 / 3);
+    expect(postFrequency([]).posts).toBe(0);
   });
 });
 

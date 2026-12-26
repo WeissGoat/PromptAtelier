@@ -12,6 +12,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from tags_machine_core.novelai_seeds import NOVELAI_SEED_MAX
+
 from .metadata import ImageRecord
 from .workspace import WorkspaceInfo, WorkspaceStore, _atomic_write
 
@@ -185,6 +187,7 @@ class CustomGroupStore:
 
 
 def source_problems(image: ImageRecord) -> list[str]:
+    """阻止测试的问题。局部重绘和图生图缺底图时沿用单图重生的提示。"""
     problems = []
     if not Path(image.path).is_file():
         problems.append("源图不存在")
@@ -195,14 +198,9 @@ def source_problems(image: ImageRecord) -> list[str]:
         or not all(image.generation_size())
     ):
         problems.append("缺少元数据、模型、原种子或生成尺寸")
-    flags = set(image.flags) & {
-        "vibe_missing",
-        "inpaint",
-        "img2img",
-        "add_original",
-        "director_ref",
-        "model_unverified",
-    }
+    if image.seed is not None and not 0 <= image.seed <= NOVELAI_SEED_MAX:
+        problems.append(f"原图种子 {image.seed} 超出 NovelAI 范围（0–{NOVELAI_SEED_MAX}）")
+    flags = set(image.flags) & {"vibe_missing", "director_ref", "model_unverified"}
     if flags:
         problems.append("原参复现受限：" + ", ".join(sorted(flags)))
     if Path(image.path).is_file():

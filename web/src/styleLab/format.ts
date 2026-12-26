@@ -1,4 +1,4 @@
-import type { CompareVerdict, ImageFlag, ImageRecord, RunStatus } from "./api";
+import type { CompareVerdict, ImageCard, ImageFlag, ImageRecord, RunStatus } from "./api";
 
 export const flagLabels: Record<ImageFlag, string> = {
   no_metadata: "无元数据",
@@ -24,7 +24,7 @@ export function modelLabel(model: string | null): string {
   return `V${version}${variant}${match[4] ? " 重绘" : ""}`;
 }
 
-export function vibeKey(image: ImageRecord): string {
+export function vibeKey(image: ImageCard): string {
   return image.vibe.count > 0 ? image.vibe.hashes.join("+") : "";
 }
 

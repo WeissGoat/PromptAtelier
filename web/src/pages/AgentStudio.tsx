@@ -732,7 +732,11 @@ export function AgentStudio() {
           selected={selected}
           settings={settings}
         />
-        <GenerationTasksPanel onOpenImage={setOpenImages} />
+        {activeId ? (
+          <GenerationTasksPanel key={activeId} contractId={activeId} onOpenImage={setOpenImages} />
+        ) : (
+          <div className="task-empty">选择契约后，这里会显示它的出图任务。</div>
+        )}
       </div>
 
       {drawerOpen && detail && !detail.parse_error ? (

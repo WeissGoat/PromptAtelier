@@ -12,6 +12,7 @@ import type {
   MatrixCell,
   Recipe,
   RecipeMaterial,
+  Seed,
   SeedMode,
   SizeMode,
 } from "./api";
@@ -20,12 +21,11 @@ import { DuplicateNotice, duplicateOf, type DuplicateRequest } from "./Duplicate
 import { formatTime, runStatusLabels } from "./format";
 import { runViewerItem, useImageViewer, type ViewerItem } from "./ImageViewer";
 import { shelfMaterials } from "./LibraryPanel";
-import { loadNode, nodeTags } from "./libraryNodes";
+import { loadMatrixPick } from "./libraryNodes";
 import { useMaterialShelf } from "./materialShelf";
 import {
   defaultPlacement,
   materialOrigin,
-  materialTags,
   matrixCellRecipe,
   tokensToText,
   type MatrixPick,
@@ -33,6 +33,7 @@ import {
 } from "./recipeModel";
 import { CompareView } from "./RunPanel";
 import { Segmented, SIZE_MODE_HINTS, SIZE_PRESETS } from "./RegenPanel";
+import { SeedInput } from "./SeedInput";
 
 const MAX_REGRESSION = 12;
 const DEFAULT_REGRESSION = 4;
@@ -115,7 +116,7 @@ export function ArtistTestPanel({
     return value === "subject" ? value : Math.min(value, captionCount);
   };
   const [seedMode, setSeedMode] = useState<SeedMode>("source");
-  const [seed, setSeed] = useState<number | null>(null);
+  const [seed, setSeed] = useState<Seed | null>(null);
   const [size, setSize] = useState<[number, number]>([832, 1216]);
   // 回归默认各自原图尺寸，矩阵默认自定义（竖图）；切换模式时各自记住。
   const [regressionSize, setRegressionSize] = useState<SizeMode>("source");
@@ -355,12 +356,7 @@ export function ArtistTestPanel({
               value={seedMode}
             />
             {seedMode === "fixed" ? (
-              <input
-                aria-label="指定种子"
-                onChange={(event) => setSeed(event.target.value === "" ? null : Number(event.target.value))}
-                type="number"
-                value={seed ?? ""}
-              />
+              <SeedInput value={seed} onChange={setSeed} />
             ) : null}
           </div>
           <div className="sl-form-row">
@@ -448,12 +444,8 @@ async function matrixCells(
   actions: RecipeMaterial[],
   placement: Record<MaterialRole, MatrixPlacement>,
 ): Promise<MatrixCell[]> {
-  const pick = async (material: RecipeMaterial): Promise<MatrixPick> => ({
-    material,
-    tags: materialTags(material, nodeTags(await loadNode(material.ref, material.role))),
-  });
-  const rows: Array<MatrixPick | null> = characters.length ? await Promise.all(characters.map(pick)) : [null];
-  const cols: Array<MatrixPick | null> = actions.length ? await Promise.all(actions.map(pick)) : [null];
+  const rows: Array<MatrixPick | null> = characters.length ? await Promise.all(characters.map(loadMatrixPick)) : [null];
+  const cols: Array<MatrixPick | null> = actions.length ? await Promise.all(actions.map(loadMatrixPick)) : [null];
   return rows.flatMap((character) =>
     cols.map((action) => {
       const recipe = matrixCellRecipe(draft, { character, action }, placement);

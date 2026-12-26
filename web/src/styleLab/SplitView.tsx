@@ -1,18 +1,21 @@
-import { Eraser, Flame, Lock, Sparkles } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Eraser, Lock, Sparkles } from "lucide-react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import type { Recipe, TagCategory } from "./api";
+import type { CharCaption, Recipe, TagCategory } from "./api";
+import { activeScope, HeatBar, heatStyle, HeatTooltip, scopeLabels, type HeatHover, type HeatScope } from "./RecipeHeat";
 import {
-  commitTextSplit,
+  commitRecipeSplit,
+  isGirlCaptionText,
   markRange,
   markTokens,
+  recipeSplitOf,
   snapRange,
-  suggestTextMarks,
+  suggestRecipeSplit,
   textSegments,
-  textSplitOf,
   tokenFrequency,
   tokenSpans,
   tokensToText,
+  type RecipeSplitDraft,
   type TextSplit,
   type Zone,
 } from "./recipeModel";
@@ -24,6 +27,8 @@ const KEY_ZONES: Record<string, Zone> = {
   "2": "subject",
   "3": "suffix",
   S: "suffix",
+  "4": "character_style",
+  c: "character_style",
   x: "dropped",
   X: "dropped",
   Delete: "dropped",
@@ -32,17 +37,21 @@ const KEY_ZONES: Record<string, Zone> = {
 const ZONE_ACTIONS: Array<{ zone: Zone; label: string; key: string }> = [
   { zone: "prefix", label: "前缀", key: "1" },
   { zone: "suffix", label: "后缀", key: "3" },
+  { zone: "character_style", label: "画风角色块", key: "4" },
   { zone: "subject", label: "主体", key: "2" },
   { zone: "dropped", label: "丢弃", key: "X" },
 ];
 
+type SplitTarget = "main" | number;
+type PendingSelection = { target: SplitTarget; start: number; end: number };
+
 type SplitViewProps = {
   recipe: Recipe;
   sourcePrompt: string | null;
+  sourceCaptions?: CharCaption[];
   categories: Record<string, TagCategory>;
-  frequency: Map<string, number>;
-  /** 热力图：tag 在整个工作区的投稿里出现的比例，posts 是投稿数。 */
-  heat?: { frequency: Map<string, number>; posts: number };
+  frequency?: Map<string, number>;
+  heat?: HeatScope[];
   analysisReady: boolean;
   translateOn: boolean;
   onCommit: (recipe: Recipe) => void;
@@ -56,31 +65,129 @@ function textOffset(root: HTMLElement, node: Node, offset: number): number {
   return range.toString().length;
 }
 
+function buildSplitPieces(
+  split: TextSplit,
+  pending: [number, number] | null,
+  lookup: (text: string) => string | undefined,
+  active?: HeatScope,
+) {
+  const segments = textSegments(split);
+  const spans = tokenSpans(split.text);
+  const zhAt = new Map<number, string>();
+  spans.forEach((span) => {
+    const zh = lookup(span.text);
+    if (zh) zhAt.set(span.end, zh);
+  });
+  const heatSpans = active ? spans.map((span) => ({ ...span, value: tokenFrequency(span.text, active.frequency) })) : [];
+  const cuts = [
+    ...(pending ? [pending[0], pending[1]] : []),
+    ...zhAt.keys(),
+    ...heatSpans.flatMap((span) => [span.start, span.end]),
+  ];
+  return segments.flatMap((segment) => {
+    const inner = [...new Set(cuts.filter((cut) => cut > segment.start && cut < segment.end))].sort((a, b) => a - b);
+    const points = [segment.start, ...inner, segment.end];
+    return points.slice(1).map((end, index) => {
+      const start = points[index];
+      return {
+        start,
+        end,
+        zone: segment.zone,
+        zh: zhAt.get(end),
+        heat: heatSpans.find((span) => span.start <= start && end <= span.end),
+        pending: Boolean(pending && start >= pending[0] && end <= pending[1]),
+      };
+    });
+  });
+}
+
+// 打开或移走提示框时，保留原文节点和选区。
+const SplitPieces = memo(function SplitPieces({ text, pieces, onHover }: {
+  text: string;
+  pieces: ReturnType<typeof buildSplitPieces>;
+  onHover: (hover?: HeatHover) => void;
+}) {
+  return pieces.map((piece) => (
+    <span
+      className={`sl-mark zone-${piece.zone} ${piece.pending ? "pending" : ""} ${piece.heat?.value ? "hot" : ""}`}
+      data-start={piece.start}
+      data-zh={piece.zh}
+      key={`${piece.start}-${piece.end}`}
+      aria-description={piece.heat && `投稿出现率 ${Math.round(piece.heat.value * 1000) / 10}%`}
+      onMouseEnter={(event) => {
+        if (piece.heat && !event.buttons) onHover({ text: piece.heat.text, x: event.clientX, y: event.clientY });
+      }}
+      onMouseDown={() => onHover()}
+      onMouseLeave={() => onHover()}
+      style={piece.heat?.value ? heatStyle(piece.heat.value) : undefined}
+    >
+      {text.slice(piece.start, piece.end)}
+    </span>
+  ));
+});
+
 /**
- * 划分阶段：原图提示词整段按原文显示。在文字上拖选一段，标成前缀或后缀（也可以丢弃），
- * 没标的都是主体。点已标的一段可以改标或清掉。
+ * 划分阶段：原图主提示词与角色提示词整段按原文显示。在文字上拖选一段，标成前缀、后缀或画风角色块（也可以丢弃），
+ * 没标的留在主体或角色块内容里。点已标的一段可以改标或清掉。
  */
-export function SplitView({ recipe, sourcePrompt, categories, frequency, heat, analysisReady, translateOn, onCommit }: SplitViewProps) {
-  const [split, setSplit] = useState<TextSplit>(() => textSplitOf(recipe, sourcePrompt));
-  const [pending, setPending] = useState<[number, number] | null>(null);
+export function SplitView({
+  recipe,
+  sourcePrompt,
+  sourceCaptions,
+  categories,
+  frequency,
+  heat = [],
+  analysisReady,
+  translateOn,
+  onCommit,
+}: SplitViewProps) {
+  const [split, setSplit] = useState<RecipeSplitDraft>(() => recipeSplitOf(recipe, sourcePrompt, sourceCaptions));
+  const [pending, setPending] = useState<PendingSelection | null>(null);
   const [note, setNote] = useState<string | null>(null);
   // 默认选中的一段整体成块；勾上时按 tag 拆开，每个 tag 各成一块。
   const [perTag, setPerTag] = useState(false);
   const [showHeat, setShowHeat] = useState(true);
+  const [scopeId, setScopeId] = useState<HeatScope["id"]>();
+  // 连续切换范围再采用时，从同一份标记重新计算，避免沿用上一次的高频词。
+  const suggestionBase = useRef<RecipeSplitDraft | null>(null);
+  const [hover, setHover] = useState<HeatHover>();
+  const hideTooltip = useCallback(() => setHover(undefined), []);
   const markSelection = perTag ? markTokens : markRange;
-  const textRef = useRef<HTMLDivElement>(null);
+  const mainRef = useRef<HTMLDivElement>(null);
+  const captionRefs = useRef<Record<number, HTMLDivElement | null>>({});
 
   useEffect(() => {
-    setSplit(textSplitOf(recipe, sourcePrompt));
+    setSplit(recipeSplitOf(recipe, sourcePrompt, sourceCaptions));
     setPending(null);
+    setScopeId(undefined);
+    suggestionBase.current = null;
+    setNote(null);
+    setHover(undefined);
     // 只在切换配方时重置；同一配方的划分是本组件自己的草稿。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [recipe.id]);
 
+  const applyToTarget = (sel: PendingSelection, zone: Zone) => {
+    const mark = (current: RecipeSplitDraft) => {
+      if (sel.target === "main") {
+        return { ...current, main: markSelection(current.main, sel.start, sel.end, zone) };
+      }
+      const targetIndex = sel.target;
+      return {
+        ...current,
+        captions: current.captions.map((cap, idx) =>
+          idx === targetIndex ? markSelection(cap, sel.start, sel.end, zone) : cap,
+        ),
+      };
+    };
+    if (suggestionBase.current) suggestionBase.current = mark(suggestionBase.current);
+    setSplit(mark);
+    setPending(null);
+  };
+
   const apply = (zone: Zone) => {
     if (!pending) return;
-    setSplit((current) => markSelection(current, pending[0], pending[1], zone));
-    setPending(null);
+    applyToTarget(pending, zone);
   };
 
   useEffect(() => {
@@ -89,20 +196,19 @@ export function SplitView({ recipe, sourcePrompt, categories, frequency, heat, a
       if (target && ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName)) return;
       if (event.key === "Escape") {
         setPending(null);
+        setHover(undefined);
         return;
       }
       const zone = KEY_ZONES[event.key];
       if (!zone || !pending || event.ctrlKey || event.metaKey || event.altKey) return;
       event.preventDefault();
-      setSplit((current) => markSelection(current, pending[0], pending[1], zone));
-      setPending(null);
+      applyToTarget(pending, zone);
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [pending, markSelection]);
 
-  const onMouseUp = () => {
-    const root = textRef.current;
+  const handleMouseUp = (target: SplitTarget, root: HTMLDivElement | null, targetSplit: TextSplit) => {
     const selection = window.getSelection();
     if (!root || !selection || !selection.rangeCount) return;
     const range = selection.getRangeAt(0);
@@ -111,68 +217,68 @@ export function SplitView({ recipe, sourcePrompt, categories, frequency, heat, a
     const end = textOffset(root, range.endContainer, range.endOffset);
     if (start === end) {
       // 单击：选中点到的那一段标记，方便改标或清掉。
-      const mark = split.marks.find((item) => item.start <= start && start < item.end);
-      setPending(mark ? [mark.start, mark.end] : null);
+      const mark = targetSplit.marks.find((item) => item.start <= start && start < item.end);
+      setPending(mark ? { target, start: mark.start, end: mark.end } : null);
       return;
     }
-    setPending(snapRange(split.text, start, end));
+    const snapped = snapRange(targetSplit.text, start, end);
+    setPending(snapped ? { target, start: snapped[0], end: snapped[1] } : null);
     selection.removeAllRanges();
   };
 
-  const segments = useMemo(() => textSegments(split), [split]);
-  const result = useMemo(() => commitTextSplit(recipe, split), [recipe, split]);
-  const spans = useMemo(() => tokenSpans(split.text), [split.text]);
-  const { lookup } = useTranslations(
-    spans.map((span) => span.text),
-    translateOn,
+  const result = useMemo(() => commitRecipeSplit(recipe, split), [recipe, split]);
+  const allTokenTexts = useMemo(
+    () => [split.main.text, ...split.captions.map((c) => c.text)].flatMap((text) => tokenSpans(text).map((s) => s.text)),
+    [split],
   );
-  // 译文挂在每个 token 的末尾（CSS 伪元素显示，不算原文，拖选也选不到）。
-  const zhAt = useMemo(() => {
-    const map = new Map<number, string>();
-    spans.forEach((span) => {
-      const zh = lookup(span.text);
-      if (zh) map.set(span.end, zh);
-    });
-    return map;
-  }, [spans, lookup]);
-  // 热力图：每个 token 在工作区投稿里的出现率。只有 1 个投稿时出现率全是 100%，看不出区别，不显示。
-  const heatUseful = Boolean(heat && heat.posts >= 2);
-  const heatSpans = useMemo(
-    () => (heat && heatUseful && showHeat ? spans.map((span) => ({ ...span, value: tokenFrequency(span.text, heat.frequency) })) : []),
-    [spans, heat, heatUseful, showHeat],
+  const { lookup } = useTranslations(allTokenTexts, translateOn);
+  const scope = activeScope(heat, scopeId);
+  const activeHeat = showHeat ? scope : undefined;
+  // 隐藏色条不改变范围。只有一份投稿时仍可按类别给出建议。
+  const suggestionScope = scope ?? heat.find((item) => item.posts > 0);
+  const suggestionFrequency = suggestionScope?.frequency ?? frequency;
+  const scopeLabel = suggestionScope && scopeLabels[suggestionScope.id];
+  const mainPieces = useMemo(
+    () =>
+      buildSplitPieces(
+        split.main,
+        pending?.target === "main" ? [pending.start, pending.end] : null,
+        lookup,
+        activeHeat,
+      ),
+    [split.main, pending, lookup, activeHeat],
   );
-  // 显示用：标记段按待标的选区、有译文的 token 末尾和（热力图时）每个 token 的边界切开，选区单独高亮。
-  const pieces = useMemo(() => {
-    const cuts = [
-      ...(pending ? [pending[0], pending[1]] : []),
-      ...zhAt.keys(),
-      ...heatSpans.flatMap((span) => [span.start, span.end]),
-    ];
-    return segments.flatMap((segment) => {
-      const inner = [...new Set(cuts.filter((cut) => cut > segment.start && cut < segment.end))].sort((a, b) => a - b);
-      const points = [segment.start, ...inner, segment.end];
-      return points.slice(1).map((end, index) => {
-        const start = points[index];
-        return {
-          start,
-          end,
-          zone: segment.zone,
-          zh: zhAt.get(end),
-          heat: heatSpans.find((span) => span.start <= start && end <= span.end)?.value ?? null,
-          pending: Boolean(pending && start >= pending[0] && end <= pending[1]),
-        };
-      });
-    });
-  }, [segments, pending, zhAt, heatSpans]);
+  const captionPiecesList = useMemo(
+    () =>
+      split.captions.map((capSplit, idx) =>
+        buildSplitPieces(
+          capSplit,
+          pending?.target === idx ? [pending.start, pending.end] : null,
+          lookup,
+          activeHeat,
+        ),
+      ),
+    [split.captions, pending, lookup, activeHeat],
+  );
 
   const adopt = () => {
-    const suggested = suggestTextMarks(split, categories, frequency, perTag);
+    if (!suggestionFrequency) return;
+    suggestionBase.current ??= split;
+    const suggested = suggestRecipeSplit(suggestionBase.current, categories, suggestionFrequency, perTag);
     setSplit(suggested.split);
     setPending(null);
-    setNote(suggested.unsure ? `${suggested.unsure} 个拿不准的保持原样` : null);
+    const applied = scopeLabel ? `已按${scopeLabel}划分` : "已采用建议";
+    setNote(suggested.unsure ? `${applied}，${suggested.unsure} 个拿不准的保持原样` : applied);
   };
 
-  const excerpt = pending ? split.text.slice(pending[0], pending[1]) : "";
+  const activeText = pending
+    ? pending.target === "main"
+      ? split.main.text
+      : split.captions[pending.target]?.text ?? ""
+    : "";
+  const excerpt = pending ? activeText.slice(pending.start, pending.end) : "";
+  const hasMarks = split.main.marks.length > 0 || split.captions.some((cap) => cap.marks.length > 0);
+  const charStyleTokens = result.character_style ?? [];
 
   return (
     <section className="sl-split">
@@ -181,48 +287,32 @@ export function SplitView({ recipe, sourcePrompt, categories, frequency, heat, a
           <span className="sl-legend prefix">前缀 {result.prefix.length}</span>
           <span className="sl-legend subject">主体 {result.subject.length}</span>
           <span className="sl-legend suffix">后缀 {result.suffix.length}</span>
+          <span className="sl-legend character_style">画风角色块 {charStyleTokens.length}</span>
           <span className="sl-legend dropped">丢弃 {result.dropped.length}</span>
         </div>
         <span className="sl-bar-spacer" />
-        {heat && heatUseful && showHeat ? (
-          <span className="sl-heat-legend" title={`工作区 ${heat.posts} 个投稿里的出现率`}>
-            少见
-            <i aria-hidden="true" />
-            常见 · {heat.posts} 个投稿
-          </span>
-        ) : null}
-        {heat ? (
-          <button
-            aria-pressed={heatUseful && showHeat}
-            className={`sl-ghost ${heatUseful && showHeat ? "on" : ""}`}
-            disabled={!heatUseful}
-            onClick={() => setShowHeat(!showHeat)}
-            title={
-              heatUseful
-                ? `tag 上沿的色条从蓝到红，这个 tag 在工作区 ${heat.posts} 个投稿里出现得越来越多`
-                : "工作区只有 1 个投稿，每个 tag 的出现率都是 100%，热力图看不出区别"
-            }
-            type="button"
-          >
-            <Flame size={14} aria-hidden="true" />
-            热力图
-          </button>
-        ) : null}
         <button
+          aria-description={scopeLabel && `按${scopeLabel}出现率划分`}
           className="sl-ghost"
-          disabled={!analysisReady}
+          disabled={!analysisReady || !suggestionFrequency}
           onClick={adopt}
-          title={analysisReady ? "按 tag 类别和同组出现率自动标一遍（连着的同类标成一块，勾了按 tag 拆开时每个 tag 一块），标完还可以再改" : "tag 分类还没完成"}
+          title={!analysisReady ? "tag 分类还没完成" : !suggestionFrequency ? "等待投稿词频统计"
+            : `按 tag 类别和${scopeLabel ?? "同组"}出现率划分主提示词和角色提示词，切换范围后可重新采用`}
           type="button"
         >
           <Sparkles size={14} aria-hidden="true" />
-          采用建议
+          采用建议{scopeLabel && <span className="sl-muted" aria-hidden="true">· {scopeLabel}</span>}
         </button>
         <button
           className="sl-ghost"
-          disabled={!split.marks.length}
+          disabled={!hasMarks}
           onClick={() => {
-            setSplit((current) => ({ ...current, marks: [] }));
+            suggestionBase.current = null;
+            setNote(null);
+            setSplit((current) => ({
+              main: { ...current.main, marks: [] },
+              captions: current.captions.map((cap) => ({ ...cap, marks: [] })),
+            }));
             setPending(null);
           }}
           type="button"
@@ -243,14 +333,18 @@ export function SplitView({ recipe, sourcePrompt, categories, frequency, heat, a
             </span>
             {ZONE_ACTIONS.map((action) => (
               <button className={`sl-mark-btn zone-${action.zone}`} key={action.zone} onClick={() => apply(action.zone)} type="button">
-                {action.zone === "subject" ? "清除标记（回主体）" : `标为${action.label}`}
+                {action.zone === "subject"
+                  ? pending.target === "main"
+                    ? "清除标记（回主体）"
+                    : "清除标记（回角色块）"
+                  : `标为${action.label}`}
                 <kbd>{action.key}</kbd>
               </button>
             ))}
           </>
         ) : (
           <span className="sl-muted">
-            在下面的提示词上按字符拖选一段，标成前缀或后缀。标出的一段整体是一块，里面不分词；两段标记之间没标的主体也各是一块。点已标的一段可以改。
+            拖选主提示词或角色提示词来标记画风。默认整段成块，点已标记的片段可修改。
             {note ? `（${note}）` : ""}
           </span>
         )}
@@ -259,25 +353,65 @@ export function SplitView({ recipe, sourcePrompt, categories, frequency, heat, a
           按 tag 拆开
         </label>
       </div>
-      <div className={`sl-mark-text ${heatSpans.length ? "heat" : ""}`} data-testid="split-text" onMouseUp={onMouseUp} ref={textRef}>
-        {pieces.map((piece) => (
-          <span
-            className={`sl-mark zone-${piece.zone} ${piece.pending ? "pending" : ""} ${piece.heat ? "hot" : ""}`}
-            data-start={piece.start}
-            data-zh={piece.zh}
-            key={`${piece.start}-${piece.end}`}
-            style={piece.heat ? ({ "--heat": piece.heat.toFixed(3) } as React.CSSProperties) : undefined}
-            title={piece.heat !== null && heat ? `工作区 ${Math.round(piece.heat * 100)}% 的投稿有（共 ${heat.posts} 个）` : undefined}
-          >
-            {split.text.slice(piece.start, piece.end)}
-          </span>
-        ))}
+      <div className="sl-split-main">
+        {heat.length > 0 && (
+          <HeatBar scopes={heat} active={scope} enabled={showHeat} onToggle={() => setShowHeat(!showHeat)} onSelect={setScopeId} />
+        )}
+        <div
+          className={`sl-mark-text ${activeHeat ? "heat" : ""}`}
+          data-testid="split-text"
+          onMouseUp={() => handleMouseUp("main", mainRef.current, split.main)}
+          ref={mainRef}
+        >
+          <SplitPieces text={split.main.text} pieces={mainPieces} onHover={setHover} />
+        </div>
       </div>
+      {split.captions.length ? (
+        <div className="sl-split-captions">
+          {split.captions.map((capSplit, idx) => {
+            const isGirl = isGirlCaptionText(capSplit.text);
+            const pieces = captionPiecesList[idx] ?? [];
+            return (
+              <div className="sl-split-caption" key={idx}>
+                <div className="sl-split-caption-head">
+                  <strong>角色提示词 #{idx + 1}</strong>
+                  <span className="sl-muted">
+                    {isGirl ? "girl 块 · 拖选可标为画风角色块" : "boy 块 · 仅保留内容或丢弃"}
+                  </span>
+                </div>
+                <div
+                  className={`sl-mark-text ${activeHeat ? "heat" : ""}`}
+                  data-testid={`split-caption-${idx}`}
+                  onMouseUp={() => handleMouseUp(idx, captionRefs.current[idx] ?? null, capSplit)}
+                  ref={(el) => {
+                    captionRefs.current[idx] = el;
+                  }}
+                >
+                  <SplitPieces text={capSplit.text} pieces={pieces} onHover={setHover} />
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      ) : null}
+      {hover && activeHeat && <HeatTooltip hover={hover} scopes={heat} active={activeHeat} onClose={hideTooltip} />}
       <dl className="sl-split-result">
         <dt>前缀</dt>
         <dd>{tokensToText(result.prefix) || <span className="sl-muted">（空）</span>}</dd>
         <dt>后缀</dt>
         <dd>{tokensToText(result.suffix) || <span className="sl-muted">（空）</span>}</dd>
+        {charStyleTokens.length || split.captions.length ? (
+          <>
+            <dt>画风角色块</dt>
+            <dd>
+              {charStyleTokens.length ? (
+                `::character: ${tokensToText(charStyleTokens)}::`
+              ) : (
+                <span className="sl-muted">（空）</span>
+              )}
+            </dd>
+          </>
+        ) : null}
       </dl>
     </section>
   );

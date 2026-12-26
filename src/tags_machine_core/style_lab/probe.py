@@ -16,8 +16,11 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
+from tags_machine_core.novelai_seeds import RANDOM_SEED_MAX
+
 from .classify import token_category
 from .recipe import Recipe, RecipeToken
+from .regenerate import SeedSettings
 from .tokens import tokenize
 
 
@@ -60,7 +63,7 @@ class AblationUnit(BaseModel):
         return self
 
 
-class ProbeSettings(BaseModel):
+class ProbeSettings(SeedSettings):
     kind: Literal["swap", "ablation"]
     characters: list[SwapCharacter] = Field(default_factory=list, max_length=MAX_SWAP_CHARACTERS)
     replace_clothing: bool = True
@@ -69,13 +72,9 @@ class ProbeSettings(BaseModel):
     caption_index: int | None = Field(default=None, ge=0)
     units: list[AblationUnit] = Field(default_factory=list, max_length=MAX_ABLATION_UNITS)
     include_baseline: bool = True
-    seed_mode: Literal["source", "random", "fixed"] = "source"
-    seed: int | None = Field(default=None, ge=0, le=4294967295)
 
     @model_validator(mode="after")
     def _check(self) -> "ProbeSettings":
-        if self.seed_mode == "fixed" and self.seed is None:
-            raise ValueError("seed_mode=fixed requires seed")
         if self.kind == "swap" and not self.characters:
             raise ValueError("swap needs at least one character")
         if self.kind == "ablation":
@@ -87,11 +86,8 @@ class ProbeSettings(BaseModel):
 
 
 def probe_seed(settings: ProbeSettings, source_seed: int | None) -> int:
-    if settings.seed_mode == "fixed" and settings.seed is not None:
-        return settings.seed
-    if settings.seed_mode == "source" and source_seed is not None:
-        return int(source_seed)
-    return random.randint(0, 2**32 - 1)
+    seed = settings.base_seed(source_seed)
+    return seed if seed is not None else random.randint(0, RANDOM_SEED_MAX)
 
 
 def probe_variants(
@@ -255,13 +251,18 @@ def _tag_key(text: str) -> str:
 
 def ablate(recipe: Recipe, unit: AblationUnit) -> tuple[Recipe, dict[str, Any]]:
     ids = set(unit.token_ids)
-    style_ids = {token.id for token in (*recipe.prefix, *recipe.suffix)}
+    style_ids = {token.id for token in (*recipe.prefix, *recipe.suffix, *recipe.character_style)}
     missing = ids - style_ids
     if missing:
-        raise ValueError(f"消融的 token 不在画风前缀或后缀里（配方可能已经改过）：{', '.join(sorted(missing))}")
-    removed = [token.text for token in (*recipe.prefix, *recipe.suffix) if token.id in ids]
+        raise ValueError(f"消融的 token 不在画风区里（配方可能已经改过）：{', '.join(sorted(missing))}")
+    removed = [
+        token.text
+        for token in (*recipe.prefix, *recipe.suffix, *recipe.character_style)
+        if token.id in ids
+    ]
     prefix = [token for token in recipe.prefix if token.id not in ids]
     suffix = [token for token in recipe.suffix if token.id not in ids]
+    character_style = [token for token in recipe.character_style if token.id not in ids]
     if unit.remove:
         # 按 tag 去掉：块拆成 tag（拼回去文字不变），去掉文字相同的，每个只去一次。
         wanted = [_tag_key(text) for text in unit.remove]
@@ -278,9 +279,9 @@ def ablate(recipe: Recipe, unit: AblationUnit) -> tuple[Recipe, dict[str, Any]]:
                 kept.append(token)
             return kept
 
-        prefix, suffix = drop(prefix), drop(suffix)
+        prefix, suffix, character_style = drop(prefix), drop(suffix), drop(character_style)
         if pending:
-            raise ValueError(f"画风前缀、后缀里找不到这些 tag（配方可能已经改过）：{', '.join(pending)}")
+            raise ValueError(f"画风区里找不到这些 tag（配方可能已经改过）：{', '.join(pending)}")
     added = list(unit.add)
     if added:
         tokens = [_token(text, "probe") for text in added]
@@ -288,7 +289,9 @@ def ablate(recipe: Recipe, unit: AblationUnit) -> tuple[Recipe, dict[str, Any]]:
             prefix = [*prefix, *tokens]
         else:
             suffix = [*suffix, *tokens]
-    variant = recipe.model_copy(update={"prefix": prefix, "suffix": suffix})
+    variant = recipe.model_copy(
+        update={"prefix": prefix, "suffix": suffix, "character_style": character_style}
+    )
     meta: dict[str, Any] = {"label": unit.label, "role": "variant", "token_ids": sorted(ids), "removed": removed}
     if added:
         meta["added"] = added

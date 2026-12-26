@@ -781,6 +781,69 @@ class ContractCliAndRouteTest(unittest.TestCase):
         cloned_cli = json.loads(out.getvalue())
         self.assertTrue(cloned_cli["id"].endswith("_unlinked"))
 
+    def test_prompt_pitfalls_warns_without_errors(self):
+        created = self.client.post(
+            "/api/contracts",
+            json={"action_group": None, "characters": ["series/char_a"], "slug": "pitfalls"},
+        )
+        self.assertEqual(created.status_code, 200, created.text)
+        cid = created.json()["id"]
+        body = (
+            "## f01 负权与词根对冲\n"
+            "source: custom\n"
+            "characters: c1\n\n"
+            "```positive\n"
+            "char_a, 1girl, solo, soul_gem, after_sex, imminent_penetration, knees_up, wide_shot, face_focus\n"
+            "```\n\n"
+            "```negative\n"
+            "-2::text::, wedding ring, sex, penetration, tears\n"
+            "```\n\n"
+            "## f02 裁切与共享词误封\n"
+            "source: custom\n"
+            "characters: c1, c2\n\n"
+            "```positive\n"
+            "1girl, 1boy, pov, from_above, reaching_in_from_bottom_edge, penis, cowboy_shot, checkerboard_floor\n"
+            "```\n\n"
+            "```positive c1\n"
+            "girl, char_a, nude, discarded_clothes\n"
+            "```\n\n"
+            "```negative c1\n"
+            "penis\n"
+            "```\n\n"
+            "```positive c2\n"
+            "boy, headless_male, prone_bone\n"
+            "```\n\n"
+            "## f03 单女局部特写误带男主\n"
+            "source: custom\n"
+            "characters: c1\n\n"
+            "```positive\n"
+            "char_a, 1girl, 1boy, pussy_focus, on_bed, close_up, checkerboard_floor\n"
+            "```\n"
+        )
+        checked = self.client.post(f"/api/contracts/{cid}/import", json={"text": body}).json()
+        self.assertEqual(checked["issue_counts"]["error"], 0, checked["issues"])
+        pitfalls = [i for i in checked["issues"] if i["validator"] == "prompt_pitfalls"]
+        self.assertTrue(pitfalls)
+        self.assertTrue(all(i["severity"] == "warn" for i in pitfalls), pitfalls)
+        messages = "\n".join(i["message"] for i in pitfalls)
+        for keyword in (
+            "双重否定",
+            "soul_gem",
+            "after_sex",
+            "penetration",
+            "knees_up",
+            "远景词",
+            "tears/crying",
+            "共享词「penis」",
+            "discarded_clothes",
+            "近景裁切",
+            "headless_male",
+            "from_bottom_edge",
+            "pussy_focus",
+            "贴床近景",
+        ):
+            self.assertIn(keyword, messages)
+
 
 def create_app_for(config: Path, base: Path):
     from tags_machine_core.web.app import create_app

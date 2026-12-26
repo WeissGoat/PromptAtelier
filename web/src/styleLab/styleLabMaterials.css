@@ -371,10 +371,20 @@
 
 .sl-common {
   background: var(--surface);
-  border: 1px solid var(--sl-border);
-  border-radius: 8px;
-  margin-top: 14px;
-  padding: 8px 12px;
+  border-top: 1px solid var(--sl-border);
+  box-shadow: 0 -3px 12px rgb(0 0 0 / 7%);
+  display: flex;
+  flex-direction: column;
+  flex: 0 1 45%;
+  min-height: 0;
+}
+
+.sl-common-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 0 14px 12px;
 }
 
 .sl-common-head {
@@ -382,6 +392,12 @@
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
+  padding: 6px 14px;
+  border-bottom: 1px solid var(--sl-border);
+}
+
+.sl-common-head button {
+  margin-left: auto;
 }
 
 .sl-common-body {
@@ -638,6 +654,14 @@
   border: 1px solid var(--sl-accent-border);
   border-radius: 8px;
   padding: 8px 10px;
+}
+
+.sl-compare-pick-tools {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 6px;
 }
 
 .sl-common-targets {

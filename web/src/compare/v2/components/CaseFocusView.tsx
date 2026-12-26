@@ -11,6 +11,8 @@ import {
   resolveCellEffective,
   similarityTone,
 } from "../diffEngine";
+import { positionPeers } from "../pairPositions";
+import { ActualDiffBadge } from "./ActualDiffBadge";
 import type { CellRating, CompareExperiment, ComparePairItem, OpenCompareDetailPayload } from "../types";
 
 type CaseFocusViewProps = {
@@ -248,11 +250,14 @@ export function CaseFocusView({
                                   caseName: currentCase.name,
                                   leftVariantId: baselineVariant?.id,
                                   rightVariantId: variant.id,
-                                  left: { label: baselineVariant?.name || "基准", path: basePath },
+                                  positionPeers: positionPeers(currentCase, visibleVariants, row, variant.id, resolved),
+                                  left: { label: baselineVariant?.name || "基准", path: basePath,
+                                    prompt: currentCase.template.prompt, negative: currentCase.template.negative },
                                   right: {
                                     label: variant.name,
                                     path: cell.resultImage!.path,
                                     prompt: resolved.effectivePrompt,
+                                    negative: resolved.effectiveNegative,
                                     params: resolved.effectiveParams,
                                     vibe: resolved.effectiveVibe,
                                     actualDiff: resolved.actualDiff,
@@ -286,24 +291,20 @@ export function CaseFocusView({
                   <div className="cv2-cell-placeholder">
                     <button
                       className="cv2-btn secondary compact"
-                      disabled={isRunning || resolved.isNoOp}
+                      disabled={isRunning || resolved.isNoOp || Boolean(resolved.actualDiff.positionIssue)}
                       onClick={() =>
                         onRunCells([{ caseId: currentCase.id, variantId: variant.id }], false)
                       }
                       type="button"
                     >
-                      <Play size={11} /> {resolved.isNoOp ? "无实际差异" : "生成"}
+                      <Play size={11} /> {resolved.actualDiff.positionIssue ? "配方待确认" : resolved.isNoOp ? "无实际差异" : "生成"}
                     </button>
                   </div>
                 )}
               </div>
 
               <div className="cv2-badges-wrap">
-                {badges.map((b, i) => (
-                  <span className={`cv2-badge ${b.tone}`} key={i}>
-                    {b.text}
-                  </span>
-                ))}
+                {badges.map((badge, i) => <ActualDiffBadge badge={badge} key={i} />)}
               </div>
             </div>
           );

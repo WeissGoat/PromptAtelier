@@ -94,8 +94,10 @@ class RowFile:
             for key in ("actualDiff", "actualDiffKey", "diffKinds", "isNoOp"):
                 cell[key] = resolved[key]
             sig = resolved["effectiveSignature"]
-            runnable = not cell["isNoOp"] and sig not in seen
-            seen.add(sig)
+            blocked = bool(cell["actualDiff"].get("positionIssue"))
+            runnable = not blocked and not cell["isNoOp"] and sig not in seen
+            if not blocked:
+                seen.add(sig)
             done = cell.get("status") == "succeeded" and bool((cell.get("resultImage") or {}).get("path"))
             key = cell["actualDiffKey"]
             if cell["isNoOp"]:
@@ -206,12 +208,21 @@ class RowFile:
             kinds.update(_unpack(data)["diffKinds"])
         summary["experimentTags"] = _tags_for_kinds(kinds)
 
-    def update_header(self, patch, *, removed=(), additions=()):
+    def update_header(self, patch, *, removed=(), additions=(), rebound=()):
         with self.connection(write=True) as db:
             header, summary = self.meta(db)
             header.update(patch)
             if removed or additions:
                 self._edit_cases(db, header, summary, removed, additions)
+            if rebound:
+                header["layoutRevision"] = uuid4().hex
+                for case in rebound:
+                    seq, data = db.execute("SELECT seq,data FROM source WHERE cid=?", (case["id"],)).fetchone()
+                    exp = self._load(db, header, [(seq, data)])
+                    exp["cases"][0]["roleBinding"] = case.get("roleBinding")
+                    db.execute("UPDATE source SET data=? WHERE seq=?", (_pack(exp["cases"][0]), seq))
+                    self._rewrite_row(db, summary, seq, exp)
+                self._tags(db, header, summary)
             for k in ("name", "description", "activeJobId"):
                 if k in patch:
                     summary[k] = patch[k]
@@ -313,13 +324,13 @@ class RowFile:
         # Completed cells make up almost all historical runs. Read their flags only.
         with self.connection() as db:
             records = db.execute("""
-                SELECT s.cid, c.vid, c.dkey='__noop__', c.runnable, c.done,
+                SELECT s.cid, c.vid, c.dkey='__noop__', c.runnable, c.done, c.dkey LIKE 'PENDING:%',
                        CASE WHEN NOT c.done THEN c.data END
                 FROM cell AS c JOIN source AS s ON s.seq=c.seq ORDER BY c.seq,c.col
             """)
-            for cid, vid, noop, runnable, done, blob in records:
+            for cid, vid, noop, runnable, done, blocked, blob in records:
                 failed = not done and _unpack(blob).get("status") == "failed"
-                yield cid, vid, noop, not runnable, done, failed, None
+                yield cid, vid, noop, not runnable, done, failed, None, blocked
 
     @staticmethod
     def summary_records(db):

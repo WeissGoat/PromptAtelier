@@ -73,6 +73,7 @@ function zoneSources(left: Recipe, right: Recipe): ZoneSource[] {
     { id: "prefix", label: "画风前缀", style: true, tokens: (recipe) => recipe.prefix },
     { id: "subject", label: "主体", style: false, tokens: (recipe) => recipe.subject },
     { id: "suffix", label: "画风后缀", style: true, tokens: (recipe) => recipe.suffix },
+    { id: "character_style", label: "画风角色块", style: true, tokens: (recipe) => recipe.character_style ?? [] },
     { id: "negative", label: "画风负面", style: true, tokens: (recipe) => recipe.negative },
     { id: "dropped", label: "丢弃", style: false, tokens: (recipe) => recipe.dropped },
   ];

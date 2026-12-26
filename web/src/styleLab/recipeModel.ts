@@ -3,11 +3,11 @@
  * 配方里的一个 token 是一块（一整组提示词：划分时标出的原文、一块素材），不按 tag 分词；
  * 要按 tag 拆开时由用户显式操作（splitToken）。所有函数都返回新对象，不改动传入的配方。
  */
-import type { ImageRecord, Recipe, RecipeMaterial, RecipeToken, TagCategory } from "./api";
+import type { CharCaption, ImageRecord, Recipe, RecipeMaterial, RecipeToken, TagCategory } from "./api";
 import { DEFAULT_SEP, hasSeparator, innerTags, tokenize } from "./tokens";
 
-export type Zone = "prefix" | "subject" | "suffix" | "dropped";
-export const ZONES: Zone[] = ["prefix", "subject", "suffix", "dropped"];
+export type Zone = "prefix" | "subject" | "suffix" | "character_style" | "dropped";
+export const ZONES: Zone[] = ["prefix", "subject", "suffix", "character_style", "dropped"];
 export const STYLE_CATEGORIES: TagCategory[] = ["artist", "style", "quality", "meta"];
 export const SUBJECT_CATEGORIES: TagCategory[] = [
   "count",
@@ -150,7 +150,7 @@ export function textSplitOf(recipe: Recipe, sourcePrompt?: string | null, markUn
     if (at >= 0) claimed.push([at, at + piece.length]);
     return at;
   };
-  for (const zone of ["prefix", "suffix", "dropped"] as MarkZone[]) {
+  for (const zone of ["prefix", "suffix", "dropped"] as const) {
     for (const token of recipe[zone]) {
       const at = claim(token.text);
       if (at < 0) missing.push({ text: token.text, zone });
@@ -158,7 +158,9 @@ export function textSplitOf(recipe: Recipe, sourcePrompt?: string | null, markUn
     }
   }
   recipe.subject.forEach((token) => claim(token.text));
-  const resplit = markUnclaimed && (recipe.stage === "edit" || recipe.prefix.length + recipe.suffix.length + recipe.dropped.length > 0);
+  const resplit =
+    markUnclaimed &&
+    (recipe.stage === "edit" || recipe.prefix.length + recipe.suffix.length + (recipe.character_style?.length ?? 0) + recipe.dropped.length > 0);
   if (resplit) {
     let cursor = 0;
     for (const [a, b] of [...claimed].sort((x, y) => x[0] - y[0])) {
@@ -216,16 +218,169 @@ export function suggestTextMarks(
  * 文字相同的块沿用原来的 id 和来源；主体里原图之外的块（素材、手打的）留在主体末尾。
  */
 export function commitTextSplit(recipe: Recipe, split: TextSplit): Recipe {
+  return commitRecipeSplit(recipe, { main: split, captions: [] });
+}
+
+export type RecipeSplitDraft = { main: TextSplit; captions: TextSplit[] };
+
+const MALE_TAG_RE = /^(?:boy|boys|man|men|male|males|1boy|fat man|faceless male)$/i;
+const FEMALE_TAG_RE = /^(?:girl|girls|woman|women|female|females|1girl)$/i;
+
+function unwrapTag(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^-?\d+(?:\.\d+)?::/, "")
+    .replace(/::$/, "")
+    .replace(/^[\[\]{}()]+|[\[\]{}()]+$/g, "")
+    .replace(/_/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+}
+
+export function isGirlCaptionText(text: string): boolean {
+  const tags = text.split(",").map(unwrapTag).filter(Boolean);
+  if (!tags.length) return false;
+  const isMale = tags.some((t) => MALE_TAG_RE.test(t) || /\b(?:boy|man)\b/i.test(t));
+  const isFemale = tags.some((t) => FEMALE_TAG_RE.test(t) || /\b(?:girl|woman)\b/i.test(t));
+  return !(isMale && !isFemale);
+}
+
+/**
+ * 完整配方的划分起点：主提示词 + 原图各条角色提示词。
+ * 角色提示词里原本已划到画风角色块（character_style）的词会自动标回原位。
+ */
+export function recipeSplitOf(recipe: Recipe, sourcePrompt?: string | null, sourceCaptions?: CharCaption[]): RecipeSplitDraft {
+  const main = textSplitOf(recipe, sourcePrompt);
+  const charStyle = recipe.character_style ?? [];
+  const captionCount = Math.max(sourceCaptions?.length ?? 0, recipe.character.captions.length);
+  const claimedStyleTexts = new Set<string>();
+  const captions: TextSplit[] = [];
+
+  for (let index = 0; index < captionCount; index += 1) {
+    const savedCaption = recipe.character.captions[index];
+    const rawSource = sourceCaptions?.[index]?.positive?.trim();
+    const text = rawSource || tokensToText(savedCaption?.tokens ?? []);
+    const claimed: Array<[number, number]> = [];
+    const found: TextMark[] = [];
+    const free = (at: number, length: number) => !claimed.some(([a, b]) => a < at + length && b > at);
+    const find = (piece: string, boundary: boolean): number => {
+      let at = text.indexOf(piece);
+      while (at >= 0 && (!free(at, piece.length) || (boundary && !isBoundary(text, at, at + piece.length)))) {
+        at = text.indexOf(piece, at + 1);
+      }
+      return at;
+    };
+    const claim = (piece: string): number => {
+      let at = find(piece, true);
+      if (at < 0) at = find(piece, false);
+      if (at >= 0) claimed.push([at, at + piece.length]);
+      return at;
+    };
+
+    for (const token of charStyle) {
+      const at = claim(token.text);
+      if (at >= 0) {
+        found.push({ start: at, end: at + token.text.length, zone: "character_style" });
+        claimedStyleTexts.add(token.text);
+      }
+    }
+    (savedCaption?.tokens ?? []).forEach((token) => claim(token.text));
+
+    const resplit = Boolean(
+      rawSource && (recipe.stage === "edit" || charStyle.length > 0) && (savedCaption || charStyle.length > 0),
+    );
+    if (resplit) {
+      let cursor = 0;
+      for (const [a, b] of [...claimed].sort((x, y) => x[0] - y[0])) {
+        if (a > cursor && !isEdgeOnly(text.slice(cursor, a))) found.push({ start: cursor, end: a, zone: "dropped" });
+        cursor = Math.max(cursor, b);
+      }
+      if (cursor < text.length && !isEdgeOnly(text.slice(cursor))) found.push({ start: cursor, end: text.length, zone: "dropped" });
+    }
+    captions.push(
+      found.reduce<TextSplit>((split, mark) => markRange(split, mark.start, mark.end, mark.zone), { text, marks: [] }),
+    );
+  }
+
+  return { main, captions };
+}
+
+/** 对主提示词和 girl 角色提示词同时应用自动划分建议。 */
+export function suggestRecipeSplit(
+  draft: RecipeSplitDraft,
+  categories: Record<string, TagCategory>,
+  frequency: Map<string, number>,
+  perTag = false,
+): { split: RecipeSplitDraft; unsure: number } {
+  const mainResult = suggestTextMarks(draft.main, categories, frequency, perTag);
+  let unsure = mainResult.unsure;
+  const captions = draft.captions.map((capSplit) => {
+    if (!capSplit.text.trim() || !isGirlCaptionText(capSplit.text)) {
+      return capSplit;
+    }
+    const spans = tokenSpans(capSplit.text);
+    const suggestions = suggestZones(
+      spans.map((span, index) => ({ id: `c${index}`, text: span.text, sep: "", origins: [] })),
+      categories,
+      frequency,
+    );
+    const runs: Array<{ start: number; end: number; zone: Zone; last: number }> = [];
+    spans.forEach((span, index) => {
+      const suggestion = suggestions[`c${index}`];
+      const zone: Zone | null =
+        suggestion?.zone === "prefix" || suggestion?.zone === "suffix"
+          ? "character_style"
+          : suggestion?.zone ?? null;
+      if (!zone) {
+        unsure += 1;
+        return;
+      }
+      const run = runs[runs.length - 1];
+      if (!perTag && run && run.zone === zone && run.last === index - 1) {
+        run.end = span.end;
+        run.last = index;
+      } else {
+        runs.push({ start: span.start, end: span.end, zone, last: index });
+      }
+    });
+    return runs.reduce((current, run) => markRange(current, run.start, run.end, run.zone), capSplit);
+  });
+  return { split: { main: mainResult.split, captions }, unsure };
+}
+
+export function commitRecipeSplit(recipe: Recipe, draft: RecipeSplitDraft): Recipe {
+  const split = draft.main;
   const pool = new Map<string, RecipeToken[]>();
-  for (const token of [...recipe.prefix, ...recipe.subject, ...recipe.suffix, ...recipe.dropped]) {
+  for (const token of [
+    ...recipe.prefix,
+    ...recipe.subject,
+    ...recipe.suffix,
+    ...(recipe.character_style ?? []),
+    ...recipe.dropped,
+    ...characterTokens(recipe),
+  ]) {
     const list = pool.get(token.text) ?? [];
     list.push(token);
     pool.set(token.text, list);
   }
-  const zones: Record<Zone, RecipeToken[]> = { prefix: [], subject: [], suffix: [], dropped: [] };
+  const zones: Record<Zone, RecipeToken[]> = { prefix: [], subject: [], suffix: [], character_style: [], dropped: [] };
   const used = new Set<string>();
-  // 每个区上一块在原文里的结尾：同区的两块之间只隔着分隔符时（如 "a|b" 分开标），沿用原文的分隔符。
+  const seenCharStyle = new Set<string>();
   const lastEnd: Partial<Record<Zone, number>> = {};
+
+  const pushToken = (zone: Zone, text: string, sep: string, dedupeStyle = false) => {
+    if (dedupeStyle && zone === "character_style") {
+      const key = text.trim().toLowerCase().replace(/_/g, " ").replace(/\s+/g, " ");
+      if (seenCharStyle.has(key)) return;
+      seenCharStyle.add(key);
+    }
+    const reuse = pool.get(text)?.shift();
+    const next = reuse ? { ...reuse, sep } : { id: newTokenId(), text, sep, origins: [SOURCE_ORIGIN] };
+    used.add(next.id);
+    zones[zone].push(next);
+  };
+
   for (const segment of textSegments(split)) {
     const range = snapRange(split.text, segment.start, segment.end);
     if (!range) continue;
@@ -235,18 +390,69 @@ export function commitTextSplit(recipe: Recipe, split: TextSplit): Recipe {
     const gap = before === undefined ? "" : split.text.slice(before, start);
     const sep = gap && isEdgeOnly(gap) ? gap : "";
     lastEnd[segment.zone] = end;
-    const reuse = pool.get(text)?.shift();
-    const next = reuse ? { ...reuse, sep } : { id: newTokenId(), text, sep, origins: [SOURCE_ORIGIN] };
-    used.add(next.id);
-    zones[segment.zone].push(next);
+    pushToken(segment.zone, text, sep, true);
   }
+
+  const nextCaptions =
+    draft.captions.length > 0
+      ? draft.captions.map((capSplit, index) => {
+          const existing = recipe.character.captions[index];
+          const keptTokens: RecipeToken[] = [];
+          let lastContentEnd: number | undefined;
+          for (const segment of textSegments(capSplit)) {
+            const range = snapRange(capSplit.text, segment.start, segment.end);
+            if (!range) continue;
+            const [start, end] = range;
+            const text = capSplit.text.slice(start, end);
+            if (segment.zone === "subject") {
+              const gap = lastContentEnd === undefined ? "" : capSplit.text.slice(lastContentEnd, start);
+              const sep = gap && isEdgeOnly(gap) ? gap : "";
+              lastContentEnd = end;
+              const reuse = pool.get(text)?.shift();
+              const next = reuse ? { ...reuse, sep } : { id: newTokenId(), text, sep, origins: [SOURCE_ORIGIN] };
+              used.add(next.id);
+              keptTokens.push(next);
+            } else {
+              pushToken(segment.zone, text, "", true);
+            }
+          }
+          const extras = (existing?.tokens ?? []).filter(
+            (token) => !used.has(token.id) && token.origins.some((origin) => origin !== SOURCE_ORIGIN),
+          );
+          return {
+            ...(existing ?? { negative: [] }),
+            tokens: [...keptTokens, ...extras],
+            negative: existing?.negative ?? [],
+          };
+        })
+      : recipe.character.captions;
+
+  // 若画风角色块里有手改过的（未出现在任何源图文本里），重划分时保留它们。
+  const unmatchedCharStyle = (recipe.character_style ?? []).filter(
+    (token) => !used.has(token.id) && token.origins.some((origin) => origin !== SOURCE_ORIGIN),
+  );
+  for (const token of unmatchedCharStyle) {
+    const key = token.text.trim().toLowerCase().replace(/_/g, " ").replace(/\s+/g, " ");
+    if (!seenCharStyle.has(key)) {
+      seenCharStyle.add(key);
+      zones.character_style.push(token);
+    }
+  }
+
   const extras = recipe.subject.filter((token) => !used.has(token.id) && token.origins.some((origin) => origin !== SOURCE_ORIGIN));
+  const hasCaptionTokens = nextCaptions.some((caption) => caption.tokens.length > 0);
   return {
     ...recipe,
     prefix: zones.prefix,
     subject: [...zones.subject, ...extras],
     suffix: zones.suffix,
+    character_style: zones.character_style,
     dropped: zones.dropped,
+    character: {
+      ...recipe.character,
+      enabled: draft.captions.length > 0 ? recipe.character.enabled || hasCaptionTokens : recipe.character.enabled,
+      captions: nextCaptions,
+    },
     stage: "edit",
     locked: true,
   };
@@ -271,13 +477,27 @@ export function tokenCategory(text: string, categories: Record<string, TagCatego
   return [...counts.entries()].sort((a, b) => b[1] - a[1])[0][0];
 }
 
+export type FrequencyImage = Pick<ImageRecord, "id" | "rel_path" | "post" | "prompt" | "char_captions">;
+export type PostStats = { posts: number; frequency: Map<string, number> };
+
+/** 与后端 custom_groups.post_key 一致，来自不同目录的同名投稿分开计数。 */
+function postKey(image: FrequencyImage): string {
+  if (!image.post) return `image:${image.id}`;
+  const path = image.rel_path.replace(/\\/g, "/");
+  const slash = path.lastIndexOf("/");
+  return `post:${slash > 0 ? path.slice(0, slash) : image.post.dir_name}`;
+}
+
 /** 投稿级 tag 出现率：一个投稿算一次，多图投稿不会放大权重；没有投稿目录的散图（如拖进图片组的）每张各算一个。 */
-export function postFrequency(images: ImageRecord[]): Map<string, number> {
+export function postFrequency(images: FrequencyImage[]): PostStats {
   const posts = new Map<string, Set<string>>();
   for (const image of images) {
-    const key = image.post?.dir_name ?? image.id;
+    const key = postKey(image);
     const tags = posts.get(key) ?? new Set<string>();
-    tokenize(image.prompt).tokens.forEach((token) => innerTags(token.text).forEach((tag) => tags.add(tag)));
+    const texts = [image.prompt, ...(image.char_captions ?? []).map((caption) => caption.positive)];
+    texts.forEach((text) =>
+      tokenize(text).tokens.forEach((token) => innerTags(token.text).forEach((tag) => tags.add(tag))),
+    );
     posts.set(key, tags);
   }
   const counts = new Map<string, number>();
@@ -285,7 +505,7 @@ export function postFrequency(images: ImageRecord[]): Map<string, number> {
   const total = Math.max(1, posts.size);
   const frequency = new Map<string, number>();
   counts.forEach((count, tag) => frequency.set(tag, count / total));
-  return frequency;
+  return { posts: posts.size, frequency };
 }
 
 export function tokenFrequency(text: string, frequency: Map<string, number>): number {
@@ -383,8 +603,12 @@ export const categoryLabels: Record<TagCategory, string> = {
 
 export type TokenZone = Exclude<Zone, "dropped"> | "dropped";
 
+function zoneTokens(recipe: Recipe, zone: Zone): RecipeToken[] {
+  return recipe[zone] ?? [];
+}
+
 export function findZone(recipe: Recipe, id: string): Zone | null {
-  return ZONES.find((zone) => recipe[zone].some((token) => token.id === id)) ?? null;
+  return ZONES.find((zone) => zoneTokens(recipe, zone).some((token) => token.id === id)) ?? null;
 }
 
 /** 把一批块挪到某个区的开头或末尾（保持它们原来的相对顺序）；角色提示词里的块也能挪出来。 */
@@ -397,10 +621,11 @@ export function moveTokens(recipe: Recipe, ids: string[], zone: Zone, position: 
     return kept;
   };
   const next = { ...recipe } as Recipe;
-  for (const current of ZONES) next[current] = take(recipe[current]);
+  for (const current of ZONES) next[current] = take(zoneTokens(recipe, current));
   const captions = recipe.character.captions.map((caption) => ({ ...caption, tokens: take(caption.tokens) }));
   next.character = { ...recipe.character, captions };
-  next[zone] = position === "start" ? [...moving, ...next[zone]] : [...next[zone], ...moving];
+  const targetList = zoneTokens(next, zone);
+  next[zone] = position === "start" ? [...moving, ...targetList] : [...targetList, ...moving];
   return next;
 }
 
@@ -408,7 +633,7 @@ export function moveTokens(recipe: Recipe, ids: string[], zone: Zone, position: 
 export type BlockPlace = Zone | { caption: number };
 
 function blocksAt(recipe: Recipe, place: BlockPlace): RecipeToken[] {
-  return typeof place === "string" ? recipe[place] : recipe.character.captions[place.caption]?.tokens ?? [];
+  return typeof place === "string" ? zoneTokens(recipe, place) : recipe.character.captions[place.caption]?.tokens ?? [];
 }
 
 function withBlocks(recipe: Recipe, place: BlockPlace, list: RecipeToken[]): Recipe {
@@ -448,10 +673,11 @@ export function placeToken(recipe: Recipe, id: string, zone: Zone, index: number
   if (!fromZone) {
     return recipe;
   }
-  const token = recipe[fromZone].find((item) => item.id === id)!;
-  const next = { ...recipe, [fromZone]: recipe[fromZone].filter((item) => item.id !== id) } as Recipe;
-  const target = [...next[zone]];
-  const fromIndex = recipe[fromZone].findIndex((item) => item.id === id);
+  const sourceList = zoneTokens(recipe, fromZone);
+  const token = sourceList.find((item) => item.id === id)!;
+  const next = { ...recipe, [fromZone]: sourceList.filter((item) => item.id !== id) } as Recipe;
+  const target = [...zoneTokens(next, zone)];
+  const fromIndex = sourceList.findIndex((item) => item.id === id);
   const adjusted = fromZone === zone && fromIndex < index ? index - 1 : index;
   target.splice(Math.max(0, Math.min(adjusted, target.length)), 0, token);
   next[zone] = target;
@@ -562,7 +788,7 @@ export function restoreSourceSubject(recipe: Recipe, sourcePrompt: string): Reci
 /** 对配方里的每一串块（四个区、每条角色提示词的正向）做同一个变换。 */
 function mapLists(recipe: Recipe, fn: (list: RecipeToken[]) => RecipeToken[]): Recipe {
   const next = { ...recipe } as Recipe;
-  for (const zone of ZONES) next[zone] = fn(recipe[zone]);
+  for (const zone of ZONES) next[zone] = fn(zoneTokens(recipe, zone));
   next.character = {
     ...recipe.character,
     captions: recipe.character.captions.map((caption) => ({ ...caption, tokens: fn(caption.tokens) })),
@@ -571,7 +797,7 @@ function mapLists(recipe: Recipe, fn: (list: RecipeToken[]) => RecipeToken[]): R
 }
 
 export function findToken(recipe: Recipe, id: string): RecipeToken | null {
-  for (const list of [...ZONES.map((zone) => recipe[zone]), ...recipe.character.captions.map((caption) => caption.tokens)]) {
+  for (const list of [...ZONES.map((zone) => zoneTokens(recipe, zone)), ...recipe.character.captions.map((caption) => caption.tokens)]) {
     const token = list.find((item) => item.id === id);
     if (token) return token;
   }
@@ -595,7 +821,7 @@ export function editToken(recipe: Recipe, id: string, text: string): Recipe {
 }
 
 export function addBlock(recipe: Recipe, zone: Zone, text: string): Recipe {
-  return { ...recipe, [zone]: [...recipe[zone], ...textBlock(text)] };
+  return { ...recipe, [zone]: [...zoneTokens(recipe, zone), ...textBlock(text)] };
 }
 
 /** 同一串里选中的几块合成一块，放在第一块的位置，原来的分隔符照留。 */
@@ -643,11 +869,11 @@ export function dropStyleTags(recipe: Recipe, tags: string[]): Recipe {
   const pending = tags.map(key);
   const moving: string[] = [];
   let next = recipe;
-  for (const zone of ["prefix", "suffix"] as const) {
-    for (const block of recipe[zone]) {
+  for (const zone of ["prefix", "suffix", "character_style"] as const) {
+    for (const block of zoneTokens(recipe, zone)) {
       const parts = tokenize(block.text).tokens.map((part) => key(part.text));
       if (!parts.some((part) => pending.includes(part))) continue;
-      const split = splitInList(next[zone], block.id);
+      const split = splitInList(zoneTokens(next, zone), block.id);
       const start = split.findIndex((token) => token.id === block.id);
       split.slice(start, start + parts.length).forEach((token) => {
         const index = pending.indexOf(key(token.text));

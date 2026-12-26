@@ -14,6 +14,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { thumbUrl } from "../../../api/client";
 import type { ImageDetailItem, ImageDetailSeries } from "../../../components/ImageDetailDialog";
 import { fetchArtistDiffGroups } from "../api";
+import { ActualDiffBadge } from "./ActualDiffBadge";
 import {
   formatActualDiffBadges,
   formatActualDiffLabel,
@@ -161,11 +162,13 @@ export function DiffGroupView({
         left: {
           label: group.isBaseline ? "底图原图" : "对照组 / 基准",
           path: leftPath,
+          prompt: item.sourcePrompt, negative: item.sourceNegative,
         },
         right: {
           label: item.variantName,
           path: item.resultPath,
           prompt: item.effectivePrompt,
+          negative: item.effectiveNegative,
           params: item.effectiveParams,
           vibe: item.effectiveVibe,
           actualDiff: item.actualDiff,
@@ -397,6 +400,7 @@ export function DiffGroupView({
           const isCollapsed = collapsedKeys.has(group.key);
           const isNoOpGroup = group.key === "__noop__";
           const badges = formatActualDiffBadges(group.actualDiff, {
+            group: true,
             isBaseline: group.isBaseline,
             isNoOp: isNoOpGroup,
           });
@@ -426,11 +430,7 @@ export function DiffGroupView({
                   ) : null}
                   <div className="cv2-badges-wrap">
                     {badges.length > 0 ? (
-                      badges.map((b, i) => (
-                        <span className={`cv2-badge ${b.tone}`} key={i}>
-                          {b.text}
-                        </span>
-                      ))
+                      badges.map((badge, i) => <ActualDiffBadge badge={badge} key={i} />)
                     ) : (
                       <span className="cv2-badge muted">{group.label}</span>
                     )}
@@ -529,6 +529,11 @@ export function DiffGroupView({
                             </div>
                           )}
 
+                          {item.actualDiff?.roleChange && (
+                            <div className="cv2-badges-wrap cv2-role-words">
+                              {formatActualDiffBadges(item.actualDiff).map((badge, i) => <ActualDiffBadge key={i} badge={badge} />)}
+                            </div>
+                          )}
                           {compareBasePath && item.resultPath ? (
                             <div className="cv2-card-quick-actions">
                               {displayMode === "grid" ? (

@@ -132,3 +132,47 @@ class JobPersistenceTest(TestCase):
             manager.resume(job.id, lambda ctx: {})
         release.set()
         manager.wait(job.id, timeout=5)
+
+    def test_queue_key_serializes_fifo_and_supports_queued_cancel(self):
+        manager = JobManager()
+        order: list[str] = []
+        first_started = threading.Event()
+        release_first = threading.Event()
+        cancelled_ran = threading.Event()
+
+        def first_worker(ctx: JobContext):
+            order.append("first-start")
+            first_started.set()
+            release_first.wait(timeout=5)
+            order.append("first-end")
+            return {"n": 1}
+
+        def second_worker(ctx: JobContext):
+            cancelled_ran.set()
+            order.append("second")
+            return {"n": 2}
+
+        def third_worker(ctx: JobContext):
+            order.append("third")
+            return {"n": 3}
+
+        j1 = manager.submit("batch", first_worker, queue_key="generate-batch:novelai")
+        self.assertTrue(first_started.wait(timeout=5))
+        j2 = manager.submit("batch", second_worker, queue_key="generate-batch:novelai")
+        j3 = manager.submit("batch", third_worker, queue_key="generate-batch:novelai")
+        # 排队期间 j2、j3 为 queued
+        self.assertEqual(manager.get(j2.id).status, "queued")
+        self.assertEqual(manager.get(j3.id).status, "queued")
+
+        # 排队中取消 j2：立即变为 cancelled，不执行 worker
+        manager.cancel(j2.id)
+        self.assertEqual(manager.get(j2.id).status, "cancelled")
+
+        release_first.set()
+        manager.wait(j1.id, timeout=5)
+        manager.wait(j3.id, timeout=5)
+
+        self.assertFalse(cancelled_ran.is_set())
+        self.assertEqual(manager.get(j1.id).status, "succeeded")
+        self.assertEqual(manager.get(j3.id).status, "succeeded")
+        self.assertEqual(order, ["first-start", "first-end", "third"])

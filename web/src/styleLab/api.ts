@@ -1,4 +1,7 @@
 import { apiDelete, apiGet, apiPost, apiPut, apiUrl, ApiClientError } from "../api/client";
+import type { Seed } from "../generation/seed";
+
+export type { Seed } from "../generation/seed";
 
 export type PostInfo = {
   dir_name: string;
@@ -42,7 +45,7 @@ export type ImageRecord = {
   prompt: string;
   negative_prompt: string;
   char_captions: CharCaption[];
-  seed: number | null;
+  seed: Seed | null;
   steps: number | null;
   scale: number | null;
   cfg_rescale: number | null;
@@ -68,13 +71,16 @@ export type WorkspaceInfo = {
 
 export type ScanStats = { total: number; reused: number; read: number; failed: number };
 
+export type ImageCard = Pick<ImageRecord,
+  "id" | "path" | "rel_path" | "post" | "model" | "flags" | "vibe" | "seed" | "steps" | "scale" | "sampler" | "has_metadata"
+>;
+
 export type WorkspacePayload = {
   workspace: WorkspaceInfo;
   scanned_at: number | null;
-  images: ImageRecord[];
   scan?: ScanStats | null;
   analysis_job_id?: string | null;
-};
+} & ({ image_view: "cards"; images: ImageCard[] } | { image_view?: "full"; images: ImageRecord[] });
 
 export type ImageDetail = {
   image: ImageRecord;
@@ -97,7 +103,7 @@ export type RegenOverrides = Partial<{
 export type RegenSettings = {
   count: number;
   seed_mode: SeedMode;
-  seed: number | null;
+  seed: Seed | null;
   size_mode: SizeMode;
   width: number | null;
   height: number | null;
@@ -131,7 +137,7 @@ export type RunStatus = RunItemStatus | "partial";
 
 export type RunItem = {
   index: number;
-  seed: number;
+  seed: Seed;
   status: RunItemStatus;
   image_path?: string;
   error?: string;
@@ -168,15 +174,29 @@ export function listWorkspaces(): Promise<{ workspaces: WorkspaceInfo[] }> {
 }
 
 export function openFolder(root: string): Promise<WorkspacePayload> {
-  return apiPost(`${base}/workspaces`, { root });
+  return apiPost(`${base}/workspaces?compact=true`, { root });
 }
 
 export function createImageGroup(files: string[], name?: string): Promise<WorkspacePayload> {
-  return apiPost(`${base}/workspaces`, { files, name });
+  return apiPost(`${base}/workspaces?compact=true`, { files, name });
 }
 
 export function getWorkspace(id: string): Promise<WorkspacePayload> {
-  return apiGet(`${base}/workspaces/${encodeURIComponent(id)}`);
+  return apiGet(`${base}/workspaces/${encodeURIComponent(id)}?compact=true`);
+}
+
+export async function getWorkspaceRecords(id: string): Promise<ImageRecord[]> {
+  const data = await apiGet<{ images: ImageRecord[] }>(`${base}/workspaces/${encodeURIComponent(id)}`);
+  return data.images;
+}
+
+export function getWorkspacePrompts(id: string): Promise<Record<string, string>> {
+  return apiGet(`${base}/workspaces/${encodeURIComponent(id)}/prompts`);
+}
+
+export async function getSelectedRecord(workspaceId: string, imageId: string): Promise<ImageRecord> {
+  const url = `${base}/workspaces/${encodeURIComponent(workspaceId)}/images/${encodeURIComponent(imageId)}?raw=false`;
+  return (await apiGet<{ image: ImageRecord }>(url)).image;
 }
 
 export function renameWorkspace(id: string, name: string): Promise<{ workspace: WorkspaceInfo }> {
@@ -189,16 +209,16 @@ export function deleteWorkspace(id: string): Promise<{ removed: string; kind: Wo
 }
 
 export function rescanWorkspace(id: string): Promise<WorkspacePayload> {
-  return apiPost(`${base}/workspaces/${encodeURIComponent(id)}/scan`, {});
+  return apiPost(`${base}/workspaces/${encodeURIComponent(id)}/scan?compact=true`, {});
 }
 
 /** 从工作区移除图片：拖进来的副本会删掉，文件夹里的原图只是不再显示。 */
 export function removeImages(id: string, imageIds: string[]): Promise<WorkspacePayload & { removed: number }> {
-  return apiPost(`${base}/workspaces/${encodeURIComponent(id)}/images/remove`, { image_ids: imageIds });
+  return apiPost(`${base}/workspaces/${encodeURIComponent(id)}/images/remove?compact=true`, { image_ids: imageIds });
 }
 
 export function restoreImages(id: string): Promise<WorkspacePayload> {
-  return apiPost(`${base}/workspaces/${encodeURIComponent(id)}/images/restore`, {});
+  return apiPost(`${base}/workspaces/${encodeURIComponent(id)}/images/restore?compact=true`, {});
 }
 
 export async function uploadImages(id: string, files: File[]): Promise<WorkspacePayload> {
@@ -206,7 +226,7 @@ export async function uploadImages(id: string, files: File[]): Promise<Workspace
   for (const file of files) {
     form.append("files", file, file.name);
   }
-  const response = await fetch(apiUrl(`${base}/workspaces/${encodeURIComponent(id)}/upload`), {
+  const response = await fetch(apiUrl(`${base}/workspaces/${encodeURIComponent(id)}/upload?compact=true`), {
     method: "POST",
     body: form,
   });
@@ -375,6 +395,7 @@ export type Recipe = {
   prefix: RecipeToken[];
   subject: RecipeToken[];
   suffix: RecipeToken[];
+  character_style?: RecipeToken[];
   dropped: RecipeToken[];
   character: { enabled: boolean; captions: RecipeCaption[]; use_coords?: boolean; add_male_caption: boolean };
   /** 旧版本的配方和浏览器里的草稿备份没有这一项。 */
@@ -579,7 +600,7 @@ export type ArtistTestSettings = {
   characters: string[];
   actions: string[];
   seed_mode: SeedMode;
-  seed: number | null;
+  seed: Seed | null;
   width: number | null;
   height: number | null;
   /** 没有时按旧规则：给了宽高是 custom，否则 source。 */
@@ -671,7 +692,7 @@ export type ProbeSettings = {
   units: AblationUnit[];
   include_baseline: boolean;
   seed_mode: SeedMode;
-  seed: number | null;
+  seed: Seed | null;
 };
 
 export type ProbeItem = RunItem & {
@@ -709,6 +730,7 @@ export type GroupRef = { kind: "custom" | "auto"; id: string };
 export type PreparationState = {
   status: "needs_review" | "ready" | "stale" | "source_missing";
   reason?: string;
+  warnings?: string[];
   analysis_id?: string;
 };
 export type CustomGroup = {
@@ -749,18 +771,55 @@ export function saveCustomGroups(workspaceId: string, groups: CustomGroups): Pro
 }
 export type TestPlanItem = {
   id: string;
+  warnings?: string[];
+  seeds?: Seed[];
+  sizes?: { width: number; height: number }[];
   recipe_id: string;
   label: string;
   kind: "regenerate" | "recipe";
+  role?: "regenerate" | "baseline" | "variant";
   status: string;
   reused?: boolean;
   error?: string;
   run_id?: string;
   blocks_following?: boolean;
-  preview: { prompt: string; negative_prompt: string; seed: number; size: { width: number; height: number }; model: string };
+  preview: { prompt: string; negative_prompt: string; seed: Seed; size: { width: number; height: number }; model: string; char_captions?: { char_caption: string }[] };
+  matching_variants?: string[];
   results?: RunItem[];
 };
-export type TestPlan = {
+export type MaterialSelection = {
+  character_group?: string; action_group?: string;
+  character_count?: number; action_count?: number;
+};
+export type MaterialGroup = { id: string; count: number };
+export function listMaterialGroups(role: MaterialRole): Promise<{ groups: MaterialGroup[] }> {
+  return apiGet(`${base}/library/groups?role=${role}`);
+}
+export type MaterialSize = "source" | "random" | "portrait" | "landscape" | "square";
+export type PlanOptions = {
+  include_regenerate?: boolean;
+  include_baseline?: boolean;
+  material_size?: MaterialSize;
+};
+export function previewMaterialPlan(workspaceId: string, recipeIds: string[], limit: number | null, selection: MaterialSelection, imagesPerCombination = 1, options: PlanOptions = {}): Promise<TestPlan> {
+  return apiPost(`${ws(workspaceId)}/test-plans/preview`, {
+    recipe_ids: recipeIds, variant_limit: limit, selection, ...options,
+    ...(imagesPerCombination > 1 ? { images_per_combination: imagesPerCombination } : {}),
+  });
+}
+export type AnlasRange = { min_anlas: number; max_anlas: number };
+export type PlanAnlasEstimate = AnlasRange & {
+  tier: string | null;
+  is_opus: boolean | null;
+  recipes: (AnlasRange & { recipe_id: string; name: string })[];
+  notes: string[];
+};
+export type TestPlan = PlanOptions & {
+  anlas_estimate?: PlanAnlasEstimate;
+  selection?: MaterialSelection | null;
+  variant_limit?: number;
+  images_per_combination?: number;
+  one_round?: boolean;
   id: string;
   status: string;
   created_at: number;
@@ -768,13 +827,18 @@ export type TestPlan = {
   recipe_ids: string[];
   recipes: Record<string, { name: string; hash: string }>;
   shelf: MaterialShelf;
+  include_materials?: boolean;
   items: TestPlanItem[];
   missing_variants: string[];
   estimated_count: number;
   reuse_count: number;
 };
-export function createTestPlan(workspaceId: string, recipeIds: string[], includeMaterials: boolean): Promise<TestPlan> {
-  return apiPost(`${ws(workspaceId)}/test-plans`, { recipe_ids: recipeIds, include_materials: includeMaterials });
+export type TestVariant = { recipe_id: string; label: string; recipe: Recipe };
+export function createTestPlan(workspaceId: string, recipeIds: string[], includeMaterials: boolean, variants: TestVariant[], expectedMaterials?: RecipeMaterial[]): Promise<TestPlan> {
+  return apiPost(`${ws(workspaceId)}/test-plans`, {
+    recipe_ids: recipeIds, include_materials: includeMaterials, variants,
+    expected_materials: expectedMaterials, merge_duplicate_variants: true,
+  });
 }
 export function getTestPlan(workspaceId: string, id: string): Promise<TestPlan> {
   return apiGet(`${ws(workspaceId)}/test-plans/${encodeURIComponent(id)}`);

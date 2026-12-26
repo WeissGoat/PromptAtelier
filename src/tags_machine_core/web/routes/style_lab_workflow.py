@@ -6,19 +6,33 @@ from collections.abc import Callable
 from typing import Any
 
 from fastapi import APIRouter, Query, Request
+from pydantic import ConfigDict, Field
 
 from tags_machine_core.style_lab.custom_groups import (
     CustomGroups,
     CustomGroupStore,
     GroupConflictError,
 )
+from tags_machine_core.style_lab.material_tests import MaterialSelection, sample_pairs, select_cards
 from tags_machine_core.style_lab.preparation import PreparationService
-from tags_machine_core.style_lab.test_plans import TestPlanService
+from tags_machine_core.style_lab.test_plans import PlanOptions, TestPlanService
 
 from ..errors import ApiError
-from .style_lab import _service, _shelf, _workspace
+from .novelai import get_novelai_usage
+from .style_lab import _library, _service, _shelf, _web_seed, _web_seed_fields, _workspace, library_node
 
 router = APIRouter(prefix="/style-lab/workspaces/{workspace_id}")
+
+
+def _web_plan(plan):
+    result = TestPlanService.public(plan)
+    for item in result["items"]:
+        item["preview"] = _web_seed_fields(item["preview"])
+        if item.get("seeds"):
+            item["seeds"] = [_web_seed(seed) for seed in item["seeds"]]
+        if item.get("results"):
+            item["results"] = [_web_seed_fields(row) for row in item["results"]]
+    return result
 
 
 def _call(action: Callable[[], Any]):
@@ -84,25 +98,92 @@ def get_preparation(workspace_id: str, preparation_id: str, request: Request):
 def create_test_plan(workspace_id: str, data: dict[str, Any], request: Request):
     info = _workspace(request, workspace_id)
     service = TestPlanService(_service(request), info)
-    return _call(lambda: service.public(service.create(data, _shelf(request).load())))
+    return _call(lambda: _web_plan(service.create(
+        data, _shelf(request).load(), usage=get_novelai_usage(request)
+    )))
+
+
+class MaterialPlanRequest(PlanOptions):
+    model_config = ConfigDict(extra="forbid")
+    variant_limit: int | None = Field(default=3, ge=0, le=30, strict=True)
+    selection: MaterialSelection = Field(default_factory=MaterialSelection)
+
+
+@router.post("/test-plans/preview")
+def preview_material_plan(workspace_id: str, data: MaterialPlanRequest, request: Request):
+    info = _workspace(request, workspace_id)
+    service = TestPlanService(_service(request), info)
+
+    def preview():
+        shelf = _shelf(request).load()
+        selection = data.selection
+        index = (
+            _library(request)
+            if selection.character_group is not None or selection.action_group is not None
+            else None
+        )
+        cards = select_cards(index, shelf, selection) if data.variant_limit != 0 else []
+        shelf = shelf.model_copy(update={"materials": cards})
+        limit = data.variant_limit
+        if limit is None:
+            limit = max(
+                sum(card.role == role for card in cards) for role in ("character", "action")
+            )
+            if limit > 30:
+                raise ValueError("覆盖一轮超过 30 个组合，请缩小人物或动作的取用数量")
+        pairs = sample_pairs([card.model_dump() for card in cards], limit) if cards else []
+        tags = {}
+        for pair in pairs:
+            for card in pair:
+                key = (card["role"], card["ref"])
+                if key in tags:
+                    continue
+                sections = library_node(card["ref"], card["role"], request)["sections"]
+                tags[key] = list(
+                    dict.fromkeys(
+                        tag
+                        for section in sections
+                        for tag in section["tags"]
+                        if tag and tag not in card["excluded"]
+                    )
+                )
+                if not tags[key]:
+                    raise ValueError(f"素材「{card['name']}」没有可填入的词，请检查素材筛选")
+        body = data.model_dump(exclude={"selection"})
+        body.update(
+            variant_limit=limit, include_materials=bool(limit), merge_duplicate_variants=True
+        )
+        return _web_plan(
+            service.create(
+                body,
+                shelf,
+                usage=get_novelai_usage(request),
+                selection=selection.model_dump(exclude_none=True),
+                one_round=data.variant_limit is None,
+                pairs=pairs,
+                tags=tags,
+            )
+        )
+
+    return _call(preview)
 
 
 @router.get("/test-plans")
 def list_test_plans(workspace_id: str, request: Request):
     info = _workspace(request, workspace_id)
     service = TestPlanService(_service(request), info)
-    return _call(lambda: {"plans": [service.public(plan) for plan in service.list()]})
+    return _call(lambda: {"plans": [_web_plan(plan) for plan in service.list()]})
 
 
 @router.get("/test-plans/{plan_id}")
 def get_test_plan(workspace_id: str, plan_id: str, request: Request):
     info = _workspace(request, workspace_id)
     service = TestPlanService(_service(request), info)
-    return _call(lambda: service.public(service.get(plan_id)))
+    return _call(lambda: _web_plan(service.get(plan_id)))
 
 
 @router.post("/test-plans/{plan_id}/start")
 def start_test_plan(workspace_id: str, plan_id: str, request: Request):
     info = _workspace(request, workspace_id)
     service = TestPlanService(_service(request), info)
-    return _call(lambda: service.public(service.start(plan_id)))
+    return _call(lambda: _web_plan(service.start(plan_id)))

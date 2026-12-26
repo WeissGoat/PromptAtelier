@@ -1,6 +1,8 @@
 import { apiDelete, apiGet, apiPost, apiPut } from "../../api/client";
 import type { JobRecord } from "../../api/types";
 import type {
+  ActualCellDiff,
+  VariantSpec,
   CellOverride,
   CellRating,
   CellResult,
@@ -188,7 +190,25 @@ export async function computeCompareSimilarity(
   return apiPost(`/compare/v2/experiments/${encodeURIComponent(expId)}/compute-similarity`, { force });
 }
 
+export type PositionPreview = {
+  rolePreview?: boolean;
+  existingCount?: number;
+  counts: Record<"total" | "ready" | "pending" | "noop" | "duplicate" | "done", number>;
+  issues: { id: string; name: string; reason: string }[];
+  sample?: { id: string; status: string; roleBinding?: import("./types").RoleBinding | null; diff: ActualCellDiff; prompt: string; negative: string };
+};
+
+export function fetchPositionSpan(expId: string, caseId: string, section: string) {
+  const query = new URLSearchParams({ case_id: caseId, section });
+  return apiGet<{ span: [number, number] | null }>("/compare/v2/experiments/" + encodeURIComponent(expId) + "/positions/layout?" + query);
+}
+
+export function previewPositions(expId: string, variant: VariantSpec, caseId?: string) {
+  return apiPost<PositionPreview>("/compare/v2/experiments/" + encodeURIComponent(expId) + "/positions/preview", { variant, caseId });
+}
+
 export type InspectedImagePayload = {
+  node_refs?: import("./types").CompareTemplateV2["nodeRefs"];
   filename: string;
   source_path?: string | null;
   source_hash?: string | null;
@@ -219,6 +239,7 @@ export type InspectedImagePayload = {
 };
 
 export type ImportPathPreviewItem = {
+  positionIssues?: string[];
   name: string;
   filename: string;
   path?: string | null;

@@ -12,21 +12,21 @@ class NovelAIValidationTest(unittest.TestCase):
     def test_explicit_negative_seed_is_rejected(self):
         with self.assertRaisesRegex(
             ValueError,
-            "NovelAI parameter seed must be between 0 and 4294967295, got -1",
+            "NovelAI parameter seed must be between 0 and 18446744073709551615, got -1",
         ):
             self.adapter.build_request(self.bundle, seed=-1)
 
     def test_params_negative_seed_is_rejected(self):
         with self.assertRaisesRegex(
             ValueError,
-            "NovelAI parameter seed must be between 0 and 4294967295, got -1",
+            "NovelAI parameter seed must be between 0 and 18446744073709551615, got -1",
         ):
             self.adapter.build_request(self.bundle, params={"seed": -1})
 
     def test_params_seed_is_validated_even_when_explicit_seed_exists(self):
         with self.assertRaisesRegex(
             ValueError,
-            "NovelAI parameter seed must be between 0 and 4294967295, got -1",
+            "NovelAI parameter seed must be between 0 and 18446744073709551615, got -1",
         ):
             self.adapter.build_request(self.bundle, seed=123, params={"seed": -1})
 

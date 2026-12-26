@@ -281,6 +281,25 @@ class RegenerateTest(TestCase):
         with self.assertRaises(ValueError):
             RegenSettings(overrides={"prompt": "x"})
 
+    def test_all_style_lab_seed_modes_accept_the_same_uint64_values(self):
+        from tags_machine_core.style_lab.artist_test import ArtistTestSettings, plan_seed
+        from tags_machine_core.style_lab.probe import ProbeSettings, probe_seed
+
+        for value in (0, 6_193_685_524, 2**64 - 1):
+            for mode in ("source", "fixed"):
+                kwargs = {"seed_mode": mode, "seed": str(value) if mode == "fixed" else None}
+                source = value if mode == "source" else 123
+                self.assertEqual(plan_seeds(RegenSettings(**kwargs), source), [value])
+                probe = ProbeSettings(kind="ablation", units=[{"label": "a", "add": ["b"]}], **kwargs)
+                self.assertEqual(probe_seed(probe, source), value)
+                artist = ArtistTestSettings(kind="regression", artist="a", **kwargs)
+                self.assertEqual(plan_seed(artist, source, 456), value)
+        for invalid in (-1, 2**64, False, 1.5):
+            with self.assertRaises(ValueError):
+                RegenSettings(seed_mode="fixed", seed=invalid)
+        with self.assertRaises(ValueError):
+            plan_seeds(RegenSettings(count=2), 2**64 - 1)
+
     def test_plan_sizes_random_and_loop(self):
         from tags_machine_core.style_lab.regenerate import plan_sizes
 
@@ -812,3 +831,25 @@ class RecipeTest(TestCase):
         migrated = Recipe.model_validate(old).character
         self.assertEqual([tokens_text(c.tokens) for c in migrated.captions], ["girl"])
         self.assertNotIn("tokens", migrated.model_dump())
+
+    def test_character_style_bumps_version_and_emits_artist_block(self):
+        from tags_machine_core.style_lab.recipe import (
+            RecipeStore,
+            artist_node,
+            recipe_from_image,
+            style_signature,
+            tokens_from_text,
+        )
+
+        store = RecipeStore(self.tmp / ".stylelab")
+        base = recipe_from_image(self.record, name="测试角色块")
+        saved = store.create(base.model_copy(update={"stage": "edit", "locked": True}))
+        sig_before = style_signature(saved)
+        updated = store.save(
+            saved.model_copy(update={"character_style": tokens_from_text("1.2::cel shading::, crisp lineart")}),
+            base_version=1,
+        )
+        self.assertEqual(updated.version, 2)
+        self.assertNotEqual(sig_before, style_signature(updated))
+        node = artist_node(updated, source_path=self.record.path)["renderers"]["novelai"]
+        self.assertEqual(node["prompt_suffix"], ["::character: 1.2::cel shading::, crisp lineart::"])

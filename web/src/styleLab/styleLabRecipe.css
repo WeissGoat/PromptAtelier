@@ -48,6 +48,7 @@
   display: flex;
   flex-direction: column;
   gap: 3px;
+  min-width: 0;
   padding-bottom: 12px;
 }
 
@@ -70,6 +71,7 @@
   flex-direction: column;
   gap: 2px;
   margin-bottom: 4px;
+  min-width: 0;
 }
 
 .sl-group-row {
@@ -81,7 +83,9 @@
   font-size: 13px;
   gap: 6px;
   justify-content: space-between;
+  max-width: 100%;
   min-height: 28px;
+  min-width: 0;
   padding: 3px 8px;
   text-align: left;
 }
@@ -104,10 +108,134 @@
   margin-left: 12px;
 }
 
+/* 选择行和标记共用一行。多行的名称占满宽度，标记靠右放在说明文字旁。 */
+.sl-markable-row {
+  --sl-marks-space: 52px;
+  align-items: center;
+  display: grid;
+  flex: none;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.sl-markable-row > * {
+  grid-area: 1 / 1;
+}
+
+.sl-markable-row > .sl-group-row:not(.custom) {
+  padding-right: calc(var(--sl-marks-space) + 6px);
+}
+
+.sl-markable-row .sl-group-meta {
+  padding-right: var(--sl-marks-space);
+}
+
+.sl-item-marks {
+  display: flex;
+  gap: 2px;
+}
+
+.sl-markable-row > .sl-item-marks {
+  justify-self: end;
+  margin-right: 4px;
+}
+
+.sl-group-row.custom + .sl-item-marks {
+  align-self: end;
+  margin-bottom: 8px;
+}
+
+.sl-item-marks button {
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  color: var(--text-4);
+  font-size: 12px;
+  gap: 4px;
+  min-height: 24px;
+  min-width: 24px;
+  padding: 0;
+}
+
+.sl-item-marks.labeled {
+  gap: 6px;
+}
+
+.sl-item-marks.labeled button {
+  background: var(--surface);
+  border-color: var(--sl-border);
+  color: var(--text-2);
+  flex: 1;
+  min-height: 28px;
+}
+
+.sl-item-marks .sl-favorite:is(:hover, [aria-pressed="true"]) {
+  background: var(--sl-warn-bg);
+  border-color: var(--warning-border);
+  color: var(--sl-warn);
+}
+
+.sl-item-marks .sl-favorite[aria-pressed="true"] svg {
+  color: var(--warning);
+}
+
+.sl-item-marks .sl-adopted:is(:hover, [aria-pressed="true"]) {
+  background: var(--sl-ok-bg);
+  border-color: var(--success-border);
+  color: var(--sl-ok);
+}
+
+.sl-item-marks .sl-adopted[aria-pressed="true"] circle {
+  fill: currentColor;
+}
+
+.sl-item-marks .sl-adopted[aria-pressed="true"] path {
+  stroke: var(--sl-ok-bg);
+  stroke-width: 3;
+}
+
+.sl-group-row.custom {
+  align-items: flex-start;
+  padding: 5px 8px;
+  white-space: normal;
+}
+
+.sl-group-custom-text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.sl-group-custom-name {
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.sl-group-meta {
+  color: var(--sl-muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 400;
+  line-height: 1.3;
+}
+
 .sl-group-name {
+  flex: 1;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.sl-markable-row .sl-group-name {
+  display: -webkit-box;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
 }
 
 .sl-group-dates {
@@ -118,7 +246,12 @@
 
 .sl-group-modes {
   align-self: flex-start;
+  flex-wrap: wrap;
   margin: 2px 0 4px;
+}
+
+.sl-segmented.small.sl-group-modes button {
+  padding-inline: 6px;
 }
 
 /* 投稿多的时候单独滚动，下面的配方列表不被挤走。 */
@@ -141,7 +274,9 @@
 }
 
 .sl-bucket-text .sl-group-dates {
+  overflow-wrap: anywhere;
   padding-left: 0;
+  white-space: normal;
 }
 
 .sl-recipe-link {
@@ -149,20 +284,35 @@
   background: transparent;
   border: 1px solid transparent;
   border-radius: 6px;
-  display: flex;
+  display: grid;
   font-size: 13px;
-  gap: 6px;
-  min-height: 28px;
-  padding: 3px 8px;
+  gap: 2px 5px;
+  grid-template-columns: auto minmax(0, 1fr);
+  padding: 5px 8px;
   text-align: left;
   width: 100%;
 }
 
 .sl-recipe-link span:nth-child(2) {
-  flex: 1;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.sl-recipe-link .sl-count {
+  align-items: center;
+  display: flex;
+  font-size: 11px;
+  grid-column: 2;
+  margin: 0;
+  min-height: 20px;
+  padding-right: var(--sl-marks-space, 0);
+  white-space: normal;
+}
+
+.sl-recipe-link + .sl-item-marks {
+  align-self: end;
+  margin-bottom: 4px;
 }
 
 .sl-recipe-link:hover {
@@ -205,7 +355,8 @@
 }
 
 .sl-chip.zone-prefix,
-.sl-chip.zone-suffix {
+.sl-chip.zone-suffix,
+.sl-chip.zone-character_style {
   background: var(--sl-style-bg);
   border-color: var(--accent-muted);
   color: var(--accent-text);
@@ -225,7 +376,8 @@
 }
 
 .sl-chip.zone-prefix .sl-chip-zh,
-.sl-chip.zone-suffix .sl-chip-zh {
+.sl-chip.zone-suffix .sl-chip-zh,
+.sl-chip.zone-character_style .sl-chip-zh {
   color: var(--accent-text);
 }
 
@@ -256,6 +408,11 @@
 /* ---- 划分 ---- */
 
 .sl-split {
+  --heat-cold: #4077e2;
+  --heat-mid: #11a69c;
+  --heat-warm: #efa921;
+  --heat-hot: #eb543c;
+  container-type: inline-size;
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -265,7 +422,7 @@
   align-items: center;
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 6px;
 }
 
 .sl-split-legend {
@@ -348,6 +505,12 @@
   color: var(--violet-text);
 }
 
+.sl-mark-btn.zone-character_style {
+  background: var(--sl-style-bg);
+  border-color: var(--accent-muted);
+  color: var(--accent-text);
+}
+
 .sl-mark-text {
   background: var(--surface);
   border: 1px solid var(--sl-border);
@@ -375,6 +538,32 @@
   color: var(--violet-text);
 }
 
+.sl-mark.zone-character_style {
+  background: var(--sl-style-bg);
+  border-radius: 3px;
+  box-shadow: inset 0 -2px var(--violet);
+  color: var(--accent-text);
+}
+
+.sl-split-captions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sl-split-caption {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.sl-split-caption-head {
+  align-items: baseline;
+  display: flex;
+  font-size: 12px;
+  gap: 8px;
+}
+
 .sl-mark.zone-dropped {
   color: var(--sl-muted);
   text-decoration: line-through;
@@ -393,12 +582,48 @@
   box-shadow: inset 0 -2px var(--warning);
 }
 
-/* 热力图：每个 tag 上沿一条色条，从蓝（少见）经绿、黄到红（几乎每个投稿都有）；区的底色和下划线不变。 */
+/* 让色条留在字形上方，避开分区的底色和下划线。 */
 .sl-mark-text.heat .sl-mark.hot {
-  --heat-color: hsl(calc(225 - var(--heat, 0) * 225) 85% 48%);
   -webkit-box-decoration-break: clone;
-  background-image: linear-gradient(to bottom, var(--heat-color) 0 5px, transparent 5px);
+  background-image: linear-gradient(to bottom, var(--heat-color) 0 3px, transparent 3px);
   box-decoration-break: clone;
+  padding-top: 5px;
+}
+
+.sl-heat-bar {
+  align-items: center;
+  background: var(--surface);
+  border: 1px solid var(--sl-border);
+  border-bottom: 0;
+  border-radius: 8px 8px 0 0;
+  display: flex;
+  flex-wrap: wrap;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  gap: 6px 10px;
+  padding: 7px 12px;
+}
+
+.sl-heat-bar + .sl-mark-text {
+  border-radius: 0 0 8px 8px;
+}
+
+.sl-heat-scopes button.on {
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
+.sl-heat-scopes button span {
+  margin-left: 2px;
+}
+
+.sl-heat-name {
+  color: var(--sl-muted);
+  flex: 1 1 80px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .sl-heat-legend {
@@ -406,15 +631,99 @@
   color: var(--sl-muted);
   display: inline-flex;
   font-size: 11px;
-  gap: 4px;
+  gap: 6px;
+  margin-left: auto;
+  white-space: nowrap;
 }
 
 .sl-heat-legend i {
-  background: linear-gradient(to right, hsl(225 85% 48%), hsl(150 85% 40%), hsl(55 90% 48%), hsl(0 85% 48%));
+  background: linear-gradient(to right, var(--heat-cold), var(--heat-mid) 50%, var(--heat-warm) 75%, var(--heat-hot));
   border-radius: 3px;
   display: inline-block;
   height: 6px;
-  width: 64px;
+  width: 76px;
+}
+
+.sl-heat-tip {
+  background: var(--surface);
+  border: 1px solid var(--sl-border);
+  border-radius: 8px;
+  box-shadow: var(--shadow-lg);
+  color: var(--text-2);
+  display: grid;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  gap: 5px;
+  line-height: 1.4;
+  max-width: calc(100vw - 16px);
+  padding: 9px 12px;
+  pointer-events: none;
+  position: fixed;
+  transform: translate(-50%, 20px);
+  width: 260px;
+  z-index: 10;
+}
+
+.sl-heat-tip.above {
+  transform: translate(-50%, calc(-100% - 20px));
+}
+
+.sl-heat-tip strong {
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sl-heat-tip > div {
+  align-items: center;
+  display: grid;
+  gap: 8px;
+  grid-template-columns: 3em 1fr 5em 3.6em;
+  text-align: right;
+}
+
+.sl-heat-tip > div.on {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.sl-heat-tip span:first-child {
+  text-align: left;
+}
+
+.sl-heat-tip i {
+  background: var(--surface-3);
+  border-radius: 3px;
+  height: 5px;
+}
+
+.sl-heat-tip i::after {
+  background: var(--heat-color);
+  border-radius: inherit;
+  content: "";
+  display: block;
+  height: 100%;
+  width: calc(100% * var(--heat));
+}
+
+.sl-heat-tip small {
+  color: var(--sl-muted);
+  font-size: 11px;
+}
+
+@container (max-width: 650px) {
+  .sl-split-legend {
+    width: 100%;
+  }
+
+  .sl-heat-scopes + .sl-heat-name {
+    display: none;
+  }
+
+  .sl-heat-legend i {
+    width: 48px;
+  }
 }
 
 .sl-mark-pertag {
@@ -439,7 +748,8 @@
   overflow-wrap: anywhere;
 }
 
-.sl-legend.suffix {
+.sl-legend.suffix,
+.sl-legend.character_style {
   background: var(--danger-soft);
   color: var(--violet-text);
 }

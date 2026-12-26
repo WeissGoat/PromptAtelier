@@ -7,8 +7,9 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
+from tags_machine_core.clients.novelai import NovelAIClient
 from tags_machine_core.config import LLMConfig
-from tags_machine_core.contracts import GeneratedImage, GenerationResult
+from tags_machine_core.contracts import GeneratedImage, GenerationResult, RenderRequest
 from tags_machine_core.llm import LLMCache, LLMClient
 from tags_machine_core.web import create_app
 from tags_machine_core.web.routes import style_lab as style_lab_routes
@@ -88,6 +89,7 @@ class WebStyleLabTest(TestCase):
         write_nai_png(self.corpus / "origin" / "2026-01-12_2_b" / "2_p0.png", request_type="NativeInfillingRequest")
 
     def tearDown(self):
+        self.app.state.output_history.close()
         self.cache.close()
         self.temp_dir.cleanup()
 
@@ -103,6 +105,23 @@ class WebStyleLabTest(TestCase):
             if run["status"] not in {"queued", "running"} or time.time() > deadline:
                 return run
             time.sleep(0.05)
+
+    def test_large_workspace_cards_and_on_demand_metadata(self):
+        with patch.object(style_lab_routes, "_COMPACT_THRESHOLD", 1):
+            response = self.client.post("/api/style-lab/workspaces?compact=true", json={"root": str(self.corpus)})
+            cards = response.json()
+            url = f"/api/style-lab/workspaces/{cards['workspace']['id']}"
+            self.assertEqual(self.client.get(url + "?compact=true").json()["images"], cards["images"])
+        records = self.client.get(url).json()["images"]
+        prompts = self.client.get(url + "/prompts").json()
+        self.assertEqual(cards["image_view"], "cards")
+        self.assertEqual([card["id"] for card in cards["images"]], [record["id"] for record in records])
+        self.assertEqual(prompts, {record["id"]: record["prompt"] for record in records})
+        card = cards["images"][0]
+        self.assertNotIn("prompt", card)
+        self.assertNotIn("char_captions", card)
+        with patch.object(style_lab_routes, "read_source_parameters", side_effect=AssertionError):
+            self.assertEqual(self.client.get(f"{url}/images/{card['id']}?raw=false").json(), {"image": records[0]})
 
     def test_open_workspace_lists_images_and_serves_files(self):
         data = self._open()
@@ -484,6 +503,27 @@ class WebStyleLabTest(TestCase):
         self.assertEqual((item["label"], item["target"], item["seed"]), ("Miku", "角色提示词 #1", 7))
         self.assertEqual(item["added"], ["hatsune miku", "aqua hair"])
         self.assertEqual(item["compare"]["verdict"], "reference")
+
+    def test_v4_full_recipe_sends_character_boxes_once(self):
+        write_nai_png(
+            self.corpus / "origin" / "2026-01-13_3_v4" / "3_p0.png",
+            source="NovelAI Diffusion V4 37442FCA",
+        )
+        opened = self._open()
+        workspace_id = opened["workspace"]["id"]
+        image = next(item for item in opened["images"] if Path(item["path"]).name == "3_p0.png")
+        _, recipe = self._locked_recipe(workspace_id, image["id"])
+        service = self.app.state.style_lab_service
+        info = self.app.state.style_lab_store.get(workspace_id)
+        recipe_obj = service.recipes(info).get(recipe["id"])
+        request = service.recipe_render_request(info, recipe_obj, seed=5)
+
+        payload = NovelAIClient(access_token="offline").build_payload(RenderRequest.model_validate(request))
+        params = payload["parameters"]
+        self.assertEqual(payload["model"], "nai-diffusion-4-full")
+        self.assertNotIn("characterPrompts", params)
+        self.assertEqual(params["v4_prompt"]["caption"]["char_captions"][0]["char_caption"], "girl, silver hair")
+        self.assertEqual(params["v4_negative_prompt"]["caption"]["char_captions"][0]["char_caption"], "bad hands")
 
     def test_export_artist_then_regression_and_matrix(self):
         data = self._open()

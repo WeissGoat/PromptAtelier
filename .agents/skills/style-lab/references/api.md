@@ -44,7 +44,7 @@ from pathlib import Path
 
 data = json.loads(Path('runtime/stylelab/agent/task/base.json').read_text(encoding='utf-8-sig'))
 recipe = data['recipe']
-# 完成画风划分或生成一个内容变体，保留并发字段。
+# 保存基准配方的画风划分，保留并发字段。素材测试走 preview-plan。
 Path('runtime/stylelab/agent/task/preview.json').write_text(
     json.dumps({'recipe': recipe}, ensure_ascii=False, indent=2), encoding='utf-8')
 Path('runtime/stylelab/agent/task/save.json').write_text(
@@ -88,4 +88,4 @@ HTTP 错误形如 `{"error":{"code":"...","message":"...","details":{...}}}`。`
 - `src/tags_machine_core/style_lab/regenerate.py`：原参恢复、种子递增、尺寸。
 - `src/tags_machine_core/style_lab/service.py`：拼接、出图、查重、run 状态。
 - `src/tags_machine_core/style_lab/shelf.py`、`web/src/styleLab/materialShelf.ts`：全局选择。
-- `web/src/styleLab/recipeModel.ts`：划分/素材块/来源/位置；按来源移除素材不能自动清掉原图中的旧角色或旧动作。
+- `web/src/styleLab/recipeModel.ts` 定义素材块和摆放规则，`web/src/styleLab/testPlanMaterials.ts` 在填入素材前清空测试副本的主体及所有角色框内容。

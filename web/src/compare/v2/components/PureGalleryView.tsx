@@ -9,6 +9,7 @@ import {
   getCaseDuplicateMap,
   pickPrimarySimilarity,
 } from "../diffEngine";
+import { positionPeers } from "../pairPositions";
 import type {
   CellRating,
   CellResult,
@@ -424,12 +425,14 @@ export function PureGalleryView({
         experimentId: experiment.id,
         caseId: sc.id,
         caseName: sc.name,
+        positionPeers: positionPeers(sc, visibleVariants, row, variant.id, resolvedRight),
         leftVariantId: useSourceAsLeft ? undefined : baselineVariant?.id,
         rightVariantId: variant.id,
         left: {
           label: useSourceAsLeft ? "底图原图" : baselineVariant?.name || "对照组",
           path: leftPath,
           prompt: resolvedLeft?.effectivePrompt ?? sc.template.prompt,
+          negative: resolvedLeft?.effectiveNegative ?? sc.template.negative,
           params: resolvedLeft?.effectiveParams,
           vibe: resolvedLeft?.effectiveVibe,
           actualDiff: resolvedLeft?.actualDiff,
@@ -438,6 +441,7 @@ export function PureGalleryView({
           label: variant.name,
           path: rCell.resultImage.path,
           prompt: resolvedRight?.effectivePrompt,
+          negative: resolvedRight?.effectiveNegative,
           params: resolvedRight?.effectiveParams,
           vibe: resolvedRight?.effectiveVibe,
           actualDiff: resolvedRight?.actualDiff,
@@ -736,6 +740,8 @@ export function PureGalleryView({
                                 <Loader2 className="spinning" size={18} />
                                 <span>{cell.status === "running" ? "生成中" : "排队中"}</span>
                               </>
+                            ) : info?.resolved.actualDiff.positionIssue ? (
+                              <span title={info.resolved.actualDiff.positionIssue}>配方待确认</span>
                             ) : cell.status === "failed" ? (
                               <span>失败</span>
                             ) : isNoOp || isDup ? (

@@ -56,5 +56,10 @@ class GenerationClient:
             if not wait or result["status"] not in {"queued", "running", "cancelling"}:
                 return result
             if time.monotonic() >= deadline:
-                return {**result, "wait_timed_out": True}
+                return {
+                    **result,
+                    "wait_timed_out": True,
+                    "still_running": True,
+                    "hint": f"任务 {job_id} 仍在后台运行（状态 {result['status']}），切勿重新提交 generate；请继续用 `uv run tm-core contract job {job_id} --wait` 查看。",
+                }
             time.sleep(min(1, max(0, deadline - time.monotonic())))

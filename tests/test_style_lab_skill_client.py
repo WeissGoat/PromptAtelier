@@ -112,6 +112,45 @@ def test_cli_reads_bom_json_and_saves_full_response(tmp_path, monkeypatch, capsy
     assert json.loads(capsys.readouterr().out)["output"] == str(output.resolve())
 
 
+def test_preview_plan_submits_only_selection():
+    client = skill.Client("http://localhost:12345")
+    client.request = Mock(return_value={"status": "draft"})
+    client.preview_plan(
+        "w",
+        [],
+        ["parent"],
+        None,
+        images_per_combination=3,
+        material_size="portrait",
+        include_regenerate=False,
+        include_baseline=False,
+        character_group="series",
+        action_group="st_1",
+        character_count=2,
+        action_count=3,
+    )
+    client.request.assert_called_once_with(
+        "POST",
+        "/workspaces/w/test-plans/preview",
+        body={
+            "recipe_ids": [],
+            "group_ids": ["parent"],
+            "variant_limit": None,
+            "images_per_combination": 3,
+            "material_size": "portrait",
+            "include_regenerate": False,
+            "include_baseline": False,
+            "selection": {
+                "character_group": "series",
+                "action_group": "st_1",
+                "character_count": 2,
+                "action_count": 3,
+            },
+        },
+    )
+    client.session.close()
+
+
 def test_prepare_command_only_submits_preparation(tmp_path, monkeypatch):
     body_file = tmp_path / "prepare.json"
     body_file.write_text('{"id":"prep_one","recipes":[]}', encoding="utf-8")
@@ -201,6 +240,83 @@ def test_full_workflow_keeps_source_seed_generation_size_and_restores_baseline(t
             "preview"
         ]
         assert preview["char_captions"] == ["girl, silver hair"]
+        cards = []
+        for role, folder, tag in (
+            ("character", "角色", "green_hair"),
+            ("action", "动作改2", "waving"),
+        ):
+            node = design / folder / ("series" if role == "character" else "st_1") / role
+            node.mkdir(parents=True)
+            (node / "meta.yaml").write_text(
+                f"kind: {role}\nid: {role}\ntags:\n  positive: [{tag}, hat]\n", encoding="utf-8"
+            )
+            cards.append({"role": role, "ref": str(node), "name": role, "excluded": ["hat"]})
+        for selected in ([], cards[:1], cards[1:], cards):
+            client.request("PUT", "/shelf", body={"materials": selected})
+            plan = client.preview_plan(workspace, [baseline["id"]], [])
+            assert plan["status"] == "draft"
+            assert plan["estimated_count"] == 2 + bool(selected)
+            if selected:
+                variant = plan["items"][-1]
+                assert variant["role"] == "variant"
+                rendered = variant["preview"]
+                assert rendered["seed"] == 1234 and rendered["size"] == {"width": 64, "height": 96}
+                assert "sitting" not in rendered["prompt"] and "hat" not in rendered["prompt"]
+                assert ("waving" in rendered["prompt"]) == (cards[1] in selected)
+                assert [c["char_caption"] for c in rendered["char_captions"]] == (
+                    ["girl, green hair"] if cards[0] in selected else []
+                )
+                assert not variant["recipe_snapshot"]["character"]["captions"][0]["negative"]
+                assert variant["recipe_snapshot"]["materials"] == selected
+        for role, folder, group, count in (
+            ("character", "角色", "series", 2),
+            ("action", "动作改2", "st_1", 3),
+        ):
+            for i in range(1, count):
+                node = design / folder / group / (role + str(i))
+                node.mkdir(parents=True)
+                (node / "meta.yaml").write_text(
+                    f"kind: {role}\nid: {role}{i}\ntags:\n  positive: [{role}{i}]\n",
+                    encoding="utf8",
+                )
+        for role, group, count in (("character", "series", 2), ("action", "st_1", 3)):
+            assert {"id": group, "count": count} in client.request(
+                "GET", f"/library/groups?role={role}"
+            )["groups"]
+        selection = {
+            "character_group": "series",
+            "action_group": "st_1",
+            "character_count": 2,
+            "action_count": 3,
+        }
+        grouped = client.preview_plan(workspace, [baseline["id"]], [], 6, **selection)
+        assert grouped["selection"] == selection
+        assert grouped["estimated_count"] == 8
+        assert len({i["label"] for i in grouped["items"] if i["role"] == "variant"}) == 6
+        assert len(grouped["shelf"]["materials"]) == 5
+        assert len(client.request("GET", "/shelf")["materials"]) == 2
+        brief = skill.plan_summary(grouped)
+        assert brief["anlas_estimate"] == grouped["anlas_estimate"]
+        summary = json.dumps(brief)
+        assert (
+            "char_captions" not in summary
+            and "recipe_snapshot" not in summary
+            and "prompt" not in summary
+        )
+        with pytest.raises(skill.ApiError):
+            client.preview_plan(workspace, [baseline["id"]], [], 6, action_group="unknown")
+        with pytest.raises(skill.ApiError):
+            client.preview_plan(
+                workspace, [baseline["id"]], [], 6, character_group="series", character_count=3
+            )
+        assert (
+            client.preview_plan(
+                workspace, [baseline["id"]], [], 10, action_count=0, character_count=1
+            )["estimated_count"]
+            == 3
+        )
+        assert not captured
+        assert client.request("GET", recipe_path)["recipe"] == baseline
         settings = {"count": 1, "seed_mode": "source", "size_mode": "source", "overrides": {}}
 
         def generate(path, body):

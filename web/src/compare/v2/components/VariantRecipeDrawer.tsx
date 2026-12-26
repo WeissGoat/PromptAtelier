@@ -12,7 +12,9 @@ import {
 import { useEffect, useMemo, useState } from "react";
 
 import { computeTagDiff, tokenizePrompt } from "../../tagDiff";
-import { applyVariantTagDiff, formatVariantBadges, type SweepKind } from "../diffEngine";
+import { resolveCellEffective, formatVariantBadges, type SweepKind } from "../diffEngine";
+import { RoleEditor, type BindRole } from "./RoleEditor";
+import { PositionEditor, type PatchCell } from "./PositionEditor";
 import type { CompareExperiment, NumericOverride, VariantSpec, VibeOverride } from "../types";
 
 type VariantRecipeDrawerProps = {
@@ -20,6 +22,8 @@ type VariantRecipeDrawerProps = {
   sweepModalOpen: boolean;
   experiment: CompareExperiment;
   onClose: () => void;
+  onPatchCell?: PatchCell;
+  onBindRole?: BindRole;
   onCloseSweep: () => void;
   onAddVariant: (partial?: Partial<VariantSpec>) => string;
   onAddSweep: (kind: SweepKind, expression: string) => void;
@@ -41,6 +45,8 @@ export function VariantRecipeDrawer({
   onCloseSweep,
   onAddVariant,
   onAddSweep,
+  onPatchCell,
+  onBindRole,
   onUpdateVariant,
   onDuplicateVariant,
   onRemoveVariant,
@@ -95,7 +101,7 @@ export function VariantRecipeDrawer({
     const removed = parseTagList(nextRemoved);
     if (added.join(", ") === (original?.added ?? []).join(", ") &&
         removed.join(", ") === (original?.removed ?? []).join(", ")) return;
-    const hasRules = added.length || removed.length || original?.replaced?.length || original?.regexReplaces?.length;
+    const hasRules = added.length || removed.length || original?.replaced?.length || original?.regexReplaces?.length || original?.positionEdits?.length;
     onUpdateVariant(
       selectedVariant.id,
       { [key]: hasRules ? { ...original, added, removed } : undefined },
@@ -157,7 +163,7 @@ export function VariantRecipeDrawer({
     const targetCase = experiment.cases.find((c) => c.id === directCaseId) ?? experiment.cases[0];
     if (!targetCase) return;
     setDirectCaseId(targetCase.id);
-    setDirectPromptText(applyVariantTagDiff(targetCase.template.prompt || "", selectedVariant.promptDiff));
+    setDirectPromptText(resolveCellEffective(targetCase, selectedVariant).effectivePrompt);
     setExtractionError("");
     setDirectEditOpen(true);
   }
@@ -166,10 +172,10 @@ export function VariantRecipeDrawer({
     if (!selectedVariant) return;
     const targetCase = experiment.cases.find((c) => c.id === directCaseId) ?? experiment.cases[0];
     if (!targetCase) return;
-    const base = targetCase.template.prompt || "";
+    const base = resolveCellEffective(targetCase, { ...selectedVariant, promptDiff: undefined }).effectivePrompt;
     const target = tokenizePrompt(directPromptText).join(", ");
     const reproducesTarget = (recipe: VariantSpec["promptDiff"]) =>
-      tokenizePrompt(applyVariantTagDiff(base, recipe)).join(", ") === target;
+      tokenizePrompt(resolveCellEffective(targetCase, { ...selectedVariant, promptDiff: recipe }).effectivePrompt).join(", ") === target;
     if (reproducesTarget(selectedVariant.promptDiff)) {
       setDirectEditOpen(false);
       return;
@@ -183,7 +189,7 @@ export function VariantRecipeDrawer({
         replaced: removed.slice(0, count).map((from, index) => ({ from, to: added[index] })),
       };
       if (!reproducesTarget(recipe)) {
-        setExtractionError("当前增删和原位替换规则无法还原这段提示词的顺序，已保留原配方。");
+        setExtractionError("请用「提示词位置」选择连续词块和落点。已保留原配方。");
         return;
       }
     }
@@ -206,7 +212,7 @@ export function VariantRecipeDrawer({
           <div className="cv2-drawer-header">
             <div className="cv2-drawer-title">
               <strong>变体配方编辑器</strong>
-              <span className="cv2-hint">编辑任意列会自动应用到所有底图并实时重算每格实际 Diff</span>
+              <span className="cv2-hint">角色与位置修改先预览整列，应用后重新计算每格 Diff</span>
             </div>
             <div className="cv2-drawer-header-actions">
               <button
@@ -330,6 +336,15 @@ export function VariantRecipeDrawer({
                   </label>
                 </div>
 
+                {selectedVariant.role !== "baseline" && (
+                  <RoleEditor key={"role-" + selectedVariant.id} experiment={experiment} variant={selectedVariant}
+                    onBind={onBindRole} onUpdate={roleEdit => onUpdateVariant(selectedVariant.id, { roleEdit }, true)} />
+                )}
+                {selectedVariant.role !== "baseline" && (
+                  <PositionEditor key={selectedVariant.id} experiment={experiment} variant={selectedVariant}
+                    onUpdate={patch => onUpdateVariant(selectedVariant.id, patch, true)} onPatchCell={onPatchCell} />
+                )}
+
                 {/* Prompt Diff Section */}
                 <div className="cv2-editor-block">
                   <div className="cv2-block-header">
@@ -357,7 +372,7 @@ export function VariantRecipeDrawer({
                             const c = experiment.cases.find((item) => item.id === cid);
                             if (c) {
                               setDirectPromptText(
-                                applyVariantTagDiff(c.template.prompt || "", selectedVariant.promptDiff),
+                                resolveCellEffective(c, selectedVariant).effectivePrompt,
                               );
                             }
                           }}

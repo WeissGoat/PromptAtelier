@@ -20,7 +20,7 @@ import {
   type PieceMode,
   type PieceZone,
 } from "./ablationPieces";
-import type { ImageRecord, ProbeItem, ProbeRun, ProbeSettings, Recipe, RecipeMaterial, SeedMode } from "./api";
+import type { ImageRecord, ProbeItem, ProbeRun, ProbeSettings, Recipe, RecipeMaterial, Seed, SeedMode } from "./api";
 import { ACTIVE_RUN_STATUSES, runImageUrl, sourceImageUrl, startProbe } from "./api";
 import { DuplicateNotice, duplicateOf, type DuplicateRequest } from "./DuplicateNotice";
 import { formatTime, runStatusLabels } from "./format";
@@ -29,6 +29,7 @@ import { loadNode, nodeTags } from "./libraryNodes";
 import { useMaterialShelf } from "./materialShelf";
 import { materialsOf, materialTags } from "./recipeModel";
 import { Segmented } from "./RegenPanel";
+import { SeedInput } from "./SeedInput";
 
 const MAX_CHARACTERS = 4;
 const MAX_UNITS = 12;
@@ -63,7 +64,7 @@ export function ProbePanel({
 }: ProbePanelProps) {
   const [mode, setMode] = useState<ProbeSettings["kind"]>("swap");
   const [seedMode, setSeedMode] = useState<SeedMode>(source?.seed != null ? "source" : "random");
-  const [seed, setSeed] = useState<number | null>(null);
+  const [seed, setSeed] = useState<Seed | null>(null);
   const [picked, setPicked] = useState<string[]>([]);
   const [replaceClothing, setReplaceClothing] = useState(true);
   // "auto"、"subject" 或角色提示词的序号。
@@ -402,12 +403,7 @@ export function ProbePanel({
           value={seedMode}
         />
         {seedMode === "fixed" ? (
-          <input
-            aria-label="指定种子"
-            onChange={(event) => setSeed(event.target.value === "" ? null : Number(event.target.value))}
-            type="number"
-            value={seed ?? ""}
-          />
+          <SeedInput value={seed} onChange={setSeed} />
         ) : null}
         <span className="sl-muted">所有图共用这一个种子</span>
       </div>
@@ -481,7 +477,7 @@ function ProbeRunCard({
   const active = ACTIVE_RUN_STATUSES.has(run.status);
   const items = orderedProbeItems(run);
   const baseline = items.find((item) => item.role === "baseline");
-  const styleIds = new Set([...draft.prefix, ...draft.suffix].map((token) => token.id));
+  const styleIds = new Set([...draft.prefix, ...draft.suffix, ...(draft.character_style ?? [])].map((token) => token.id));
   const viewerItems: ViewerItem[] = [
     ...(source ? [sourceViewerItem(source)] : []),
     ...items.filter((item) => item.image_path).map((item) => runViewerItem(item.image_path!, item.label, item.seed)),

@@ -97,23 +97,110 @@ class Client:
             if time.monotonic() >= deadline:
                 return {**result, "wait_timed_out": True}
 
+    def resolve_material(self, material: dict) -> dict:
+        query = urlencode({"ref": material["ref"], "role": material["role"]})
+        sections = self.request("GET", f"/library/node?{query}")["sections"]
+        excluded = set(material.get("excluded", []))
+        tags = dict.fromkeys(
+            tag for section in sections for tag in section["tags"] if tag not in excluded
+        )
+        return {**material, "sections": sections, "tags": list(tags)}
+
     def materials(self) -> dict:
         shelf = self.request("GET", "/shelf")
-        resolved = []
-        for material in shelf.get("materials", []):
-            query = urlencode({"ref": material["ref"], "role": material["role"]})
-            node = self.request("GET", f"/library/node?{query}")
-            excluded = set(material.get("excluded", []))
-            tags = list(
-                dict.fromkeys(
-                    tag
-                    for section in node.get("sections", [])
-                    for tag in section["tags"]
-                    if tag not in excluded
-                )
+        return {
+            "shelf": shelf,
+            "materials": [self.resolve_material(card) for card in shelf["materials"]],
+        }
+
+    def preview_plan(
+        self,
+        workspace: str,
+        recipe_ids: list[str],
+        group_ids: list[str],
+        limit: int | None = 3,
+        *,
+        images_per_combination: int = 1,
+        material_size: str = "source",
+        include_regenerate: bool = True,
+        include_baseline: bool = True,
+        **selection,
+    ) -> dict:
+        if not recipe_ids and not group_ids:
+            raise ValueError("请用 --recipe 或 --group 指定测试对象")
+        return self.request(
+            "POST",
+            f"/workspaces/{quote(workspace, safe='')}/test-plans/preview",
+            body={
+                "recipe_ids": recipe_ids,
+                "group_ids": group_ids,
+                "variant_limit": limit,
+                **({"material_size": material_size} if material_size != "source" else {}),
+                **({} if include_regenerate else {"include_regenerate": False}),
+                **({} if include_baseline else {"include_baseline": False}),
+                **(
+                    {"images_per_combination": images_per_combination}
+                    if images_per_combination != 1
+                    else {}
+                ),
+                "selection": selection,
+            },
+        )
+
+
+def plan_summary(plan):
+    result = {
+        key: plan[key]
+        for key in (
+            "id",
+            "status",
+            "job_id",
+            "recipe_ids",
+            "selection",
+            "variant_limit",
+            "images_per_combination",
+            "material_size",
+            "include_regenerate",
+            "include_baseline",
+            "estimated_count",
+            "reuse_count",
+            "anlas_estimate",
+            "wait_timed_out",
+        )
+        if key in plan
+    }
+    result["items"] = []
+    for item in plan.get("items", []):
+        row = {
+            key: item[key]
+            for key in (
+                "role",
+                "recipe_id",
+                "label",
+                "status",
+                "run_id",
+                "blocks_following",
+                "warnings",
+                "matching_variants",
+                "seeds",
+                "sizes",
             )
-            resolved.append({**material, "sections": node.get("sections", []), "tags": tags})
-        return {"shelf": shelf, "materials": resolved}
+            if key in item
+        }
+        row.update(
+            {k: v for k, v in item.get("preview", {}).items() if k in ("seed", "size", "model")}
+        )
+        row["results"] = [
+            {
+                "status": r.get("status"),
+                "image_path": r.get("image_path"),
+                "seed": r.get("seed"),
+                "verdict": (r.get("compare") or {}).get("verdict"),
+            }
+            for r in item.get("results", [])
+        ]
+        result["items"].append(row)
+    return result
 
 
 def bounded_timeout(value: str) -> float:
@@ -142,6 +229,45 @@ def main(argv: list[str] | None = None) -> int:
     prepare.add_argument(
         "--body-file", type=Path, required=True, help="Preparation JSON with a stable id"
     )
+    preview = commands.add_parser(
+        "preview-plan", help="Build a test plan using the current shelf; preview only"
+    )
+    preview.add_argument("workspace")
+    preview.add_argument(
+        "--material-size", default="source",
+        choices=("source", "random", "portrait", "landscape", "square"),
+        help="Material images only. Random picks one standard size per image at preview.",
+    )
+    preview.add_argument("--skip-regenerate", action="store_true", help="Skip source replay")
+    preview.add_argument("--skip-baseline", action="store_true", help="Skip recipe baseline")
+    preview.add_argument(
+        "--recipe", action="append", default=[], help="Selected recipe id (repeatable)"
+    )
+    preview.add_argument(
+        "--group", action="append", default=[], help="Selected custom group id (repeatable)"
+    )
+    limits = preview.add_mutually_exclusive_group()
+    limits.add_argument(
+        "--one-round",
+        action="store_true",
+        help="Cycle the shorter side once through all members of the longer side",
+    )
+    preview.add_argument(
+        "--per-combination",
+        type=int,
+        default=1,
+        help="Images per pair (1..8), consecutive source seeds",
+    )
+    limits.add_argument(
+        "--limit", type=int, default=3, help="Material combinations per recipe (0..30, default 3)"
+    )
+    for role in ("character", "action"):
+        preview.add_argument(f"--{role}-group", help="Library folder group ID (default: shelf)")
+        preview.add_argument(
+            f"--{role}-count", type=int, help="Members to take (0 skips this role)"
+        )
+    groups = commands.add_parser("material-groups", help="List library group IDs and sizes")
+    groups.add_argument("role", choices=["character", "action"])
     start = commands.add_parser("start-plan", help="Explicitly start an existing test plan")
     start.add_argument("workspace")
     start.add_argument("plan_id")
@@ -178,6 +304,26 @@ def main(argv: list[str] | None = None) -> int:
                 result = client.request(
                     "POST", f"/workspaces/{quote(args.workspace, safe='')}/preparations", body=body
                 )
+            elif args.command == "preview-plan":
+                selection = {
+                    k: v
+                    for k, v in vars(args).items()
+                    if k in ("character_group", "action_group", "character_count", "action_count")
+                    and v is not None
+                }
+                result = client.preview_plan(
+                    args.workspace,
+                    args.recipe,
+                    args.group,
+                    None if args.one_round else args.limit,
+                    images_per_combination=args.per_combination,
+                    material_size=args.material_size,
+                    include_regenerate=not args.skip_regenerate,
+                    include_baseline=not args.skip_baseline,
+                    **selection,
+                )
+            elif args.command == "material-groups":
+                result = client.request("GET", f"/library/groups?role={args.role}")
             elif args.command == "start-plan":
                 result = client.request(
                     "POST",
@@ -186,6 +332,8 @@ def main(argv: list[str] | None = None) -> int:
                 )
             else:
                 result = client.materials()
+        if not args.output and args.command in ("preview-plan", "start-plan", "wait-plan"):
+            result = plan_summary(result)
         encoded = json.dumps(result, ensure_ascii=False, indent=2)
         if args.output:
             args.output.parent.mkdir(parents=True, exist_ok=True)

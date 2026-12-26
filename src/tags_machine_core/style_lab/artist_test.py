@@ -14,10 +14,13 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
+from tags_machine_core.novelai_seeds import RANDOM_SEED_MAX
+from tags_machine_core.renderers.novelai import _is_girl_character_caption
+
 from .classify import STYLE_CATEGORIES, token_category
 from .metadata import ImageRecord
 from .recipe import Recipe, RecipeCharacter, RecipeToken, captions_param, tokens_text
-from .regenerate import SizeMode
+from .regenerate import SeedSettings, SizeMode
 from .tokens import SEPARATORS, TokenList, inner_tags, serialize, tokenize
 
 
@@ -36,14 +39,12 @@ class MatrixCell(BaseModel):
     captions: RecipeCharacter = Field(default_factory=RecipeCharacter)
 
 
-class ArtistTestSettings(BaseModel):
+class ArtistTestSettings(SeedSettings):
     kind: Literal["regression", "matrix"]
     artist: str
     image_ids: list[str] = Field(default_factory=list, max_length=MAX_REGRESSION_IMAGES)
     characters: list[str] = Field(default_factory=list)
     actions: list[str] = Field(default_factory=list)
-    seed_mode: Literal["source", "random", "fixed"] = "source"
-    seed: int | None = Field(default=None, ge=0, le=4294967295)
     width: int | None = Field(default=None, ge=64, le=2048)
     height: int | None = Field(default=None, ge=64, le=2048)
     # 没写时按旧规则：给了宽高就是 custom，否则回归用原图尺寸、矩阵用默认竖图。
@@ -56,8 +57,6 @@ class ArtistTestSettings(BaseModel):
 
     @model_validator(mode="after")
     def _check(self) -> "ArtistTestSettings":
-        if self.seed_mode == "fixed" and self.seed is None:
-            raise ValueError("seed_mode=fixed requires seed")
         if (self.width is None) != (self.height is None):
             raise ValueError("width and height must be given together")
         if self.size_mode is None:
@@ -81,7 +80,9 @@ def _tag_norms(zones: tuple[list[RecipeToken], ...]) -> set[str]:
 
 
 def style_zones(recipe: Recipe, *, strip_dropped: bool = True) -> tuple[list[RecipeToken], ...]:
-    return (recipe.prefix, recipe.suffix, recipe.dropped) if strip_dropped else (recipe.prefix, recipe.suffix)
+    if strip_dropped:
+        return (recipe.prefix, recipe.suffix, recipe.character_style, recipe.dropped)
+    return (recipe.prefix, recipe.suffix, recipe.character_style)
 
 
 def style_blocks(recipe: Recipe, *, strip_dropped: bool = True) -> list[str]:
@@ -98,6 +99,11 @@ def style_norms(recipe: Recipe, *, strip_dropped: bool = True) -> set[str]:
 def subject_norms(recipe: Recipe, *, keep_dropped: bool = False) -> set[str]:
     """配方里手动留在主体（和留在内容里的丢弃）的 tag：分类说是风格也不去掉，以用户的划分为准。"""
     return _tag_norms((recipe.subject, recipe.dropped) if keep_dropped else (recipe.subject,))
+
+
+def caption_keep_norms(recipe: Recipe) -> set[str]:
+    """配方里手动留在角色提示词里的 tag：回归对照时从角色提示词剥离画风时保留它们。"""
+    return _tag_norms(tuple(caption.tokens for caption in recipe.character.captions))
 
 
 _SEPARATOR_CLASS = r"[,，|\n]"
@@ -175,27 +181,58 @@ def _post_order(image: ImageRecord) -> float:
 
 
 def plan_seed(settings: ArtistTestSettings, source_seed: int | None, shared: int) -> int:
-    if settings.seed_mode == "fixed" and settings.seed is not None:
-        return settings.seed
-    if settings.seed_mode == "source" and source_seed is not None:
-        return int(source_seed)
-    return shared
+    seed = settings.base_seed(source_seed)
+    return seed if seed is not None else shared
 
 
 def shared_random_seed() -> int:
-    return random.randint(0, 2**32 - 1)
+    return random.randint(0, RANDOM_SEED_MAX)
+
+
+def strip_regression_captions(
+    recipe: Recipe,
+    record: ImageRecord,
+    norms: set[str],
+    categories: dict[str, str],
+    *,
+    blocks: list[str] | None = None,
+) -> tuple[list[dict[str, str]], list[str]]:
+    """当配方含画风角色块时，剥离回归图 girl 角色提示词里的画风词，避免与导出画风重复叠加。"""
+    captions: list[dict[str, str]] = []
+    removed: list[str] = []
+    keep = caption_keep_norms(recipe)
+    strip_girl_style = bool(recipe.character_style)
+    for caption in record.char_captions:
+        if not caption.positive.strip():
+            continue
+        positive = caption.positive
+        if strip_girl_style and _is_girl_character_caption(positive):
+            positive, char_removed = strip_style(positive, norms, categories, keep, blocks=blocks)
+            removed.extend(char_removed)
+        if positive.strip():
+            captions.append({"positive": positive, "negative": caption.negative})
+    return captions, removed
 
 
 def regression_payload(
-    settings: ArtistTestSettings, record: ImageRecord, subject: str, seed: int, size: tuple[int, int] | None = None
+    settings: ArtistTestSettings,
+    record: ImageRecord,
+    subject: str,
+    seed: int,
+    size: tuple[int, int] | None = None,
+    *,
+    char_captions: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     params: dict[str, Any] = {"size": "custom", "n_samples": 1}
     # 角色提示词照搬原图（全部条目），不再按计数自动补男角色，和原图一致。
-    captions = [
-        {"positive": caption.positive, "negative": caption.negative}
-        for caption in record.char_captions
-        if caption.positive.strip()
-    ]
+    if char_captions is not None:
+        captions = [item for item in char_captions if str(item.get("positive") or "").strip()]
+    else:
+        captions = [
+            {"positive": caption.positive, "negative": caption.negative}
+            for caption in record.char_captions
+            if caption.positive.strip()
+        ]
     if captions:
         params["character_prompts"] = {"mode": "explicit", "captions": captions, "add_male_caption": False}
     return {

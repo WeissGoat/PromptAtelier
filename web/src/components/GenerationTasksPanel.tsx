@@ -1,11 +1,10 @@
-import { AlertTriangle, ChevronDown, ChevronRight, CircleStop, FolderOpen, Loader2, Play, RefreshCw } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AlertTriangle, ChevronDown, ChevronLeft, ChevronRight, CircleStop, FolderOpen, Loader2, Play, RefreshCw, X } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import { apiGet, apiPost, errorMessage, thumbUrl } from "../api/client";
 import { describeJobProgress } from "../comfyui/jobProgress";
 import { formatDuration, formatImageTiming } from "../generation/timing";
 import {
-  BACKGROUND_BATCH_JOB,
   BACKGROUND_RUNS_CHANGED,
   itemProgressJob,
   resumeBackgroundBatch,
@@ -14,6 +13,7 @@ import {
 } from "../generation/backgroundRun";
 import { loadTileSize, tileGridStyle, tileSizes, type TileSize } from "../generation/tileSize";
 import type { ImageDetailItem } from "./ImageDetailDialog";
+import { TaskFilters, defaultFilters, taskQuery, type TaskPage } from "./TaskFilters";
 import { TileSizeToggle } from "./TileSizeToggle";
 
 const activeStatuses = new Set(["queued", "running", "cancelling"]);
@@ -41,6 +41,7 @@ const PAGE_SIZE = 8;
 export type OpenImages = (selection: { items: ImageDetailItem[]; index: number }) => void;
 
 type Props = {
+  contractId?: string;
   onOpenImage: OpenImages;
   pollIntervalMs?: number;
 };
@@ -50,7 +51,7 @@ function formatClock(seconds: number | undefined): string {
   const date = new Date(seconds * 1000);
   const today = new Date();
   const time = date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-  return date.toDateString() === today.toDateString() ? time : `${date.getMonth() + 1}/${date.getDate()} ${time}`;
+  return date.toDateString() === today.toDateString() ? time : `${date.toLocaleDateString("zh-CN")} ${time}`;
 }
 
 /** Compare 任务里各项之间真正不同的维度；图下只显示这些，相同的维度放到任务标题里不重复。 */
@@ -138,9 +139,11 @@ function ItemTiles({ job, item, caption, thumbSize, imageIndexes, onOpen }: Tile
   );
 }
 
-function TaskCard({ job, open, tileSize, onToggle, onCancel, onResume, onOpenImage }: {
+function TaskCard({ job, open, pending, byUpdate, tileSize, onToggle, onCancel, onResume, onOpenImage }: {
   job: BackgroundBatchJob;
   open: boolean;
+  pending: boolean;
+  byUpdate: boolean;
   tileSize: TileSize;
   onToggle(): void;
   onCancel(id: string): void;
@@ -179,9 +182,17 @@ function TaskCard({ job, open, tileSize, onToggle, onCancel, onResume, onOpenIma
     : (counts?.succeeded ?? 0);
   const percent = total ? Math.round((completed / total) * 100) : 0;
   const reusedCount = useMemo(() => items.filter((item) => item.cache_hit).length, [items]);
-  const canResume = !active && leftover > 0 && Boolean(result);
+  const canResume = !active && (job.can_resume ?? (leftover > 0));
+  const failedItems = items.filter((item) => item.status === "failed");
+  const failure = failedItems[0];
+  const failureLabel = failedItems.slice(0, 3).map((item) => item.labels?.frame || item.label || `#${item.index + 1}`).join("、");
   const running = items.find((item) => item.status === "running");
-  const duration = !active && job.created_at && job.updated_at ? job.updated_at - job.created_at : null;
+  const created = formatClock(job.created_at);
+  const updated = formatClock(job.updated_at);
+  // 旧任务可能隔了几天才继续，只累计每项实际执行的时间。
+  const duration = active ? 0 : items.reduce((sum, item) => sum + (
+    item.started_at && item.finished_at ? Math.max(0, item.finished_at - item.started_at) : 0
+  ), 0);
   const thumb = tileSizes[tileSize].thumb;
   const openAt = (index: number) => onOpenImage({ items: detailItems, index });
 
@@ -234,22 +245,22 @@ function TaskCard({ job, open, tileSize, onToggle, onCancel, onResume, onOpenIma
         <button aria-expanded={open} className="task-card-toggle" onClick={onToggle} type="button">
           {open ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
           {result?.kind && kindLabels[result.kind] ? <span className="task-kind">{kindLabels[result.kind]}</span> : null}
-          <strong>{result?.label ?? job.id}</strong>
+          <strong title={result?.label}>{result?.label ?? job.id}</strong>
         </button>
         <span className={`status-pill task-status-${displayStatus}`}>{statusLabels[displayStatus] ?? displayStatus}</span>
-        <small className="task-card-time">
-          {formatClock(job.created_at)}
-          {duration && duration > 0 ? ` · 用时 ${formatDuration(duration)}` : ""}
+        <small className="task-card-time" title={[`提交 ${created}`, updated && `更新 ${updated}`].filter(Boolean).join(" · ")}>
+          {byUpdate && updated ? `更新 ${updated}` : created && `提交 ${created}`}
+          {duration > 0 ? ` · 用时 ${formatDuration(duration)}` : ""}
         </small>
         <div className="task-card-actions">
           {active ? (
-            <button disabled={job.status === "cancelling"} onClick={() => onCancel(job.id)} title="跑完当前这张后停止，剩下的不再执行" type="button">
+            <button disabled={pending || job.status === "cancelling"} onClick={() => onCancel(job.id)} title="跑完当前这张后停止，剩下的不再执行" type="button">
               <CircleStop size={15} /> 停止
             </button>
           ) : null}
           {canResume ? (
-            <button onClick={() => onResume(job.id)} title="在原任务里继续没成功的项，图片写回原目录" type="button">
-              <Play size={15} /> 继续剩余 {leftover} 项
+            <button className="task-resume" disabled={pending} onClick={() => onResume(job.id)} title="跳过已成功的项，图片写回原目录" type="button">
+              <Play size={14} /> {leftover ? `继续剩余 ${leftover} 项` : "继续任务"}
             </button>
           ) : null}
           {images.length ? (
@@ -271,13 +282,23 @@ function TaskCard({ job, open, tileSize, onToggle, onCancel, onResume, onOpenIma
           </small>
         </div>
       ) : null}
-      {job.status === "interrupted" ? (
+      {!open && failure ? (
+        <div className="task-failure" title={failure.error || ""}>
+          <AlertTriangle size={13} />
+          <span>{failureLabel}{failedItems.length > 3 ? " 等" : ""} · {failure.error || "失败"}</span>
+        </div>
+      ) : null}
+      {job.status === "interrupted" && canResume ? (
         <div className="task-notice">Web 后端重启时这个任务还没跑完；已出的图都在，点「继续剩余」接着跑。</div>
       ) : null}
-      {job.status === "failed" && job.error && !items.some((item) => item.status === "failed") ? <div className="field-error">{job.error}</div> : null}
+      {!active && !canResume && (leftover > 0 || (!result && job.status !== "succeeded")) ? (
+        <div className="task-notice">缺少原始请求，无法继续此任务。</div>
+      ) : null}
+      {job.status === "failed" && job.error && !failure ? <div className="field-error">{job.error}</div> : null}
       {folderError ? <div className="field-error">{folderError}</div> : null}
       {open ? (
         <div className="task-card-body">
+          <small className="task-shared">任务 ID {job.id}{result?.output_dir ? ` · ${result.output_dir}` : ""}</small>
           {shared ? <small className="task-shared">共同：{shared}</small> : null}
           {sections.groups.map((section) => (
             <section className="task-group" key={section.key}>
@@ -317,91 +338,167 @@ function TaskCard({ job, open, tileSize, onToggle, onCancel, onResume, onOpenIma
  * 出图任务：所有出图都交给 Web 后端排队跑，这里只看任务。
  * 任务记录存在后端（输出根目录/.web/jobs），刷新网页、关掉网页、重启后端都还在。
  */
-export function GenerationTasksPanel({ onOpenImage, pollIntervalMs = 1500 }: Props) {
-  const [jobs, setJobs] = useState<BackgroundBatchJob[]>([]);
+export function GenerationTasksPanel({ contractId, onOpenImage, pollIntervalMs = 1500 }: Props) {
+  const [data, setData] = useState<(TaskPage & { url: string })>();
   const [error, setError] = useState("");
-  const [limit, setLimit] = useState(PAGE_SIZE);
+  const [actionError, setActionError] = useState("");
+  const [pending, setPending] = useState<string>();
+  const [resumed, setResumed] = useState<string>();
+  const [filters, setFilters] = useState(defaultFilters);
+  const [page, setPage] = useState(0);
+  const [version, setVersion] = useState(0);
   const [tileSize, setTileSize] = useState<TileSize>(loadTileSize);
-  // 用户手动展开 / 收起过的任务；没动过的按默认（最新一个和正在跑的展开）。
   const [toggled, setToggled] = useState<Record<string, boolean>>({});
-  const [loaded, setLoaded] = useState(false);
-  const timer = useRef<number | null>(null);
-  const mounted = useRef(true);
-
-  const refresh = useCallback(async () => {
-    if (timer.current !== null) {
-      window.clearTimeout(timer.current);
-      timer.current = null;
-    }
-    try {
-      const response = await apiGet<{ jobs: BackgroundBatchJob[] }>(`/jobs?name=${BACKGROUND_BATCH_JOB}&limit=${limit + 1}`);
-      if (!mounted.current) return;
-      setJobs(response.jobs);
-      setError("");
-      if (response.jobs.some((job) => activeStatuses.has(job.status))) {
-        timer.current = window.setTimeout(() => void refresh(), pollIntervalMs);
-      }
-    } catch (requestError) {
-      if (mounted.current) setError(errorMessage(requestError));
-    } finally {
-      if (mounted.current) setLoaded(true);
-    }
-  }, [limit, pollIntervalMs]);
+  const panel = useRef<HTMLElement>(null);
+  const legacy = !!data && !data.counts;
+  const filtered = filters.scope !== "all" || !!(filters.text.trim() || filters.start || filters.end) || filters.sort !== defaultFilters.sort;
+  const url = legacy ? taskQuery(defaultFilters, 0, (page + 1) * PAGE_SIZE + 1) : taskQuery(filters, page, PAGE_SIZE, contractId);
+  const searching = !legacy && data?.url !== url;
+  const invalidDates = !!filters.end && filters.start > filters.end;
+  const refresh = () => setVersion((current) => current + 1);
 
   useEffect(() => {
-    mounted.current = true;
-    void refresh();
-    const onChanged = () => void refresh();
-    window.addEventListener(BACKGROUND_RUNS_CHANGED, onChanged);
-    return () => {
-      mounted.current = false;
-      window.removeEventListener(BACKGROUND_RUNS_CHANGED, onChanged);
-      if (timer.current !== null) window.clearTimeout(timer.current);
-    };
-  }, [refresh]);
+    window.addEventListener(BACKGROUND_RUNS_CHANGED, refresh);
+    return () => window.removeEventListener(BACKGROUND_RUNS_CHANGED, refresh);
+  }, []);
 
-  async function act(request: () => Promise<unknown>) {
-    try {
-      await request();
-    } catch (requestError) {
-      setError(errorMessage(requestError));
+  useEffect(() => {
+    if (invalidDates) return;
+    let ignore = false;
+    let timer: number;
+    async function load() {
+      try {
+        const response = await apiGet<TaskPage>(url);
+        if (ignore) return;
+        if (contractId && response.contract_id !== contractId) {
+          setData(undefined);
+          setError("当前后端尚不支持按契约筛选，请重启 Web 后端后刷新任务。");
+          return;
+        }
+        setError("");
+        setData({ ...response, url });
+        if (response.counts && !response.jobs.length && page > 0) {
+          setPage(Math.max(0, Math.ceil(response.counts[filters.scope] / PAGE_SIZE) - 1));
+          return;
+        }
+        if (response.has_active ?? response.jobs.some((job) => activeStatuses.has(job.status))) {
+          timer = window.setTimeout(load, pollIntervalMs);
+        }
+      } catch (requestError) {
+        if (!ignore) setError(errorMessage(requestError));
+      }
     }
-    void refresh();
+    if (filters.text) timer = window.setTimeout(load, 220);
+    else void load();
+    return () => {
+      ignore = true;
+      window.clearTimeout(timer);
+    };
+  }, [url, page, filters.scope, filters.text, invalidDates, version, pollIntervalMs, contractId]);
+
+  function changeFilters(next: typeof filters) {
+    setPage(0);
+    setFilters(next);
+    setResumed(undefined);
+    setActionError("");
   }
 
-  const shown = jobs.slice(0, limit);
+  function goToPage(next: number) {
+    setPage(next);
+    panel.current?.scrollIntoView?.({ block: "start" });
+  }
+
+  async function act(id: string, action: "resume" | "cancel") {
+    setPending(id);
+    setActionError("");
+    setResumed(undefined);
+    try {
+      if (action === "resume") {
+        await resumeBackgroundBatch(id);
+        if (filters.scope === "all" && filters.sort === "updated" && !legacy) setPage(0);
+        setResumed(id);
+        panel.current?.scrollIntoView?.({ block: "start" });
+      } else {
+        await apiPost(`/jobs/${encodeURIComponent(id)}/cancel`, {});
+        refresh();
+      }
+    } catch (requestError) {
+      setActionError(errorMessage(requestError));
+      refresh();
+    } finally {
+      setPending(undefined);
+    }
+  }
+
+  const jobs = searching ? [] : data?.jobs ?? [];
+  const shown = legacy ? jobs.slice(0, (page + 1) * PAGE_SIZE) : jobs;
+  const pages = searching ? 0 : Math.ceil((data?.counts?.[filters.scope] ?? 0) / PAGE_SIZE);
+  const pagination = pages > 1 && (
+    <div className="task-pagination">
+      <button className="btn-sm" disabled={!page} aria-label="上一页" type="button" onClick={() => goToPage(page - 1)}><ChevronLeft size={14} /></button>
+      <span>{page + 1} / {pages}</span>
+      <button className="btn-sm" disabled={page + 1 >= pages} aria-label="下一页" type="button" onClick={() => goToPage(page + 1)}><ChevronRight size={14} /></button>
+    </div>
+  );
   return (
-    <section className="generation-tasks" aria-label="出图任务">
+    <section className="generation-tasks" aria-label={contractId ? "当前契约的出图任务" : "出图任务"} ref={panel}>
       <div className="section-title-row">
         <div>
-          <h3>出图任务</h3>
-          <small>在 Web 后端排队逐张跑；刷新、关掉网页或重启后端都不会丢，全部图片也在「出图历史」里。</small>
+          <h3 title={contractId}>{contractId ? "当前契约的出图任务" : "出图任务"}</h3>
+          <small>继续时跳过已成功的项，图片写回原目录。</small>
         </div>
         <div className="button-row task-toolbar">
           <TileSizeToggle onChange={setTileSize} value={tileSize} />
-          <button aria-label="刷新任务" onClick={() => void refresh()} title="刷新" type="button"><RefreshCw size={15} /></button>
+          <button aria-label="刷新任务" onClick={refresh} title="刷新" type="button"><RefreshCw size={15} /></button>
         </div>
       </div>
-      {error ? <div className="alert error-alert">{error}</div> : null}
-      {loaded && !shown.length && !error ? <div className="task-empty">还没有出图任务。点上面的 Generate 或 Compare Generate 开始。</div> : null}
-      {shown.map((job, index) => (
-        <TaskCard
-          job={job}
-          key={job.id}
-          onCancel={(id) => void act(() => apiPost(`/jobs/${encodeURIComponent(id)}/cancel`, {}))}
-          onOpenImage={onOpenImage}
-          onResume={(id) => void act(() => resumeBackgroundBatch(id))}
-          onToggle={() => setToggled((current) => ({
-            ...current,
-            [job.id]: !(current[job.id] ?? (index === 0 || activeStatuses.has(job.status))),
-          }))}
-          open={toggled[job.id] ?? (index === 0 || activeStatuses.has(job.status))}
-          tileSize={tileSize}
-        />
-      ))}
-      {jobs.length > limit ? (
-        <button className="inline-button task-more" onClick={() => setLimit((current) => current + PAGE_SIZE)} type="button">显示更早的任务</button>
-      ) : null}
+      {legacy ? <small className="task-notice">当前后端仅支持最近 100 条，重启新版 Web 后端后可搜索旧任务。</small> : (
+        <TaskFilters value={filters} counts={data?.counts} onChange={changeFilters} />
+      )}
+      {invalidDates && <div className="field-error">开始日期不能晚于结束日期。</div>}
+      {error && <div className="alert error-alert">{error}</div>}
+      {actionError && <div role="alert" className="alert error-alert">{actionError}</div>}
+      {resumed && !legacy && (
+        <div className="task-feedback" role="status">
+          已提交继续 · {resumed}
+          <button className="btn-sm" type="button" onClick={() => changeFilters({ ...defaultFilters, text: resumed })}>查看进度</button>
+          <button className="btn-sm btn-ghost" aria-label="关闭提示" type="button" onClick={() => setResumed(undefined)}><X size={14} /></button>
+        </div>
+      )}
+      {!legacy && (filtered || pages > 1) && (
+        <div className="task-results">
+          {data?.oldest_at && <span>最早记录 {new Date(data.oldest_at * 1000).toLocaleDateString("zh-CN")}</span>}
+          {filtered && <button className="btn-sm btn-ghost" type="button" onClick={() => changeFilters(defaultFilters)}>重置筛选</button>}
+          {pagination}
+        </div>
+      )}
+      {searching && !error && !invalidDates && <small role="status">正在查找任务…</small>}
+      {data && !searching && !shown.length && !error && !invalidDates && (
+        <div className="task-empty">{filtered
+          ? "没有符合条件的任务。可以放宽筛选，已清理的任务无法直接继续。"
+          : contractId ? "当前契约还没有出图任务。" : "还没有出图任务。点上面的 Generate 或 Compare Generate 开始。"}</div>
+      )}
+      {!invalidDates && shown.map((job, index) => {
+        const open = toggled[job.id] ?? (activeStatuses.has(job.status) || (index === 0 && ((!filtered && !page) || shown.length === 1)));
+        return (
+          <TaskCard
+            job={job}
+            key={job.id}
+            byUpdate={!legacy && filters.sort === "updated"}
+            pending={!!pending}
+            onCancel={(id) => void act(id, "cancel")}
+            onOpenImage={onOpenImage}
+            onResume={(id) => void act(id, "resume")}
+            onToggle={() => setToggled((current) => ({ ...current, [job.id]: !open }))}
+            open={open}
+            tileSize={tileSize}
+          />
+        );
+      })}
+      {shown.length > 1 && pagination}
+      {legacy && jobs.length > shown.length && (
+        <button className="inline-button task-more" onClick={() => setPage(page + 1)} type="button">显示更早的任务</button>
+      )}
     </section>
   );
 }
