@@ -2,7 +2,7 @@ import { ArrowLeft, FlaskConical, GitCompareArrows, Play, Save, Trash2 } from "l
 import { useCallback, useEffect, useMemo, useState } from "react";
 
 import { errorMessage } from "../api/client";
-import { customAsStyleGroup } from "./customGroups";
+import { recipeGroups } from "./recipeGroups";
 import type {
   ArtistExport,
   CustomGroups,
@@ -38,12 +38,15 @@ import { DuplicateNotice, duplicateOf, type DuplicateRequest } from "./Duplicate
 import { ExportDialog } from "./ExportDialog";
 import { fileName, formatTime, generationSize, modelLabel } from "./format";
 import { sourceViewerItem, useImageViewer } from "./ImageViewer";
+import { ItemMarks, MarkableRow, styleGroupKey, useItemMarks } from "./ItemMarks";
 import { LibraryPanel } from "./LibraryPanel";
 import { ProbePanel } from "./ProbePanel";
 import { RecipeCompareDialog } from "./RecipeCompare";
 import { RecipeHistory, type HistoryEntry } from "./RecipeHistory";
-import { dropStyleTags, moveTokens, normalizeRecipe, postFrequency } from "./recipeModel";
+import { dropStyleTags, moveTokens, normalizeRecipe } from "./recipeModel";
+import { useRecipeFrequencies } from "./usePostFrequency";
 import { RecipeEditor } from "./RecipeEditor";
+import { SeedInput } from "./SeedInput";
 import { styleChanged } from "./recipeVersions";
 import { defaultRegenSettings, Segmented, SIZE_MODE_HINTS, SIZE_PRESETS } from "./RegenPanel";
 import { RunPanel } from "./RunPanel";
@@ -128,6 +131,7 @@ export function RecipeWorkspace({
   onDeleted,
 }: RecipeWorkspaceProps) {
   const viewer = useImageViewer();
+  const marks = useItemMarks(workspaceId);
   const [saved, setSaved] = useState<Recipe | null>(null);
   const [draft, setDraft] = useState<Recipe | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -179,33 +183,12 @@ export function RecipeWorkspace({
   }, [workspaceId, recipeId]);
 
   const source = useMemo(() => images.find((image) => image.id === draft?.source_image_id) ?? null, [images, draft?.source_image_id]);
-  const group = useMemo(() => {
-    if (draft?.source_group?.kind === "custom") {
-      const found = customGroups?.groups.find((item) => item.id === draft.source_group?.id);
-      return found && customGroups ? customAsStyleGroup(found, customGroups) : null;
-    }
-    const groupId = draft?.source_group?.id ?? draft?.group_id;
-    for (const item of groups) {
-      if (groupId && (item.id === groupId || item.children.some((child) => child.id === groupId))) return item;
-    }
-    return groups.find((item) => source && item.image_ids.includes(source.id)) ?? null;
-  }, [groups, customGroups, draft?.source_group, draft?.group_id, source]);
-  // 配方可能挂在某个变体（子分组）上：回归对照只从这个变体里挑图。
-  const groupImageIds = useMemo(() => {
-    if (!group) return draft?.source_group?.kind === "custom" ? [] : null;
-    const child = group.children.find((item) => item.id === (draft?.source_group?.id ?? draft?.group_id));
-    return (child ?? group).image_ids;
-  }, [group, draft?.group_id]);
-  const frequency = useMemo(() => {
-    const ids = new Set(group?.image_ids ?? (draft?.source_group?.kind === "custom" ? [] : images.map((image) => image.id)));
-    return postFrequency(images.filter((image) => ids.has(image.id)));
-  }, [group, images, draft?.source_group?.kind]);
-
-  // 划分时的热力图看整个工作区（不只是所属分组）。
-  const heat = useMemo(
-    () => ({ frequency: postFrequency(images), posts: new Set(images.map((image) => image.post?.dir_name ?? image.id)).size }),
-    [images],
+  const resolved = useMemo(
+    () => recipeGroups(draft?.source_group, draft?.group_id, source?.id, groups, customGroups),
+    [draft?.source_group, draft?.group_id, source?.id, groups, customGroups],
   );
+  const { group, regressionIds } = resolved;
+  const { heat, frequency, statsFailure } = useRecipeFrequencies(images, resolved, draft?.stage);
 
   const dirty = Boolean(draft && saved && JSON.stringify(draft) !== JSON.stringify(saved));
   const isNew = saved?.version === 0;
@@ -397,6 +380,10 @@ export function RecipeWorkspace({
           onChange={(event) => setDraft({ ...draft, name: event.target.value })}
           value={draft.name}
         />
+        {!isNew && (
+          <ItemMarks marks={marks} itemKey={`recipe:${saved.id}`} label={`当前配方「${saved.name}」`} showText />
+        )}
+        {marks?.failed && <p className="sl-hint warn" role="alert">浏览器无法保存标记，离开配方页后更改会丢失。</p>}
         <div className="sl-recipe-meta">
           {isNew ? (
             <span>新配方，还没保存；改动后自动保存，不改直接返回就不会留下</span>
@@ -441,6 +428,7 @@ export function RecipeWorkspace({
             <p>
               {group.name} · {group.post_count} 个投稿
             </p>
+            <ItemMarks marks={marks} itemKey={styleGroupKey(group)} label={`分组「${group.name}」`} showText />
             <div className="sl-tags">
               {group.signature.slice(0, 10).map((item) => (
                 <span className="sl-tag" key={item.tag} title={`${item.posts} 个投稿`}>
@@ -478,16 +466,19 @@ export function RecipeWorkspace({
             ) : null}
           </h3>
           {recipes.map((item) => (
-            <button
+            <MarkableRow
               className={`sl-recipe-link ${item.id === recipeId ? "on" : ""}`}
               key={item.id}
+              marks={marks}
+              itemKey={`recipe:${item.id}`}
+              label={`配方「${item.name}」`}
               onClick={() => item.id !== recipeId && onOpenRecipe(item.id)}
-              type="button"
+              title={item.name}
             >
               <FlaskConical size={13} aria-hidden="true" />
               <span>{item.name}</span>
               <span className="sl-count">v{item.version}</span>
-            </button>
+            </MarkableRow>
           ))}
         </section>
         {comparing ? (
@@ -526,6 +517,7 @@ export function RecipeWorkspace({
             </button>
           </div>
         ) : null}
+        {statsFailure && <p role="alert">{statsFailure.error} <button onClick={statsFailure.retry} type="button">重试统计</button></p>}
         <RecipeEditor
           analysisReady={analysisReady}
           categories={categories}
@@ -565,12 +557,7 @@ export function RecipeWorkspace({
                 value={runSettings.seed_mode}
               />
               {runSettings.seed_mode === "fixed" ? (
-                <input
-                  aria-label="指定种子"
-                  onChange={(event) => updateRunSettings({ ...runSettings, seed: event.target.value === "" ? null : Number(event.target.value) })}
-                  type="number"
-                  value={runSettings.seed ?? ""}
-                />
+                <SeedInput value={runSettings.seed} onChange={seed => updateRunSettings({ ...runSettings, seed })} />
               ) : null}
             </div>
             <div className="sl-form-row">
@@ -644,7 +631,7 @@ export function RecipeWorkspace({
             dirty={dirty}
             draft={draft}
             exports={exports}
-            groupImageIds={groupImageIds}
+            groupImageIds={regressionIds}
             images={images}
             onCancel={(run) => run.job_id && void cancelJob(run.job_id)}
             onExport={() => void openExport()}

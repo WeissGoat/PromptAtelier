@@ -176,7 +176,11 @@ function majorityOf(values: string[]): string {
 function tagDiff(mine: Map<string, string>, others: Array<Map<string, string>>): TagDiff {
   const total = others.length;
   const seen = new Map<string, string[]>();
-  others.forEach((tags) => tags.forEach((weight, tag) => seen.set(tag, [...(seen.get(tag) ?? []), weight])));
+  others.forEach((tags) => tags.forEach((weight, tag) => {
+    const weights = seen.get(tag);
+    if (weights) weights.push(weight);
+    else seen.set(tag, [weight]);
+  }));
   // 恰好一半的其他图有：既不算多出也不算缺少。
   const share = (tag: string) => (seen.get(tag)?.length ?? 0) * 2 - total;
   const added = [...mine.keys()].filter((tag) => share(tag) < 0);
@@ -197,15 +201,48 @@ function characterTags(image: ImageRecord): Map<string, string> {
   return tagWeights(image.char_captions.map((caption) => caption.positive).join(", "));
 }
 
+type ComparisonTags = { prompt: Map<string, string>; character: Map<string, string> };
+const comparisonCache = new WeakMap<ImageRecord, ComparisonTags>();
+
+function comparisonTags(image: ImageRecord): ComparisonTags {
+  let tags = comparisonCache.get(image);
+  if (!tags) {
+    tags = { prompt: tagWeights(image.prompt), character: characterTags(image) };
+    comparisonCache.set(image, tags);
+  }
+  return tags;
+}
+
+function countTagChanges(mine: Map<string, string>, theirs: Map<string, string>): number {
+  let count = 0;
+  for (const [tag, weight] of mine) if (theirs.get(tag) !== weight) count += 1;
+  for (const tag of theirs.keys()) if (!mine.has(tag)) count += 1;
+  return count;
+}
+
+/** 与一对一差异面板同口径：每个新增、缺少、权重变化的 tag 和每个不同参数各占一项。 */
+export function rankComparisonImages(image: ImageRecord, candidates: ImageRecord[]) {
+  const mine = comparisonTags(image);
+  const params = PARAMS.map(({ read }) => read(image));
+  return candidates.filter((other) => other.id !== image.id && other.has_metadata).map((other) => {
+    const theirs = comparisonTags(other);
+    const changes = countTagChanges(mine.prompt, theirs.prompt) + countTagChanges(mine.character, theirs.character)
+      + PARAMS.filter(({ read }, index) => read(other) !== params[index]).length;
+    return { image: other, changes };
+  }).sort((a, b) => a.changes - b.changes);
+}
+
 export function diffAgainst(image: ImageRecord, others: ImageRecord[]): ImageDiff {
   const pool = others.filter((other) => other.id !== image.id && other.has_metadata);
+  const mine = comparisonTags(image);
+  const tags = pool.map(comparisonTags);
   return {
     others: pool.length,
     prompt: tagDiff(
-      tagWeights(image.prompt),
-      pool.map((other) => tagWeights(other.prompt)),
+      mine.prompt,
+      tags.map((other) => other.prompt),
     ),
-    character: tagDiff(characterTags(image), pool.map(characterTags)),
+    character: tagDiff(mine.character, tags.map((other) => other.character)),
     params: PARAMS.flatMap(({ label, read }) => {
       const mine = read(image);
       const theirs = majorityOf(pool.map(read));

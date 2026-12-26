@@ -1,4 +1,4 @@
-import { AlertTriangle, ChevronDown, ChevronRight, Combine, Plus, RotateCcw, Split, TextSelect, Unlock, UserRound, X } from "lucide-react";
+import { AlertTriangle, ChevronDown, ChevronRight, Combine, Eraser, Plus, RotateCcw, Split, TextSelect, Unlock, UserRound, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState, type DragEvent } from "react";
 
 import type { ImageRecord, Recipe, RecipeCaption, RecipePreview, TagCategory } from "./api";
@@ -33,6 +33,7 @@ import {
 } from "./recipeModel";
 import { MODELS, SAMPLERS, SCHEDULES } from "./RegenPanel";
 import { SplitView } from "./SplitView";
+import type { HeatScope } from "./RecipeHeat";
 import { blockTranslation, splitPromptTags, useTranslations } from "./translations";
 import { BlockChips, ZoneBox, type BlockOptions } from "./ZoneBox";
 
@@ -42,6 +43,8 @@ const KEY_TARGETS: Record<string, { zone: Zone; position: "start" | "end" }> = {
   "2": { zone: "subject", position: "end" },
   "3": { zone: "suffix", position: "start" },
   S: { zone: "suffix", position: "start" },
+  "4": { zone: "character_style", position: "end" },
+  c: { zone: "character_style", position: "end" },
   x: { zone: "dropped", position: "end" },
   X: { zone: "dropped", position: "end" },
   Delete: { zone: "dropped", position: "end" },
@@ -51,9 +54,8 @@ type RecipeEditorProps = {
   draft: Recipe;
   source: ImageRecord | null;
   categories: Record<string, TagCategory>;
-  frequency: Map<string, number>;
-  /** 划分时的热力图：tag 在整个工作区投稿里的出现率。 */
-  heat?: { frequency: Map<string, number>; posts: number };
+  frequency?: Map<string, number>;
+  heat?: HeatScope[];
   analysisReady: boolean;
   translateOn: boolean;
   preview: RecipePreview | null;
@@ -82,6 +84,7 @@ export function RecipeEditor({
         heat={heat}
         onCommit={onChange}
         recipe={draft}
+        sourceCaptions={source?.char_captions}
         sourcePrompt={source?.prompt ?? null}
         translateOn={translateOn}
       />
@@ -107,8 +110,8 @@ function EditView({ draft, source, categories, frequency, translateOn, preview, 
   // 一块里有好几个 tag：按 tag 查译文再拼起来。
   const allTexts = useMemo(
     () =>
-      [...draft.prefix, ...draft.subject, ...draft.suffix, ...draft.dropped, ...characterTokens(draft)].flatMap((token) =>
-        splitPromptTags(token.text),
+      [...draft.prefix, ...draft.subject, ...draft.suffix, ...(draft.character_style ?? []), ...draft.dropped, ...characterTokens(draft)].flatMap(
+        (token) => splitPromptTags(token.text),
       ),
     [draft],
   );
@@ -116,10 +119,10 @@ function EditView({ draft, source, categories, frequency, translateOn, preview, 
   const lookup = useCallback((text: string) => blockTranslation(text, lookupTag), [lookupTag]);
   const hints = useMemo(() => {
     const result: Record<string, string> = {};
-    for (const token of [...draft.prefix, ...draft.subject, ...draft.suffix, ...draft.dropped]) {
+    for (const token of [...draft.prefix, ...draft.subject, ...draft.suffix, ...(draft.character_style ?? []), ...draft.dropped]) {
       const category = tokenCategory(token.text, categories);
-      const percent = Math.round(tokenFrequency(token.text, frequency) * 100);
-      result[token.id] = `${category ? categoryLabels[category] : "未分类"} · 同组 ${percent}%`;
+      const label = category ? categoryLabels[category] : "未分类";
+      result[token.id] = frequency ? `${label} · 同组 ${Math.round(tokenFrequency(token.text, frequency) * 100)}%` : label;
     }
     return result;
   }, [draft, categories, frequency]);
@@ -197,12 +200,12 @@ function EditView({ draft, source, categories, frequency, translateOn, preview, 
             <Split size={13} aria-hidden="true" />
             按 tag 拆开
           </button>
-          <span className="sl-muted">按 1 / S 进前缀，2 回主体，3 / Shift+S 进后缀，X 丢弃；Esc 取消选择。</span>
+          <span className="sl-muted">按 1 / S 进前缀，2 回主体，3 / Shift+S 进后缀，4 / C 进画风角色块，X 丢弃；Esc 取消选择。</span>
         </div>
       ) : (
         <p className="sl-hint">
-          每块是一整组提示词，不分词。双击一块改文字（清空即删除）；点选后按 1 / S 划进前缀，2 回主体，3 / Shift+S 进后缀，X
-          丢弃，也可以直接拖动（区和角色提示词之间都能拖）。紫色区是画风，导出时写进 artist。
+          每块是一整组提示词，不分词。双击一块改文字（清空即删除）；点选后按 1 / S 划进前缀，2 回主体，3 / Shift+S 进后缀，4 / C
+          划进画风角色块，X 丢弃，也可以直接拖动（区和角色提示词之间都能拖）。紫色区是画风，导出时写进 artist。
         </p>
       )}
       <ZoneBox
@@ -237,17 +240,38 @@ function EditView({ draft, source, categories, frequency, translateOn, preview, 
       <ZoneBox
         {...shared}
         actions={
-          source ? (
+          <>
             <button
               className="sl-ghost tiny"
-              onClick={() => onChange(restoreSourceSubject(draft, source.prompt))}
-              title="主体换回原图里的主体内容；画风区不受影响"
+              disabled={!draft.subject.length}
+              onClick={() => {
+                const ids = new Set(draft.subject.map((token) => token.id));
+                setSelected((current) => {
+                  if (![...current].some((id) => ids.has(id))) return current;
+                  const next = new Set(current);
+                  ids.forEach((id) => next.delete(id));
+                  return next;
+                });
+                onChange({ ...draft, subject: [] });
+              }}
+              title="清空主体里的全部块；画风区不受影响"
               type="button"
             >
-              <RotateCcw size={13} aria-hidden="true" />
-              恢复原图主体
+              <Eraser size={13} aria-hidden="true" />
+              清空主体
             </button>
-          ) : null
+            {source ? (
+              <button
+                className="sl-ghost tiny"
+                onClick={() => onChange(restoreSourceSubject(draft, source.prompt))}
+                title="主体换回原图里的主体内容；画风区不受影响"
+                type="button"
+              >
+                <RotateCcw size={13} aria-hidden="true" />
+                恢复原图主体
+              </button>
+            ) : null}
+          </>
         }
         blocks={blocks}
         editable
@@ -277,6 +301,16 @@ function EditView({ draft, source, categories, frequency, translateOn, preview, 
         title="画风后缀"
         tokens={draft.suffix}
         zone="suffix"
+      />
+      <ZoneBox
+        {...shared}
+        editable={!draft.locked}
+        hint="导出为 ::character: ...::（追加到 girl 角色块末尾，无角色块时并入主提示词）"
+        locked={draft.locked}
+        onAdd={(text) => onChange(addBlock(draft, "character_style", text))}
+        title="画风角色块"
+        tokens={draft.character_style ?? []}
+        zone="character_style"
       />
       {draft.dropped.length ? (
         <ZoneBox {...shared} editable={false} hint="不进提示词" locked={false} removable title="丢弃" tokens={draft.dropped} zone="dropped" />

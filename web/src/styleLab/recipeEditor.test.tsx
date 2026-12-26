@@ -129,4 +129,57 @@ describe("recipe blocks", () => {
     fireEvent.click(screen.getByRole("button", { name: /按 tag 拆开/ }));
     expect((onChange.mock.calls[1][0] as Recipe).subject.map((token) => token.text)).toEqual(["1girl", "sitting"]);
   });
+
+  it("clears all subject blocks while keeping style zones intact", () => {
+    const onChange = vi.fn();
+    const initial: Recipe = {
+      ...draft(),
+      subject: [block("s1", "1girl, sitting"), block("s2", "outdoors")],
+    };
+    const { rerender } = render(
+      <RecipeEditor
+        analysisReady
+        categories={{}}
+        draft={initial}
+        frequency={new Map()}
+        onChange={onChange}
+        preview={null}
+        previewError={null}
+        source={null}
+        translateOn={false}
+      />,
+    );
+    fireEvent.click(screen.getByText("1girl, sitting"));
+    expect(screen.getByRole("toolbar", { name: "选中的块" })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "清空主体" }));
+    const next = onChange.mock.calls[0][0] as Recipe;
+    expect(next.subject).toEqual([]);
+    expect(next.prefix).toEqual(initial.prefix);
+    expect(screen.queryByRole("toolbar", { name: "选中的块" })).toBeNull();
+
+    rerender(
+      <RecipeEditor
+        analysisReady
+        categories={{}}
+        draft={next}
+        frequency={new Map()}
+        onChange={onChange}
+        preview={null}
+        previewError={null}
+        source={null}
+        translateOn={false}
+      />,
+    );
+    expect((screen.getByRole("button", { name: "清空主体" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("moves a block from character caption into character_style with hotkey 4", () => {
+    const onChange = renderEditor();
+    fireEvent.click(screen.getByText("girl, akemi homura"));
+    fireEvent.keyDown(window, { key: "4" });
+    const next = onChange.mock.calls[0][0] as Recipe;
+    expect(next.character.captions[0].tokens).toEqual([]);
+    expect((next.character_style ?? []).map((t) => t.text)).toEqual(["girl, akemi homura"]);
+  });
 });

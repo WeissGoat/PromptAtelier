@@ -75,6 +75,17 @@ class ImageRecord(BaseModel):
             return self.gen_width, self.gen_height
         return self.width, self.height
 
+    def regeneration_warnings(self) -> list[str]:
+        """单图重生与测试计划共用的复现提示。"""
+        warnings = []
+        if "inpaint" in self.flags or "img2img" in self.flags:
+            warnings.append("源图是局部重绘或图生图，元数据里没有底图，无法完全复现。")
+        if "vibe_missing" in self.flags:
+            warnings.append("源图用了 vibe 但没有内嵌参考图，生成时缺少 vibe。")
+        if "director_ref" in self.flags:
+            warnings.append("源图用了角色参考（director reference），能否复现取决于参考图是否内嵌。")
+        return warnings
+
 
 def image_id_for(rel_path: str) -> str:
     return hashlib.sha1(rel_path.replace("\\", "/").encode("utf-8")).hexdigest()[:12]

@@ -1,7 +1,7 @@
 import { Search } from "lucide-react";
-import { useMemo } from "react";
+import { forwardRef, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
 
-import type { ImageFlag, ImageRecord } from "./api";
+import type { ImageFlag, ImageCard } from "./api";
 import { sourceImageUrl } from "./api";
 import { flagLabels, modelLabel, vibeKey, vibeLabel } from "./format";
 import { sourceViewerItem, useImageViewer } from "./ImageViewer";
@@ -18,7 +18,7 @@ export const emptyFilters: ImageFilters = { query: "", models: [], vibes: [], fl
 
 const SPECIAL_FLAGS: ImageFlag[] = ["no_metadata", "inpaint", "img2img"];
 
-export function filterImages(images: ImageRecord[], filters: ImageFilters): ImageRecord[] {
+export function filterImages<T extends ImageCard>(images: T[], filters: ImageFilters, prompts?: Record<string, string>): T[] {
   const query = filters.query.trim().toLowerCase();
   return images.filter((image) => {
     if (filters.models.length && !filters.models.includes(image.model ?? "")) {
@@ -34,7 +34,8 @@ export function filterImages(images: ImageRecord[], filters: ImageFilters): Imag
       return false;
     }
     if (query) {
-      const haystack = `${image.prompt}\n${image.rel_path}\n${image.post?.title ?? ""}`.toLowerCase();
+      const prompt = prompts?.[image.id] ?? ("prompt" in image ? image.prompt : "");
+      const haystack = `${prompt}\n${image.rel_path}\n${image.post?.title ?? ""}`.toLowerCase();
       if (!haystack.includes(query)) {
         return false;
       }
@@ -43,7 +44,7 @@ export function filterImages(images: ImageRecord[], filters: ImageFilters): Imag
   });
 }
 
-function countBy(images: ImageRecord[], keyOf: (image: ImageRecord) => string[]): Array<[string, number]> {
+function countBy(images: ImageCard[], keyOf: (image: ImageCard) => string[]): Array<[string, number]> {
   const counts = new Map<string, number>();
   for (const image of images) {
     for (const key of keyOf(image)) {
@@ -58,20 +59,22 @@ function toggle<T>(values: T[], value: T): T[] {
 }
 
 type FilterPanelProps = {
-  images: ImageRecord[];
+  id: string;
+  expanded: boolean;
+  images: ImageCard[];
   filters: ImageFilters;
   header?: React.ReactNode;
   onChange: (filters: ImageFilters) => void;
 };
 
-export function FilterPanel({ images, filters, header, onChange }: FilterPanelProps) {
+export function FilterPanel({ id, expanded, images, filters, header, onChange }: FilterPanelProps) {
   const models = useMemo(() => countBy(images, (image) => [image.model ?? ""]), [images]);
   const vibes = useMemo(() => countBy(images, (image) => [vibeKey(image)]), [images]);
   const flags = useMemo(() => countBy(images, (image) => image.flags), [images]);
   const posts = useMemo(() => new Set(images.map((image) => image.post?.dir_name ?? image.rel_path)).size, [images]);
 
   return (
-    <aside className="sl-filters" aria-label="筛选">
+    <aside aria-label="分组与筛选" className="sl-filters" data-expanded={expanded} id={id}>
       {header}
       <label className="sl-search">
         <Search size={14} aria-hidden="true" />
@@ -160,17 +163,46 @@ function FilterChip({ label, count, active, onClick }: { label: string; count: n
 }
 
 type ImageGridProps = {
+  pickingComparison: boolean;
+  comparisonId: string | null;
   workspaceId: string;
-  images: ImageRecord[];
+  images: ImageCard[];
   selectedId: string | null;
   onSelect: (id: string) => void;
 };
 
-/** 按投稿分段显示；一个投稿算一个单位，和 skill 的统计口径一致。 */
-export function ImageGrid({ workspaceId, images, selectedId, onSelect }: ImageGridProps) {
+const TILE_MIN_WIDTH = 140;
+const GAP = 8;
+const HEADER_HEIGHT = 38;
+const OVERSCAN_ROWS = 2;
+
+export type ImageGridHandle = { scrollToIndex: (index: number) => void };
+
+export const ImageGrid = forwardRef<ImageGridHandle, ImageGridProps>(function ImageGrid({ workspaceId, images, selectedId, onSelect, pickingComparison, comparisonId }, ref) {
+  const grid = useRef<HTMLDivElement>(null);
+  const lastCompareClick = useRef<string | null>(null);
+  const [viewport, setViewport] = useState({ width: 600, height: 800, top: 0 });
+  useLayoutEffect(() => {
+    const element = grid.current!;
+    const scroller = element.parentElement!;
+    function measure() {
+      const width = element.clientWidth;
+      const height = scroller.clientHeight;
+      const top = scroller.scrollTop;
+      setViewport((old) => old.width === width && old.height === height && old.top === top ? old : { width, height, top });
+    }
+    measure();
+    const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(measure) : null;
+    observer?.observe(scroller);
+    scroller.addEventListener("scroll", measure, { passive: true });
+    return () => { observer?.disconnect(); scroller.removeEventListener("scroll", measure); };
+  }, []);
+  const columns = Math.max(1, Math.floor((viewport.width + GAP) / (TILE_MIN_WIDTH + GAP)));
+  const tileWidth = (viewport.width - GAP * (columns - 1)) / columns;
+  const stride = tileWidth * 4 / 3 + GAP;
   const viewer = useImageViewer();
   const sections = useMemo(() => {
-    const result: Array<{ key: string; title: string; subtitle: string; images: ImageRecord[] }> = [];
+    const result: Array<{ key: string; title: string; subtitle: string; images: ImageCard[] }> = [];
     for (const image of images) {
       const key = image.post?.dir_name ?? "__loose__";
       let section = result[result.length - 1];
@@ -188,52 +220,91 @@ export function ImageGrid({ workspaceId, images, selectedId, onSelect }: ImageGr
     return result;
   }, [images]);
 
-  if (!images.length) {
-    return <div className="sl-empty">没有符合筛选条件的图片。</div>;
-  }
+  const layout = useMemo(() => {
+    let top = 0;
+    let first = 0;
+    return sections.map((section) => {
+      const rows = Math.ceil(section.images.length / columns);
+      const height = HEADER_HEIGHT + rows * stride - GAP;
+      const group = { ...section, top, height, first };
+      top += height;
+      first += section.images.length;
+      return group;
+    });
+  }, [sections, columns, stride]);
+  const last = layout[layout.length - 1];
+  const height = last ? last.top + last.height : 0;
+  useImperativeHandle(ref, () => ({
+    scrollToIndex(index) {
+      const section = layout.find((item) => index >= item.first && index < item.first + item.images.length);
+      const scroller = grid.current?.parentElement;
+      if (!section || !scroller) return;
+      const rowTop = section.top + Math.floor((index - section.first) / columns) * stride;
+      const bottom = rowTop + HEADER_HEIGHT + stride - GAP;
+      if (rowTop < scroller.scrollTop) scroller.scrollTop = rowTop;
+      else if (bottom > scroller.scrollTop + scroller.clientHeight) scroller.scrollTop = bottom - scroller.clientHeight;
+    },
+  }), [layout, columns, stride]);
 
+  const from = Math.max(0, viewport.top - stride * OVERSCAN_ROWS);
+  const to = viewport.top + viewport.height + stride * OVERSCAN_ROWS;
   return (
-    <div className="sl-grid-scroll">
-      {sections.map((section, index) => (
-        <section className="sl-post" key={`${section.key}-${index}`}>
-          <header className="sl-post-head">
-            <span className="sl-post-title">{section.title}</span>
-            <span className="sl-post-sub">
-              {section.subtitle}
-              {section.subtitle ? " · " : ""}
-              {section.images.length} 张
-            </span>
-          </header>
-          <div className="sl-grid">
-            {section.images.map((image) => (
-              <button
-                aria-label={image.rel_path}
-                aria-pressed={image.id === selectedId}
-                className={`sl-tile ${image.id === selectedId ? "selected" : ""}`}
-                data-image-id={image.id}
-                key={image.id}
-                onClick={() => onSelect(image.id)}
-                onDoubleClick={() => viewer.open(images.map((item) => sourceViewerItem(item)), images.indexOf(image))}
-                title="双击查看大图"
-                type="button"
-              >
-                <img alt="" decoding="async" loading="lazy" src={sourceImageUrl(workspaceId, image.id, 320)} />
-                <span className="sl-tile-badges">
-                  <span className="sl-badge">{modelLabel(image.model)}</span>
-                  {image.vibe.count ? <span className="sl-badge accent">vibe {image.vibe.count}</span> : null}
-                  {image.flags
-                    .filter((flag) => flag !== "add_original")
-                    .map((flag) => (
-                      <span className={`sl-badge ${flag === "no_metadata" ? "danger" : "warn"}`} key={flag}>
-                        {flagLabels[flag]}
-                      </span>
-                    ))}
-                </span>
-              </button>
-            ))}
-          </div>
-        </section>
-      ))}
+    <div className="sl-grid-scroll" ref={grid} style={{ height: height || undefined }}>
+      {!images.length && <div className="sl-empty">没有符合筛选条件的图片。</div>}
+      {layout.filter((section) => section.top < to && section.top + section.height > from).map((section) => {
+        const gridTop = section.top + HEADER_HEIGHT;
+        const firstRow = Math.max(0, Math.floor((from - gridTop) / stride));
+        const endRow = Math.max(0, Math.ceil((to - gridTop) / stride));
+        const visible = section.images.slice(firstRow * columns, endRow * columns);
+        return (
+          <section className="sl-post" key={section.first} style={{ top: section.top, height: section.height }}>
+            <header className="sl-post-head" style={{ height: HEADER_HEIGHT }}>
+              <span className="sl-post-title">{section.title}</span>
+              <span className="sl-post-sub">
+                {section.subtitle}
+                {section.subtitle ? " · " : ""}
+                {section.images.length} 张
+              </span>
+            </header>
+            <div className="sl-grid" style={{ top: HEADER_HEIGHT + firstRow * stride, gap: GAP, gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))` }}>
+              {visible.map((image) => (
+                <button
+                  aria-label={image.rel_path}
+                  aria-pressed={image.id === selectedId}
+                  className={`sl-tile ${image.id === selectedId ? "selected" : ""}`}
+                  data-image-id={image.id}
+                  disabled={pickingComparison && (selectedId === image.id || !image.has_metadata)}
+                  key={image.id}
+                  onClick={(event) => {
+                    if (event.detail > 1 && lastCompareClick.current === image.id) return;
+                    lastCompareClick.current = pickingComparison ? image.id : null;
+                    onSelect(image.id);
+                  }}
+                  onDoubleClick={() => {
+                    if (lastCompareClick.current !== image.id) viewer.open(images.map((item) => sourceViewerItem(item)), images.indexOf(image));
+                  }}
+                  title={pickingComparison ? "设为对比图" : "双击查看大图"}
+                  type="button"
+                >
+                  <img alt="" decoding="async" loading="lazy" src={sourceImageUrl(workspaceId, image.id, 320)} />
+                  <span className="sl-tile-badges">
+                    {comparisonId === image.id && <span className="sl-badge accent">对比图</span>}
+                    <span className="sl-badge">{modelLabel(image.model)}</span>
+                    {image.vibe.count ? <span className="sl-badge accent">vibe {image.vibe.count}</span> : null}
+                    {image.flags
+                      .filter((flag) => flag !== "add_original")
+                      .map((flag) => (
+                        <span className={`sl-badge ${flag === "no_metadata" ? "danger" : "warn"}`} key={flag}>
+                          {flagLabels[flag]}
+                        </span>
+                      ))}
+                  </span>
+                </button>
+              ))}
+            </div>
+          </section>
+        );
+      })}
     </div>
   );
-}
+});

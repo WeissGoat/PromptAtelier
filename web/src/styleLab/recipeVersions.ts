@@ -41,6 +41,7 @@ export function styleChanged(before: Recipe, after: Recipe): boolean {
     JSON.stringify([
       tokensToText(recipe.prefix),
       tokensToText(recipe.suffix),
+      tokensToText(recipe.character_style ?? []),
       tokensToText(recipe.negative),
       recipe.model ?? null,
       Object.keys(recipe.params)

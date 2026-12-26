@@ -22,17 +22,19 @@ from .artist_test import (
     plan_seed,
     regression_payload,
     shared_random_seed,
+    strip_regression_captions,
     strip_style,
     style_blocks,
     style_norms,
     subject_norms,
 )
 from .classify import classify_tags
-from .custom_groups import CustomGroupStore, GroupRef, member_ids
+from .custom_groups import CustomGroupStore, GroupRef, image_fingerprint, member_ids
 from .compare import compare_with_source, image_similarity
 from .export import ArtistExporter, ExportError, ExportLog, ExportRequest, suggest_author
 from .grouping import build_groups, workspace_tags
 from .metadata import ImageRecord
+from .output_check import BLACK_OUTPUT_ERROR, flag_black_results, is_black_output
 from .probe import ProbeSettings, probe_seed, probe_variants
 from .recipe import Recipe, RecipeStore, artist_node, character_prompts_param, recipe_from_image, tokens_text
 from .regenerate import RegenSettings, build_regen_request, expected_diff_keys, plan_seeds, plan_sizes
@@ -104,6 +106,7 @@ class StyleLabService:
             seeds=seeds,
             requests=requests,
             expected=sorted(expected_diff_keys(settings, record)),
+            extra={"source_fingerprint": image_fingerprint(record)},
             force=force,
         )
 
@@ -148,6 +151,8 @@ class StyleLabService:
     ) -> dict[str, Any]:
         """配方 -> 和导出后的 artist 完全一致的出图请求（走正式的 compose -> render 链路，不联网）。"""
         record = self._recipe_source(info, recipe)
+        if seed is None:
+            seed = record.seed if record and record.seed is not None else 0
         source_width, source_height = record.generation_size() if record else (None, None)
         params: dict[str, Any] = {"size": "custom", "n_samples": 1}
         character = character_prompts_param(recipe)
@@ -166,11 +171,16 @@ class StyleLabService:
         }
         result = self.generation_api.compose_render_plan(payload)
         request = dict(result["render_request"])
+        if request.get("model") == "nai-diffusion-4-full" and character:
+            # V4 Full source replay uses the captions in v4_prompt/v4_negative_prompt.
+            # Avoid sending a second copy in the separate compatibility field.
+            request["params"] = dict(request["params"])
+            request["params"].pop("characterPrompts", None)
         request["meta"] = {**(request.get("meta") or {}), "source": "style_lab_recipe", "recipe_id": recipe.id}
         return request
 
     def preview_recipe(self, info: WorkspaceInfo, recipe: Recipe) -> dict[str, Any]:
-        request = self.recipe_render_request(info, recipe, seed=0)
+        request = self.recipe_render_request(info, recipe)
         params = request.get("params") or {}
         positive = (params.get("v4_prompt") or {}).get("caption") or {}
         negative = (params.get("v4_negative_prompt") or {}).get("caption") or {}
@@ -314,9 +324,17 @@ class StyleLabService:
             sizes = plan_sizes(settings.size_mode or "source", len(picked), settings.width, settings.height)
             for image, size in zip(picked, sizes):
                 subject, removed = strip_style(image.prompt, norms, categories, keep, blocks=blocks)
+                captions, char_removed = strip_regression_captions(
+                    recipe, image, norms, categories, blocks=blocks
+                )
+                removed.extend(char_removed)
                 seed = plan_seed(settings, image.seed, shared)
                 seeds.append(seed)
-                requests.append(self._plan(regression_payload(settings, image, subject, seed, size)))
+                requests.append(
+                    self._plan(
+                        regression_payload(settings, image, subject, seed, size, char_captions=captions)
+                    )
+                )
                 metas.append(
                     {
                         "label": image.post.post_id if image.post and image.post.post_id else Path(image.path).stem,
@@ -402,12 +420,10 @@ class StyleLabService:
         with self.store.lock:
             if not force:
                 previous = self._previous_run(info, kind, record, extra)
-                if (
-                    previous
-                    and previous.get("request_hash") == fingerprint
-                    and previous.get("status") in _DUPLICATE_BLOCKING_STATUSES
-                ):
-                    raise DuplicateRequestError(previous)
+                if previous and previous.get("request_hash") == fingerprint:
+                    previous = self.reconcile_run(info, previous)
+                    if previous.get("status") in _DUPLICATE_BLOCKING_STATUSES:
+                        raise DuplicateRequestError(previous)
             return self._submit_run(
                 info,
                 record,
@@ -460,7 +476,7 @@ class StyleLabService:
             ),
             "settings": settings.model_dump(mode="json"),
             "expected_diff_keys": expected,
-            "warnings": _source_warnings(record.flags) if record and kind == "regenerate" else [],
+            "warnings": record.regeneration_warnings() if record and kind == "regenerate" else [],
             "items": [
                 {"index": index, "seed": seed, "status": "queued", **(item_meta[index] if item_meta else {})}
                 for index, seed in enumerate(seeds)
@@ -543,7 +559,13 @@ class StyleLabService:
         }
 
     def reconcile_run(self, info: WorkspaceInfo, run: dict[str, Any]) -> dict[str, Any]:
-        """后端重启后任务线程没了，run.json 还停在 running：标成 interrupted，界面不再一直转圈。"""
+        """核对运行状态，包括重启前中断的任务和旧记录里的黑图。"""
+        if run.get("status") in {"succeeded", "partial"}:
+            items = run.get("items") or []
+            if flag_black_results(items):
+                run["status"] = "partial" if any(item["status"] == "succeeded" for item in items) else "failed"
+                self.store.save_run(info, run)
+            return run
         if run.get("status") not in {"queued", "running"}:
             return run
         job_id = run.get("job_id")
@@ -584,6 +606,8 @@ class StyleLabService:
         run["status"] = "running"
         self.store.save_run(info, run)
         for item, request in zip(run["items"], requests):
+            if item["status"] == "succeeded":  # retained output when resuming a multi-image test
+                continue
             if ctx.cancel_requested:
                 item["status"] = "cancelled"
                 continue
@@ -600,7 +624,11 @@ class StyleLabService:
                 if not images:
                     raise RuntimeError("Generation returned no images")
                 image_path = Path(str(images[0]["path"]))
+                if is_black_output(image_path):
+                    item["error_code"] = "black_output"
+                    raise RuntimeError(BLACK_OUTPUT_ERROR)
                 item["image_path"] = str(image_path)
+                item["output_checked"] = True
                 item["status"] = "succeeded"
                 # 回归对照、泛化矩阵和其他画风测试都和配方原图用同一套参数对比。
                 # 矩阵的内容本来就不同，所以保留 diffs 但 verdict 用 reference，不下链路结论。
@@ -668,14 +696,3 @@ def friendly_error(message: str) -> str:
         if marker in message:
             return text
     return message
-
-
-def _source_warnings(flags: list[str]) -> list[str]:
-    warnings: list[str] = []
-    if "inpaint" in flags or "img2img" in flags:
-        warnings.append("源图是局部重绘或图生图，元数据里没有底图，无法完全复现。")
-    if "vibe_missing" in flags:
-        warnings.append("源图用了 vibe 但没有内嵌参考图，生成时缺少 vibe。")
-    if "director_ref" in flags:
-        warnings.append("源图用了角色参考（director reference），能否复现取决于参考图是否内嵌。")
-    return warnings

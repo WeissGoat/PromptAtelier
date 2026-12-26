@@ -16,6 +16,10 @@ export function recipesInGroup(recipes: RecipeSummary[], doc: CustomGroups, id: 
   return recipes.filter((recipe) => recipe.source_group?.kind === "custom" && ids.has(recipe.source_group.id));
 }
 
+export function canTestRecipe(recipe: RecipeSummary): boolean {
+  return !recipe.preparation || recipe.preparation.status === "ready";
+}
+
 export function cleanRepresentatives(doc: CustomGroups): CustomGroups {
   return { ...doc, groups: doc.groups.map((group) => group.representative_image_id
     && !customImageIds(doc, group.id).includes(group.representative_image_id) ? { ...group, representative_image_id: null } : group) };

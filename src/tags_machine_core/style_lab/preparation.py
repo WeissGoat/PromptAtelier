@@ -22,6 +22,17 @@ from .recipe import Recipe
 from .workspace import _atomic_write
 
 
+def _legacy_missing_base_review(flags: list[str], reason: str) -> bool:
+    """只兼容旧配方中单独的缺底图标记，保留人工复核和混合原因。"""
+    reason = reason.strip().rstrip("。")
+    if "inpaint" in flags and reason in {"局部重绘缺底图和蒙版", "局部重绘缺底图"}:
+        return True
+    if "img2img" in flags and reason == "图生图缺底图":
+        return True
+    missing_base = set(flags) & {"inpaint", "img2img", "add_original"}
+    return bool(missing_base) and reason == "原参复现受限：" + ", ".join(sorted(missing_base))
+
+
 class PreparationService:
     def __init__(self, service, info):
         self.service, self.info = service, info
@@ -42,7 +53,11 @@ class PreparationService:
                 {
                     "key": key,
                     "images": [
-                        {**image.model_dump(mode="json"), "problems": source_problems(image)}
+                        {
+                            **image.model_dump(mode="json"),
+                            "problems": source_problems(image),
+                            "warnings": image.regeneration_warnings(),
+                        }
                         for image in posts[key]
                     ],
                 }
@@ -66,7 +81,7 @@ class PreparationService:
         result.setdefault(
             "status",
             "ready"
-            if recipe.stage == "edit" and (recipe.prefix or recipe.suffix)
+            if recipe.stage == "edit" and (recipe.prefix or recipe.suffix or recipe.character_style)
             else "needs_review",
         )
         image = self.service._recipe_source(self.info, recipe)
@@ -79,7 +94,7 @@ class PreparationService:
         problems = source_problems(image)
         if problems:
             return {**result, "status": "needs_review", "reason": "；".join(problems)}
-        if recipe.stage != "edit" or not recipe.locked or not (recipe.prefix or recipe.suffix):
+        if recipe.stage != "edit" or not recipe.locked or not (recipe.prefix or recipe.suffix or recipe.character_style):
             return {**result, "status": "needs_review", "reason": "画风尚未完成划分并锁定"}
         if (
             recipe.source_group
@@ -87,6 +102,13 @@ class PreparationService:
             and recipe.source_image_id not in member_ids(self.groups.load(), recipe.source_group.id)
         ):
             return {**result, "status": "needs_review", "reason": "来源组已删除或代表图已移出该组"}
+        if result["status"] == "needs_review" and _legacy_missing_base_review(
+            image.flags, str(result.get("reason") or "")
+        ):
+            result["status"] = "ready"
+            result.pop("reason")
+        if warnings := image.regeneration_warnings():
+            result["warnings"] = warnings
         return result
 
     def validate_recipe(self, recipe: Recipe, groups: CustomGroups | None = None) -> None:
@@ -102,7 +124,7 @@ class PreparationService:
         if (recipe.preparation or {}).get("status") == "ready":
             if source_problems(image):
                 raise ValueError("代表图有复现限制，不能标为 ready")
-            if recipe.stage != "edit" or not recipe.locked or not (recipe.prefix or recipe.suffix):
+            if recipe.stage != "edit" or not recipe.locked or not (recipe.prefix or recipe.suffix or recipe.character_style):
                 raise ValueError("完成画风划分并锁定后才能标为 ready")
             self.service.preview_recipe(self.info, recipe)
 

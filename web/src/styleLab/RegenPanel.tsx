@@ -3,6 +3,7 @@ import { useState } from "react";
 
 import type { ImageRecord, RegenOverrides, RegenSettings } from "./api";
 import { generationSize } from "./format";
+import { SeedInput } from "./SeedInput";
 
 export const defaultRegenSettings: RegenSettings = {
   count: 1,
@@ -96,15 +97,7 @@ export function RegenPanel({ image, settings, submitting, error, notice, onChang
           value={settings.seed_mode}
         />
         {settings.seed_mode === "fixed" ? (
-          <input
-            aria-label="指定种子"
-            className={invalidSeed ? "invalid" : ""}
-            min={0}
-            onChange={(event) => set({ seed: event.target.value === "" ? null : Number(event.target.value) })}
-            placeholder="种子"
-            type="number"
-            value={settings.seed ?? ""}
-          />
+          <SeedInput value={settings.seed} onChange={seed => set({ seed })} />
         ) : null}
       </div>
       {settings.count > 1 && settings.seed_mode !== "random" ? (

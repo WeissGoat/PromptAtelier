@@ -1,19 +1,20 @@
 import { useEffect, useState } from "react";
 import { errorMessage } from "../api/client";
-import type { CustomGroup, CustomGroups, ImageRecord } from "./api";
+import type { CustomGroup, CustomGroups, ImageCard } from "./api";
 import { saveCustomGroups, sourceImageUrl } from "./api";
 import { cleanRepresentatives, customImageIds, newCustomGroup } from "./customGroups";
 
 type Props = {
   workspaceId: string;
   document: CustomGroups;
-  images: ImageRecord[];
+  images: ImageCard[];
+  prompts?: Record<string, string>;
   initialGroup: string | null;
   onSaved: (doc: CustomGroups) => void;
   onClose: () => void;
 };
 
-export function CustomGroupsDialog({ workspaceId, document, images, initialGroup, onSaved, onClose }: Props) {
+export function CustomGroupsDialog({ workspaceId, document, images, prompts, initialGroup, onSaved, onClose }: Props) {
   const [draft, setDraft] = useState<CustomGroups>(() => structuredClone(document));
   const [selected, setSelected] = useState(initialGroup ?? document.groups[0]?.id ?? "");
   const [name, setName] = useState("");
@@ -27,8 +28,9 @@ export function CustomGroupsDialog({ workspaceId, document, images, initialGroup
   const hasChildren = draft.groups.some((item) => item.parent_id === selected);
   const leaves = draft.groups.filter((item) => !draft.groups.some((child) => child.parent_id === item.id));
   const memberIds = customImageIds(draft, selected);
-  const shown = images.filter((image) => (!onlyMembers || memberIds.includes(image.id))
-    && `${image.rel_path} ${image.prompt}`.toLowerCase().includes(query.toLowerCase()));
+  const waitingForSearch = Boolean(query && !prompts && images.length && !("prompt" in images[0]));
+  const shown = waitingForSearch ? [] : images.filter((image) => (!onlyMembers || memberIds.includes(image.id))
+    && `${image.rel_path} ${prompts?.[image.id] ?? ("prompt" in image ? image.prompt : "")}`.toLowerCase().includes(query.toLowerCase()));
   useEffect(() => {
     const escape = (event: KeyboardEvent) => { if (event.key === "Escape") onClose(); };
     window.addEventListener("keydown", escape);
@@ -128,9 +130,10 @@ export function CustomGroupsDialog({ workspaceId, document, images, initialGroup
         <div className="sl-workflow-actions">
           <input aria-label="搜索分组图片" onChange={(event) => setQuery(event.target.value)} placeholder="搜索文件名或提示词" value={query} />
           <label className="sl-check"><input checked={onlyMembers} onChange={(event) => setOnlyMembers(event.target.checked)} type="checkbox" />只看当前组</label>
-          <button onClick={() => setChecked(shown.map((image) => image.id))} type="button">全选当前列表</button>
+          <button disabled={waitingForSearch} onClick={() => setChecked(shown.map((image) => image.id))} type="button">全选当前列表</button>
           <button onClick={() => setChecked([])} type="button">清空选择</button>
         </div>
+        {waitingForSearch && <p role="status">正在读取提示词索引…</p>}
         <div className="sl-members-list">{shown.map((image) => <div className="sl-member" key={image.id}>
           <label><input aria-label={`选择 ${image.rel_path}`} checked={checked.includes(image.id)} onChange={(event) => setChecked((current) => event.target.checked ? [...current, image.id] : current.filter((id) => id !== image.id))} type="checkbox" />
             <img alt="" loading="lazy" src={sourceImageUrl(workspaceId, image.id, 80)} /><span>{image.rel_path}<small>{draft.groups.find((item) => item.id === draft.membership[image.id])?.name ?? "未分组"}</small></span>

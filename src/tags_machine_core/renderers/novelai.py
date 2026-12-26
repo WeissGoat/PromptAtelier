@@ -12,6 +12,7 @@ from tags_machine_core.logging_config import get_logger
 from tags_machine_core.nodes.models import NodeDocument
 from tags_machine_core.nodes.novelai_artist import NovelAIArtist
 from tags_machine_core.nodes.resolved import ResolvedNodeSet
+from tags_machine_core.novelai_seeds import RANDOM_SEED_MAX, novelai_seed
 from tags_machine_core.policies.tokens import parse_prompt_token
 from tags_machine_core.policies.config import PolicyTarget, PromptPolicyConfig
 from tags_machine_core.policies.rendering.novelai import NovelAIRenderPolicyPipeline
@@ -29,8 +30,6 @@ logger = get_logger(__name__)
 NovelAIArtistInput = NovelAIArtist | NodeDocument | dict[str, Any] | None
 
 _SEED_RANDOM = random.SystemRandom()
-_NOVELAI_SEED_MIN = 0
-_NOVELAI_SEED_MAX = 4294967295
 _NOVELAI_MAX_IMAGE_PIXELS = 1024 * 3072
 
 LEGACY_NAI4_QUALITY_PROMPT = ",::,very aesthetic, masterpiece, no text"
@@ -454,7 +453,7 @@ class NovelAIRenderAdapter:
             prompt=prompt,
             negative_prompt=negative_prompt,
             model=model,
-            seed=seed,
+            seed=final_params["seed"],
             size=RenderSize(width=width, height=height),
             params=final_params,
             artist_payload=artist_payload,
@@ -1547,30 +1546,19 @@ def _optional_text(value: Any) -> str | None:
 
 
 def _resolve_seed(explicit_seed: int | None, params_seed: Any) -> int:
-    resolved_explicit = (
-        _validate_seed("seed", explicit_seed) if explicit_seed is not None else None
-    )
-    resolved_params = _validate_seed("seed", params_seed) if params_seed is not None else None
+    resolved_explicit = novelai_seed(explicit_seed) if explicit_seed is not None else None
+    resolved_params = novelai_seed(params_seed) if params_seed is not None else None
     if resolved_explicit is not None:
         return resolved_explicit
     if resolved_params is not None:
         return resolved_params
-    return _SEED_RANDOM.randint(_NOVELAI_SEED_MIN, _NOVELAI_SEED_MAX)
+    return _SEED_RANDOM.randint(0, RANDOM_SEED_MAX)
 
 
 def _resolve_extra_noise_seed(value: Any, resolved_seed: int) -> int:
     if value is None:
         return resolved_seed
-    return _validate_seed("extra_noise_seed", value)
-
-
-def _validate_seed(name: str, value: Any) -> int:
-    return _validate_int_parameter(
-        name,
-        value,
-        minimum=_NOVELAI_SEED_MIN,
-        maximum=_NOVELAI_SEED_MAX,
-    )
+    return novelai_seed(value, "extra_noise_seed")
 
 
 def _validate_int_parameter(

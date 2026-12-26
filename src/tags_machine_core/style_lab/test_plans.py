@@ -8,9 +8,11 @@ import logging
 import time
 import uuid
 from pathlib import Path
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from .anlas import estimate_plan
 from .custom_groups import (
     CustomGroupStore,
     GroupConflictError,
@@ -18,9 +20,18 @@ from .custom_groups import (
     digest,
     image_fingerprint,
 )
+from .material_tests import item_requests, material_variant
+from .output_check import flag_black_results
 from .preparation import PreparationService
-from .recipe import Recipe
-from .regenerate import RegenSettings, build_regen_request
+from .recipe import Recipe, RecipeMaterial
+from .regenerate import (
+    MAX_REGEN_COUNT,
+    RegenSettings,
+    build_regen_request,
+    expected_diff_keys,
+    plan_seeds,
+    plan_sizes,
+)
 from .service import DuplicateRequestError, request_fingerprint
 from .workspace import _atomic_write
 
@@ -35,14 +46,30 @@ class TestVariant(BaseModel):
     recipe: Recipe
 
 
-class TestPlanRequest(BaseModel):
-    __test__ = False
+class PlanOptions(BaseModel):
     recipe_ids: list[str] = Field(default_factory=list)
     group_ids: list[str] = Field(default_factory=list)
+    include_regenerate: bool = True
+    include_baseline: bool = True
+    material_size: Literal["source", "random", "portrait", "landscape", "square"] = "source"
+    images_per_combination: int = Field(default=1, ge=1, le=MAX_REGEN_COUNT, strict=True)
+
+
+class TestPlanRequest(PlanOptions):
+    __test__ = False
     include_materials: bool = True
     variant_limit: int = Field(default=3, ge=0, le=30)
     variants: list[TestVariant] = Field(default_factory=list)
-    continue_on_drift: bool = False
+    expected_materials: list[RecipeMaterial] | None = None
+    merge_duplicate_variants: bool = False
+    continue_on_drift: bool = True
+
+
+def _completed_status(items):
+    statuses = {item["status"] for item in items}
+    if statuses == {"succeeded"}:
+        return "succeeded"
+    return "partial" if statuses & {"succeeded", "partial"} else "failed"
 
 
 class TestPlanService:
@@ -75,6 +102,16 @@ class TestPlanService:
                 if status not in ACTIVE:
                     plan["status"] = "interrupted"
                     self._save(plan)
+            elif plan["status"] in {"succeeded", "partial"}:
+                changed = False
+                for item in plan["items"]:
+                    results = item.get("results") or []
+                    if flag_black_results(results):
+                        item["status"] = "partial" if any(r["status"] == "succeeded" for r in results) else "failed"
+                        changed = True
+                if changed:
+                    plan["status"] = _completed_status(plan["items"])
+                    self._save(plan)
             return plan
 
     def list(self):
@@ -100,8 +137,11 @@ class TestPlanService:
             ).get("char_captions", [])
         return result
 
-    def create(self, data, shelf):
+    def create(self, data, shelf, *, usage, selection=None, pairs=(), tags=None, one_round=False):
         data = TestPlanRequest.model_validate(data).model_dump(mode="json", by_alias=True)
+        expected = data["expected_materials"]
+        if expected is not None and expected != [card.model_dump() for card in shelf.materials]:
+            raise GroupConflictError("预览期间素材架已变化，请重新预览测试计划")
         with self.store.lock:
             recipes = self.service.recipes(self.info).list()
             selected = set(data.get("recipe_ids") or [])
@@ -135,9 +175,17 @@ class TestPlanService:
                 "recipes": {},
                 "sources": {},
                 "shelf": shelf.model_dump(mode="json"),
+                "include_materials": data["include_materials"],
+                "include_regenerate": data["include_regenerate"],
+                "include_baseline": data["include_baseline"],
+                "material_size": data["material_size"],
+                "selection": selection,
+                "one_round": one_round,
+                "variant_limit": limit,
+                "images_per_combination": data["images_per_combination"],
                 "items": [],
                 "missing_variants": [],
-                "continue_on_drift": bool(data.get("continue_on_drift", False)),
+                "continue_on_drift": data["continue_on_drift"],
             }
             variants = data.get("variants") or []
             if any(variant.get("recipe_id") not in selected for variant in variants):
@@ -157,27 +205,37 @@ class TestPlanService:
                     "name": recipe.name,
                 }
                 plan["sources"][source.id] = image_fingerprint(source)
-                if source.id not in regenerations:
+                settings = RegenSettings()
+                seed = plan_seeds(settings, source.seed)[0]
+                if data["include_regenerate"] and source.id not in regenerations:
                     item = self._item(
                         plan,
                         "regenerate",
                         recipe,
                         source,
-                        build_regen_request(source, RegenSettings(), source.seed),
+                        build_regen_request(source, settings, seed),
                         "原参重生",
                     )
+                    item["warnings"] = source.regeneration_warnings()
                     regenerations[source.id] = item["id"]
-                baseline = self._item(
-                    plan,
-                    "recipe",
-                    recipe,
-                    source,
-                    self.service.recipe_render_request(self.info, recipe, seed=source.seed),
-                    "配方原图内容",
-                    regenerations[source.id],
-                )
-                seen = {baseline["request_hash"]}
+                dependency = regenerations.get(source.id)
+                seen = {}
+                if data["include_baseline"]:
+                    baseline = self._item(
+                        plan,
+                        "recipe",
+                        recipe,
+                        source,
+                        self.service.recipe_render_request(self.info, recipe, seed=seed),
+                        "配方原图内容",
+                        dependency,
+                    )
+                    dependency = baseline["id"]
+                    seen[baseline["request_hash"]] = baseline
                 choices = [variant for variant in variants if variant["recipe_id"] == recipe.id]
+                if pairs:
+                    saved = recipe.model_dump(mode="json", by_alias=True)
+                    choices = [material_variant(saved, pair, tags) for pair in pairs]
                 if len(choices) > limit:
                     raise ValueError("变体数量超过本计划的 variant_limit")
                 if (
@@ -187,6 +245,8 @@ class TestPlanService:
                     and not choices
                 ):
                     plan["missing_variants"].append(recipe.id)
+                count = data["images_per_combination"]
+                seeds = plan_seeds(RegenSettings(count=count), seed) if choices and count > 1 else []
                 for variant in choices:
                     snapshot = Recipe.model_validate(variant["recipe"])
                     allowed_content = {"name", "subject", "character", "materials", "notes"}
@@ -209,27 +269,48 @@ class TestPlanService:
                                 (material.role, material.ref)
                             ]:
                                 raise ValueError("变体素材及 exclusions 必须来自本次素材架快照")
+                    sizes = [
+                        {"width": size[0], "height": size[1]}
+                        for size in plan_sizes(data["material_size"], count) if size is not None
+                    ]
+                    request = self.service.recipe_render_request(
+                        self.info, snapshot, seed=seed, **(sizes[0] if sizes else {})
+                    )
+                    label = str(variant.get("label") or "角色/动作测试")
+                    requests = item_requests({"request": request, "seeds": seeds, "sizes": sizes})
+                    match = seen.get(request_fingerprint("recipe", requests))
+                    if match is not None:
+                        if not data["merge_duplicate_variants"]:
+                            raise ValueError("变体与原图内容或其他变体重复，请提供不同测试内容")
+                        match.setdefault("matching_variants", []).append(label)
+                        continue
                     item = self._item(
                         plan,
                         "recipe",
                         snapshot,
                         source,
-                        self.service.recipe_render_request(self.info, snapshot, seed=source.seed),
-                        str(variant.get("label") or "角色/动作测试"),
-                        baseline["id"],
+                        request,
+                        label,
+                        dependency,
+                        seeds=seeds,
+                        sizes=sizes,
                     )
                     item["role"] = "variant"
-                    if item["request_hash"] in seen:
-                        raise ValueError("变体与原图内容或其他变体重复，请提供不同测试内容")
-                    seen.add(item["request_hash"])
+                    seen[item["request_hash"]] = item
+            if not plan["items"]:
+                raise ValueError("没有可执行的测试项，请选择原参重生、配方原图测试或可用的角色/动作素材")
             if plan["missing_variants"]:
                 plan["status"] = "awaiting_content"
-            plan["estimated_count"] = len(plan["items"])
-            plan["reuse_count"] = sum(self._reusable(item) is not None for item in plan["items"])
+            plan["estimated_count"] = sum(max(1, len(item["seeds"])) for item in plan["items"])
+            reusable_ids = {item["id"] for item in plan["items"] if self._reusable(item)}
+            plan["reuse_count"] = sum(
+                max(1, len(item["seeds"])) for item in plan["items"] if item["id"] in reusable_ids
+            )
+            plan["anlas_estimate"] = estimate_plan(plan, reusable_ids, usage)
             self._save(plan)
             return plan
 
-    def _item(self, plan, kind, recipe, source, request, label, dependency=None):
+    def _item(self, plan, kind, recipe, source, request, label, dependency=None, *, seeds=(), sizes=()):
         item = {
             "id": "item_" + uuid.uuid4().hex[:10],
             "kind": kind,
@@ -241,24 +322,41 @@ class TestPlanService:
             "dependency": dependency,
             "status": "pending",
             "request": request,
-            "request_hash": request_fingerprint(kind, [request]),
+            "seeds": list(seeds),
+            "sizes": list(sizes),
             "recipe_snapshot": recipe.model_dump(mode="json", by_alias=True)
             if kind == "recipe"
             else None,
         }
+        item["request_hash"] = request_fingerprint(kind, item_requests(item))
         plan["items"].append(item)
         return item
+
+    @staticmethod
+    def _same_source(item, run):
+        if run.get("source_fingerprint") is not None:
+            return run["source_fingerprint"] == item["source_fingerprint"]
+        # Older single-image regenerations only recorded the path and start time.
+        if item["kind"] != "regenerate" or run.get("test_plan_id"):
+            return False
+        path = item["request"]["meta"]["source_image_path"]
+        return (
+            (run.get("source") or {}).get("path") == path
+            and Path(path).stat().st_mtime <= run.get("created_at", 0)
+        )
 
     def _reusable(self, item):
         for run in self.store.list_runs(self.info, image_id=item["source_image_id"]):
             if (
                 run.get("request_hash") == item["request_hash"]
                 and run.get("status") == "succeeded"
-                and run.get("source_fingerprint") == item["source_fingerprint"]
+                and self._same_source(item, run)
                 and run.get("items")
                 and all(Path(result.get("image_path") or "").is_file() for result in run["items"])
             ):
-                return run
+                run = self.service.reconcile_run(self.info, run)
+                if run["status"] == "succeeded":
+                    return run
         return None
 
     def start(self, identifier):
@@ -306,6 +404,7 @@ class TestPlanService:
                     self._save(plan)
                     continue
                 try:
+                    item.pop("error", None)
                     run = self._existing_or_submit(plan, item)
                     item.update(status="running", run_id=run["id"])
                     self._save(plan)
@@ -321,8 +420,8 @@ class TestPlanService:
                             self.info, self.store.get_run(self.info, run["id"])
                         )
                     item.update(status=run["status"], results=run["items"])
-                    if item["kind"] == "regenerate" and not plan["continue_on_drift"]:
-                        item["blocks_following"] = any(
+                    if item["kind"] == "regenerate":
+                        item["blocks_following"] = not plan["continue_on_drift"] and any(
                             (result.get("compare") or {}).get("verdict") != "match"
                             for result in run["items"]
                         )
@@ -332,14 +431,7 @@ class TestPlanService:
                 self._save(plan)
                 ctx.set_result(self.public(plan))
             if plan["status"] != "cancelled":
-                statuses = {item["status"] for item in plan["items"]}
-                plan["status"] = (
-                    "succeeded"
-                    if statuses == {"succeeded"}
-                    else "partial"
-                    if "succeeded" in statuses
-                    else "failed"
-                )
+                plan["status"] = _completed_status(plan["items"])
         except Exception as exc:
             logger.exception("Style Lab test plan failed: %s", identifier)
             plan.update(status="failed", error=str(exc))
@@ -349,6 +441,7 @@ class TestPlanService:
 
     def _existing_or_submit(self, plan, item):
         # Recover the previously linked run before considering a new submission.
+        run = None
         if item.get("run_id"):
             try:
                 run = self.service.reconcile_run(
@@ -367,13 +460,13 @@ class TestPlanService:
                 )
             ):
                 return run
+        source = self.store.find_image(self.info, item["source_image_id"])
+        if image_fingerprint(source) != item["source_fingerprint"]:
+            raise ValueError("执行期间源图发生变化，已停止该项")
         reusable = self._reusable(item)
         if reusable:
             item["reused"] = True
             return self._reuse_record(plan, item, reusable)
-        source = self.store.find_image(self.info, item["source_image_id"])
-        if image_fingerprint(source) != item["source_fingerprint"]:
-            raise ValueError("执行期间源图发生变化，已停止该项")
         recipe = item["recipe_snapshot"]
         extra = {
             "test_plan_id": plan["id"],
@@ -383,30 +476,50 @@ class TestPlanService:
         }
         if recipe:
             extra["recipe"] = {key: recipe[key] for key in ("id", "name", "version")}
+        requests = item_requests(item)
+        seeds = [request["seed"] for request in requests]
+        completed = {}
+        if run and len(requests) > 1 and run.get("request_hash") == item["request_hash"]:
+            completed = {
+                row["seed"]: row for row in run["items"]
+                if row["status"] == "succeeded" and Path(row.get("image_path") or "").is_file()
+            }
+        settings = RegenSettings(count=len(requests))
+        if item.get("sizes"):
+            if plan["material_size"] == "random":
+                settings = RegenSettings(count=len(requests), size_mode="random")
+            else:
+                settings = RegenSettings(count=len(requests), size_mode="custom", **item["sizes"][0])
         kwargs = {
             "kind": item["kind"],
-            "settings": RegenSettings(),
-            "seeds": [source.seed],
-            "requests": [item["request"]],
-            "expected": [],
+            "settings": settings,
+            "seeds": seeds,
+            "requests": requests,
+            "item_meta": [completed.get(seed, {}) for seed in seeds] if completed else None,
+            "expected": sorted(expected_diff_keys(settings, source)),
             "extra": extra,
         }
         try:
             return self.service._start_run(self.info, source, **kwargs)
         except DuplicateRequestError as exc:
-            previous = exc.previous
+            previous = self.service.reconcile_run(self.info, exc.previous)
             if previous["status"] in ACTIVE:
                 return previous
             if (
-                previous.get("items")
+                previous["status"] == "succeeded"
+                and previous.get("items")
                 and all(
                     Path(result.get("image_path") or "").is_file() for result in previous["items"]
                 )
-                and Path(source.path).stat().st_mtime <= previous.get("created_at", 0)
+                and (
+                    self._same_source(item, previous)
+                    if item["kind"] == "regenerate"
+                    else Path(source.path).stat().st_mtime <= previous.get("created_at", 0)
+                )
             ):
                 item["reused"] = True
                 return self._reuse_record(plan, item, previous)
-            # A missing result is repaired, rather than requesting another candidate.
+            # An invalid or missing previous result cannot satisfy an explicitly started test.
             return self.service._start_run(self.info, source, **kwargs, force=True)
 
     def _reuse_record(self, plan, item, previous):

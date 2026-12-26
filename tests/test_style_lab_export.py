@@ -348,3 +348,45 @@ class DiffNoiseTest(TestCase):
         before = _values(params={"width": 832, "height": 1216, "reference_strength_multiple": [], "reference_image_multiple": []})
         after = _values(params={})
         self.assertEqual(diff_artists(before, after)["params"], [])
+
+
+class CharacterStyleExportAndRegressionTest(TestCase):
+    def test_character_style_exports_to_tags_txt_roundtrips_and_strips_girl_captions(self):
+        from tags_machine_core.style_lab.artist_test import strip_regression_captions
+        from tags_machine_core.style_lab.metadata import CharCaption, ImageRecord
+
+        recipe = _recipe(
+            suffix=tokens_from_text("masterpiece"),
+            character_style=tokens_from_text("1.2::cel shading::, crisp lineart"),
+        )
+        values = artist_values(recipe, source_path=None)
+        self.assertEqual(
+            values["prompt_suffix"],
+            ["masterpiece, ::character: 1.2::cel shading::, crisp lineart::"],
+        )
+        text = render_tags_txt(values)
+        self.assertEqual(roundtrip_problems(text, values), [])
+
+        record = ImageRecord(
+            id="img1",
+            path="a.png",
+            rel_path="a.png",
+            size_bytes=1,
+            mtime_ns=1,
+            char_captions=[
+                CharCaption(positive="girl, akemi homura, 1.2::cel shading::, crisp lineart, smile", negative=""),
+                CharCaption(positive="boy, faceless male, crisp lineart", negative=""),
+            ],
+        )
+        norms = style_norms(recipe)
+        blocks = style_blocks(recipe)
+        stripped, removed = strip_regression_captions(recipe, record, norms, {}, blocks=blocks)
+        self.assertEqual(
+            stripped,
+            [
+                {"positive": "girl, akemi homura, smile", "negative": ""},
+                {"positive": "boy, faceless male, crisp lineart", "negative": ""},
+            ],
+        )
+        self.assertIn("1.2::cel shading::", removed)
+        self.assertIn("crisp lineart", removed)

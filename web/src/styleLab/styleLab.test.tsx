@@ -4,6 +4,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ImageRecord } from "./api";
 import { modelLabel, vibeKey, vibeLabel } from "./format";
 import { emptyFilters, filterImages } from "./ImageBrowser";
+import { CommonalityPanel } from "./CommonalityPanel";
+import * as commonality from "./commonality";
 import { defaultRegenSettings, RegenPanel } from "./RegenPanel";
 import { splitPromptTags } from "./translations";
 
@@ -77,8 +79,49 @@ describe("style lab helpers", () => {
   });
 });
 
+describe("large workspace analysis", () => {
+  it("skips analysis while collapsed and paginates the complete result", () => {
+    const analyze = vi.spyOn(commonality, "analyzeCommonality");
+    const images = Array.from({ length: 101 }, (_, index) => image({ id: String(index) }));
+    const props = { workspaceId: "w", count: images.length, images, selectedId: null, loading: false,
+      translateOn: false, onSelect: vi.fn(), onClose: vi.fn() };
+    const comparison = { picking: false, targetId: null, onTarget: vi.fn(), onPick: vi.fn() };
+    try {
+      const view = render(<CommonalityPanel {...props} comparison={comparison} open={false} />);
+      expect(analyze).not.toHaveBeenCalled();
+      view.rerender(<CommonalityPanel {...props} comparison={comparison} open />);
+      expect(analyze).toHaveBeenCalledWith(images);
+      const rows = () => view.container.querySelectorAll(".sl-common-images tbody tr");
+      expect(rows()).toHaveLength(40);
+      fireEvent.click(screen.getByRole("button", { name: "下一页" }));
+      fireEvent.click(screen.getByRole("button", { name: "下一页" }));
+      expect(rows()).toHaveLength(21);
+      analyze.mockClear();
+      view.rerender(<CommonalityPanel {...props} comparison={comparison} images={images.slice(0, 60)} open={false} />);
+      expect(analyze).not.toHaveBeenCalled();
+    } finally {
+      analyze.mockRestore();
+      cleanup();
+    }
+  });
+});
+
 describe("RegenPanel", () => {
   afterEach(() => cleanup());
+
+  it("keeps exact uint64 seed input and rejects overflow", () => {
+    const change = vi.fn();
+    render(<RegenPanel image={image({})} settings={{ ...defaultRegenSettings, seed_mode: "fixed" }}
+      onChange={change} onSubmit={vi.fn()} error={null} submitting={false} />);
+    const input = screen.getByLabelText("指定种子");
+    fireEvent.change(input, { target: { value: "6193685524" } });
+    expect(change).toHaveBeenLastCalledWith(expect.objectContaining({ seed: 6193685524 }));
+    fireEvent.change(input, { target: { value: "18446744073709551615" } });
+    expect(change).toHaveBeenLastCalledWith(expect.objectContaining({ seed: "18446744073709551615" }));
+    fireEvent.change(input, { target: { value: "18446744073709551616" } });
+    expect(change).toHaveBeenLastCalledWith(expect.objectContaining({ seed: null }));
+    expect(screen.getByRole("alert").textContent).toContain("18446744073709551615");
+  });
 
   it("blocks submit when a fixed seed is missing", () => {
     const onSubmit = vi.fn();

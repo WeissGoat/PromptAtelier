@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ApiClientError } from "../api/client";
 import type { ImageRecord, Recipe, RecipeToken } from "./api";
-import { analyzeCommonality, diffAgainst, tagWeights } from "./commonality";
+import { analyzeCommonality, diffAgainst, rankComparisonImages, tagWeights } from "./commonality";
 import { DuplicateNotice, duplicateOf } from "./DuplicateNotice";
 import {
   addMaterial,
@@ -250,6 +250,23 @@ describe("LibraryPanel", () => {
 });
 
 describe("commonality", () => {
+  it("ranks candidates by the differences displayed for each pair", () => {
+    const base = image("base", "1girl, 2::smile::");
+    const identical = { ...base, id: "same", width: 2000 };
+    const weight = { ...base, id: "weight", prompt: "1girl, smile" };
+    const other = { ...base, id: "other", prompt: "1girl, wink", steps: 99,
+      char_captions: [{ positive: "red hair", negative: "", centers: [] }] };
+    const ranked = rankComparisonImages(base, [other, base, weight, identical, { ...base, id: "missing", has_metadata: false }]);
+    expect(ranked.map(({ image }) => image.id)).toEqual(["same", "weight", "other"]);
+    expect(ranked[0].changes).toBe(0);
+    expect(ranked[1].changes).toBe(1);
+    for (const { image, changes } of ranked) {
+      const diff = diffAgainst(base, [image]);
+      expect(changes).toBe([diff.prompt, diff.character].reduce(
+        (sum, tags) => sum + tags.added.length + tags.missing.length + tags.weights.length, diff.params.length));
+    }
+  });
+
   it("splits tags into tiers, notices mixed weights and recommends the most central image", () => {
     const result = analyzeCommonality([
       image("a", "0.6::ixy::, 1girl, smile, outdoors", { scale: 5 }),

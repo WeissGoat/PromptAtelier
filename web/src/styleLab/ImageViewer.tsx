@@ -6,7 +6,7 @@ import { ChevronLeft, ChevronRight, Copy, ExternalLink, FolderOpen, Maximize2, M
 import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 
 import { errorMessage } from "../api/client";
-import type { ImageRecord, WorkspaceFileInfo, WorkspaceFileRef } from "./api";
+import type { ImageCard, Seed, WorkspaceFileInfo, WorkspaceFileRef } from "./api";
 import { getFileInfo, revealFile, workspaceFileUrl } from "./api";
 import { fileName, formatTime, modelLabel } from "./format";
 
@@ -26,7 +26,7 @@ export function useImageViewer(): ViewerApi {
   return useContext(ViewerContext);
 }
 
-export function sourceViewerItem(image: ImageRecord, label = "原图"): ViewerItem {
+export function sourceViewerItem(image: ImageCard, label = "原图"): ViewerItem {
   const details: Array<[string, string]> = [["模型", modelLabel(image.model)]];
   if (image.seed !== null) details.push(["种子", String(image.seed)]);
   if (image.steps !== null) details.push(["步数", String(image.steps)]);
@@ -36,7 +36,7 @@ export function sourceViewerItem(image: ImageRecord, label = "原图"): ViewerIt
   return { file: { imageId: image.id }, label, path: image.path, details };
 }
 
-export function runViewerItem(imagePath: string, label: string, seed?: number | null): ViewerItem {
+export function runViewerItem(imagePath: string, label: string, seed?: Seed | null): ViewerItem {
   return { file: { path: imagePath }, label, details: seed === undefined || seed === null ? [] : [["种子", String(seed)]] };
 }
 

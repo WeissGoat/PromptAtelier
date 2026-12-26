@@ -44,21 +44,38 @@
 .sl-workflow-dialog input:not([type=checkbox]), .sl-workflow-dialog select, .sl-workflow-dialog textarea { background: var(--surface); border: 1px solid var(--sl-border-strong); border-radius: 4px; box-sizing: border-box; color: inherit; max-width: 100%; padding: 5px; }
 .sl-workflow-dialog textarea { min-height: 60px; width: 100%; }
 .sl-custom-manager { display: grid; gap: 18px; grid-template-columns: minmax(190px, 1fr) 3fr; }
-.sl-custom-manager > aside { border-right: 1px solid var(--sl-border); padding-right: 12px; }
-.sl-custom-manager > aside > .sl-group-row { display: flex; margin-top: 5px; text-align: left; width: 100%; }
+.sl-custom-manager > aside { border-right: 1px solid var(--sl-border); min-width: 0; padding-right: 12px; }
+.sl-custom-manager > aside > .sl-group-row { display: flex; line-height: 1.35; margin-top: 5px; overflow-wrap: anywhere; padding: 5px 8px; text-align: left; white-space: normal; width: 100%; }
 .sl-custom-manager > aside > .sl-group-row.child { margin-left: 12px; width: calc(100% - 12px); }
 .sl-custom-manager > aside > .sl-group-row.on { background: var(--sl-accent-bg); border-color: var(--sl-accent-border); }
 .sl-custom-manager label:not(.sl-check) { display: flex; flex-direction: column; font-size: 12px; gap: 5px; }
 .sl-custom-fields { display: grid; gap: 10px; grid-template-columns: repeat(2, minmax(0, 1fr)); margin-bottom: 16px; }
 .sl-custom-fields .sl-check { grid-column: 1 / -1; }
 .sl-workflow-actions { margin: 10px 0; }
+.sl-material-range { border: 1px solid var(--sl-border); border-radius: 6px; min-width: 0; margin: 10px 0; }
+.sl-material-range input[type=number] { width: 6em; }
+.sl-material-range select { width: min(28em, 65vw); }
+.sl-material-range .sl-workflow-actions { flex-wrap: wrap; }
 .sl-members-list { border: 1px solid var(--sl-border); max-height: 340px; overflow: auto; }
 .sl-member { align-items: center; border-bottom: 1px solid var(--sl-border); display: flex; gap: 8px; padding: 5px; }
 .sl-member label { align-items: center; flex: 1; flex-direction: row !important; min-width: 0; }
 .sl-member img { height: 42px; object-fit: cover; width: 34px; }
 .sl-member span { overflow-wrap: anywhere; }
 .sl-member small { color: var(--sl-muted); display: block; }
-.sl-custom-detail { background: var(--sl-accent-bg); border-radius: 5px; font-size: 11px; margin: 6px 0; padding: 6px; }
+.sl-custom-detail { background: var(--sl-accent-bg); border-radius: 5px; font-size: 11px; margin: 6px 0; overflow-wrap: anywhere; padding: 6px; }
+.sl-custom-detail .sl-representative {
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+  display: block;
+  max-width: 100%;
+  padding: 0;
+}
+.sl-representative:is(:hover, :focus-visible) {
+  outline: 2px solid var(--sl-accent);
+  outline-offset: 2px;
+}
+.sl-representative img { display: block; max-width: 100%; max-height: 130px; }
 .sl-test-picks { display: grid; gap: 8px; margin: 14px 0; }
 .sl-plan-item { border: 1px solid var(--sl-border); border-radius: 5px; font-size: 12px; margin: 8px 0; padding: 8px; }
 .sl-plan-item pre { overflow-wrap: anywhere; white-space: pre-wrap; }
@@ -172,8 +189,12 @@
 .sl-body {
   display: grid;
   flex: 1;
-  grid-template-columns: 210px minmax(0, 1fr) minmax(380px, 470px);
+  grid-template:
+    "filters tools inspector" auto
+    "filters gallery inspector" minmax(0, 1fr)
+    / 232px minmax(0, 1fr) minmax(380px, 470px);
   min-height: 0;
+  position: relative;
 }
 
 .sl-filters,
@@ -189,25 +210,119 @@
   display: flex;
   flex-direction: column;
   gap: 12px;
+  grid-area: filters;
+  min-width: 0;
   padding: 12px;
+}
+
+.sl-filters > * {
+  flex-shrink: 0;
 }
 
 .sl-inspector {
   background: var(--surface);
   border-left: 1px solid var(--sl-border);
+  grid-area: inspector;
+}
+
+.sl-gallery {
+  display: flex;
+  flex-direction: column;
+  grid-area: gallery;
+  min-height: 0;
+  min-width: 0;
+}
+
+.sl-gallery-tools {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  grid-area: tools;
+  min-width: 0;
+  padding: 5px 14px;
+}
+
+.sl-gallery-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.sl-gallery-tools .sl-filter-toggle {
+  display: none;
+}
+
+.sl-gallery-order {
+  cursor: pointer;
 }
 
 .sl-center {
+  flex: 1;
   padding: 0 14px 20px;
 }
 
 @media (max-width: 1280px) {
   .sl-body {
-    grid-template-columns: minmax(0, 1fr) minmax(360px, 430px);
+    grid-template:
+      "tools inspector" auto
+      "gallery inspector" minmax(0, 1fr)
+      / minmax(0, 1fr) min(42%, 430px);
+  }
+
+  .sl-gallery-tools .sl-filter-toggle {
+    display: inline-flex;
+  }
+
+  .sl-filter-toggle[aria-expanded="true"] {
+    background: var(--sl-accent-bg);
+    border-color: var(--sl-accent-border);
+    color: var(--accent-text);
+  }
+
+  .sl-filter-toggle[aria-expanded="true"] .sl-filter-chevron {
+    transform: rotate(180deg);
+  }
+
+  .sl-filter-count {
+    background: var(--sl-accent-bg);
+    border-radius: 4px;
+    color: var(--accent-text);
+    font-variant-numeric: tabular-nums;
+    padding: 2px 4px;
   }
 
   .sl-filters {
     display: none;
+  }
+
+  .sl-filters[data-expanded="true"] {
+    border-top: 1px solid var(--sl-border);
+    box-shadow: 6px 4px 20px #0002;
+    display: flex;
+    grid-area: 2 / 1 / 3 / -1;
+    inset: 0 auto 0 0;
+    overscroll-behavior-y: contain;
+    position: absolute;
+    width: min(300px, 100%);
+    z-index: 5;
+  }
+}
+
+@media (max-width: 980px) {
+  .app-shell:has(.sl-page) {
+    grid-template: auto minmax(0, 1fr) / minmax(0, 1fr);
+    height: 100dvh;
+    min-height: 0;
+  }
+
+  .app-shell:has(.sl-page) > .sidebar {
+    height: auto;
+  }
+
+  .sl-page {
+    height: 100%;
   }
 }
 
@@ -305,6 +420,7 @@
 
 .sl-count {
   color: var(--sl-muted);
+  flex-shrink: 0;
   font-size: 12px;
   font-variant-numeric: tabular-nums;
   margin-left: 6px;
@@ -329,8 +445,18 @@
 }
 
 /* ---- 图片网格 ---- */
+.sl-grid-scroll {
+  position: relative;
+}
+
+.sl-post, .sl-post .sl-grid {
+  position: absolute;
+  left: 0;
+  right: 0;
+}
 
 .sl-post-head {
+  box-sizing: border-box;
   align-items: baseline;
   background: var(--surface-2);
   display: flex;
@@ -357,8 +483,6 @@
 
 .sl-grid {
   display: grid;
-  gap: 8px;
-  grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
 }
 
 .sl-tile {

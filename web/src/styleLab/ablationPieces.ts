@@ -6,7 +6,7 @@ import type { AblationUnit, Recipe } from "./api";
 import { tokensToText } from "./recipeModel";
 import { tokenize } from "./tokens";
 
-export type PieceZone = "prefix" | "suffix" | "new";
+export type PieceZone = "prefix" | "suffix" | "character_style" | "new";
 export type PieceMode = "tag" | "block";
 
 export type AblationPiece = {
@@ -18,7 +18,7 @@ export type AblationPiece = {
   add: string[];
 };
 
-export const ZONE_LABELS: Record<PieceZone, string> = { prefix: "前缀", suffix: "后缀", new: "新增" };
+export const ZONE_LABELS: Record<PieceZone, string> = { prefix: "前缀", suffix: "后缀", character_style: "角色块", new: "新增" };
 
 let counter = 0;
 function pieceId(): string {
@@ -37,8 +37,8 @@ function blockTags(text: string): string[] {
 
 /** 默认分组：按 tag 每个 tag 一组，按块每块一组。 */
 export function defaultPieces(recipe: Recipe, mode: PieceMode): AblationPiece[] {
-  return (["prefix", "suffix"] as const).flatMap((zone) =>
-    recipe[zone].flatMap((block) => {
+  return (["prefix", "suffix", "character_style"] as const).flatMap((zone) =>
+    (recipe[zone] ?? []).flatMap((block) => {
       const tags = blockTags(block.text);
       if (!tags.length) return [];
       return mode === "block"
@@ -54,10 +54,10 @@ export function isDefaultGrouping(pieces: AblationPiece[], recipe: Recipe, mode:
   return shape(pieces) === shape(defaultPieces(recipe, mode));
 }
 
-/** 画风前缀、后缀里每个 tag 出现几次。 */
+/** 画风前缀、后缀、画风角色块里每个 tag 出现几次。 */
 function styleTagCounts(recipe: Recipe): Map<string, number> {
   const counts = new Map<string, number>();
-  [...recipe.prefix, ...recipe.suffix].forEach((block) =>
+  [...recipe.prefix, ...recipe.suffix, ...(recipe.character_style ?? [])].forEach((block) =>
     blockTags(block.text).forEach((tag) => counts.set(tagKey(tag), (counts.get(tagKey(tag)) ?? 0) + 1)),
   );
   return counts;
@@ -141,9 +141,9 @@ export function piecesToUnits(pieces: AblationPiece[], ids: string[], together: 
   return together ? [unit(chosen)] : chosen.map((piece) => unit([piece]));
 }
 
-/** 画风前缀、后缀的文字：存下来的分组对应的是哪一版画风。 */
+/** 画风前缀、后缀、画风角色块的文字：存下来的分组对应的是哪一版画风。 */
 export function styleSignature(recipe: Recipe): string {
-  return `${tokensToText(recipe.prefix)}\n${tokensToText(recipe.suffix)}`;
+  return `${tokensToText(recipe.prefix)}\n${tokensToText(recipe.suffix)}\n${tokensToText(recipe.character_style ?? [])}`;
 }
 
 type Stored = { version?: number; signature: string; mode: PieceMode; pieces: AblationPiece[] };

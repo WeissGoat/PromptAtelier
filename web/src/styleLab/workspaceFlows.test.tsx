@@ -26,6 +26,8 @@ vi.mock("./api", async (importOriginal) => {
 });
 
 import { resetShelfForTests } from "./materialShelf";
+import { EMPTY_CUSTOM_GROUPS, newCustomGroup } from "./customGroups";
+import { GroupPanel } from "./GroupPanel";
 import { RecipeWorkspace } from "./RecipeWorkspace";
 import { StyleLabPage } from "./StyleLabPage";
 
@@ -69,7 +71,7 @@ beforeEach(() => {
 
 afterEach(cleanup);
 
-describe("new recipe", () => {
+describe("recipe workspace", () => {
   const props = {
     workspaceId: "w",
     recipeId: "new1",
@@ -97,6 +99,7 @@ describe("new recipe", () => {
     expect(api.listRecipeRuns).not.toHaveBeenCalled();
     expect(api.saveNewRecipe).not.toHaveBeenCalled();
     expect(screen.queryByRole("button", { name: /删除/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /收藏当前配方/ })).toBeNull();
 
     fireEvent.change(screen.getByLabelText("配方名"), { target: { value: "我的配方" } });
     await waitFor(() => expect(onCreated).toHaveBeenCalled());
@@ -104,6 +107,32 @@ describe("new recipe", () => {
     expect(api.saveNewRecipe.mock.calls[0][1].name).toBe("我的配方");
     expect(await screen.findByText("v1", { selector: ".sl-recipe-meta span" })).toBeTruthy();
     expect(api.saveRecipe).not.toHaveBeenCalled();
+  });
+
+  it("shares group and recipe marks with the gallery without saving or discarding a dirty draft", async () => {
+    const group = newCustomGroup("柔光");
+    const customGroups = { ...EMPTY_CUSTOM_GROUPS, groups: [group] };
+    const recipe = { ...draftRecipe(), name: "暖光", version: 1, source_group: { kind: "custom" as const, id: group.id } };
+    api.getRecipe.mockResolvedValue({ recipe, history: [] });
+    const gallery = <GroupPanel analysis={null} analyzing={null} llmAvailable={false} mode="custom"
+      postBuckets={[]} monthBuckets={[]} selectedGroup={group.id} customGroups={customGroups} workspaceId="w"
+      recipes={[recipe]} onChangeMode={vi.fn()} onSelectGroup={vi.fn()} onSelectRepresentative={vi.fn()} onOpenRecipe={vi.fn()} />;
+    const { rerender } = render(gallery);
+    const button = (name: string) => screen.getByRole("button", { name });
+    fireEvent.click(button("收藏配方「暖光」"));
+    rerender(<RecipeWorkspace {...props} recipes={[recipe]} customGroups={customGroups} onCreated={vi.fn()} unsaved={null} />);
+    const input = await screen.findByLabelText("配方名") as HTMLInputElement;
+    expect(button("收藏当前配方「暖光」").getAttribute("aria-pressed")).toBe("true");
+    fireEvent.change(input, { target: { value: "未保存的改名" } });
+    fireEvent.click(button("标记当前配方「暖光」为已采用"));
+    fireEvent.click(button("收藏分组「柔光」"));
+    expect(button("标记配方「暖光」为已采用").getAttribute("aria-pressed")).toBe("true");
+    expect(input.value).toBe("未保存的改名");
+    expect(api.saveRecipe).not.toHaveBeenCalled();
+    expect(api.saveNewRecipe).not.toHaveBeenCalled();
+    rerender(gallery);
+    expect(button("收藏分组「柔光」").getAttribute("aria-pressed")).toBe("true");
+    expect(button("标记配方「暖光」为已采用").getAttribute("aria-pressed")).toBe("true");
   });
 });
 

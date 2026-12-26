@@ -1,9 +1,9 @@
-import { ChevronDown, ChevronRight, Sparkles } from "lucide-react";
+import { Sparkles, X } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 
 import type { ImageRecord } from "./api";
 import { sourceImageUrl } from "./api";
-import { analyzeCommonality, diffAgainst, type ImageProfile, type TagDiff, type TagStat, type TagTiers } from "./commonality";
+import { analyzeCommonality, diffAgainst, rankComparisonImages, type Commonality, type ImageProfile, type TagDiff, type TagStat, type TagTiers } from "./commonality";
 import { useTranslations } from "./translations";
 
 const RECOMMEND = 3;
@@ -16,155 +16,197 @@ type CommonalityPanelProps = {
   selectedId: string | null;
   translateOn: boolean;
   onSelect: (id: string) => void;
+  comparison: {
+    targetId: string | null;
+    picking: boolean;
+    onPick: () => void;
+    onTarget: (id: string | null) => void;
+  };
 };
 
-/** 图片网格下方：当前筛选的图里提示词和参数的共性与差异，帮着挑配方的起点。 */
-export function CommonalityPanel({ workspaceId, images, selectedId, translateOn, onSelect }: CommonalityPanelProps) {
-  const [open, setOpen] = useState(true);
-  const result = useMemo(() => analyzeCommonality(images), [images]);
+/** 与网格分别滚动的底部抽屉；关闭时结束分析，网格仍保留当前位置。 */
+export function CommonalityPanel({ open, loading, count, onClose, ...props }: CommonalityPanelProps & {
+  open: boolean; loading: boolean; count: number; onClose: () => void;
+}) {
+  if (!open) return null;
+  return (
+    <section className="sl-common" aria-label="共性分析" id="sl-common-drawer">
+      <header className="sl-common-head">
+        <Sparkles size={14} aria-hidden="true" /><strong>共性分析</strong>
+        <span className="sl-muted">当前筛选的 {count} 张</span>
+        <button aria-label="关闭共性分析" className="sl-icon-btn" onClick={onClose} type="button"><X size={16} /></button>
+      </header>
+      <div className="sl-common-scroll">
+        {loading ? <p className="sl-muted" role="status">正在读取图片记录…</p> : <CommonalityAnalysis {...props} />}
+      </div>
+    </section>
+  );
+}
+
+const PAGE_SIZE = 40;
+
+function CommonalityAnalysis(props: CommonalityPanelProps) {
+  const { images } = props;
+  const local = useMemo(() => images.length <= 128 ? analyzeCommonality(images) : null, [images]);
+  const [job, setJob] = useState<{ images: ImageRecord[]; result?: Commonality; failed?: boolean }>();
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    if (local) return;
+    let worker: Worker | undefined;
+    try {
+      worker = new Worker(new URL("./commonality.worker.ts", import.meta.url), { type: "module" });
+      worker.onmessage = (event: MessageEvent<Commonality>) => {
+        setJob({ images, result: event.data });
+        worker?.terminate();
+      };
+      worker.onerror = () => { setJob({ images, failed: true }); worker?.terminate(); };
+      worker.postMessage(images);
+    } catch {
+      setJob({ images, failed: true });
+    }
+    return () => worker?.terminate();
+  }, [images, local, attempt]);
+  const current = job?.images === images ? job : undefined;
+  const result = local ?? current?.result;
+  if (result) return <CommonalityResults {...props} result={result} />;
+  if (current?.failed) return <p role="alert">共性分析失败。 <button type="button" onClick={() => {
+    setJob(undefined); setAttempt((n) => n + 1);
+  }}>重试</button></p>;
+  return <p className="sl-muted" role="status">正在分析 {images.length} 张图片…</p>;
+}
+
+function CommonalityResults({ workspaceId, result, selectedId, translateOn, onSelect, comparison }: CommonalityPanelProps & { result: Commonality }) {
+  const [page, setPage] = useState(0);
+  useEffect(() => setPage(0), [result]);
   const tags = useMemo(
     () => [...result.prompt.all, ...result.prompt.most, ...result.prompt.few, ...result.character.all, ...result.character.most].map((stat) => stat.tag),
     [result],
   );
-  const { lookup } = useTranslations(open ? tags : [], translateOn);
+  const { lookup } = useTranslations(tags, translateOn);
+  const usable = useMemo(() => result.profiles.map((profile) => profile.image), [result]);
 
   if (result.count < 2) {
-    return (
-      <section className="sl-common">
-        <header className="sl-common-head">
-          <Sparkles size={14} aria-hidden="true" />
-          <span className="sl-zone-title">共性分析</span>
-          <span className="sl-muted">至少要有两张带元数据的图才能比较；可以在左栏换个分组或清除筛选。</span>
-        </header>
-      </section>
-    );
+    return <p className="sl-muted">至少要有两张带元数据的图才能比较；可以在左栏换个分组或清除筛选。</p>;
   }
 
+  const pages = Math.ceil(result.profiles.length / PAGE_SIZE);
+  const currentPage = Math.min(page, pages - 1);
   const recommended = result.profiles.slice(0, RECOMMEND);
-  const usable = result.profiles.map((profile) => profile.image);
   const focused = usable.find((image) => image.id === selectedId) ?? null;
   return (
-    <section className="sl-common" aria-label="共性分析">
-      <header className="sl-common-head">
-        <button className="sl-section-toggle" onClick={() => setOpen(!open)} type="button">
-          {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-          <Sparkles size={14} aria-hidden="true" />
-          共性分析
-        </button>
-        <span className="sl-muted">
-          当前筛选的 {result.count} 张 · 共有 {result.prompt.all.length} 个 tag · 参数不一致 {result.params.filter((item) => !item.consistent).length} 项
-        </span>
-      </header>
-      {open ? (
-        <div className="sl-common-body">
-          {focused ? (
-            <FocusDiff image={focused} images={usable} lookup={lookup} onSelect={onSelect} workspaceId={workspaceId} />
-          ) : (
-            <p className="sl-hint">在上面选中一张图，这里会列出它和其他图的差异。</p>
-          )}
-          <div className="sl-common-block">
-            <h3>推荐作为基准</h3>
-            <p className="sl-muted">和其他图的提示词重合度最高、参数和多数一致的图，划分出的画风最有代表性。点图片选中它，再在右栏新建配方。</p>
-            <div className="sl-common-recommend">
-              {recommended.map((profile, index) => (
-                <button
-                  className={`sl-common-pick ${profile.image.id === selectedId ? "on" : ""}`}
-                  key={profile.image.id}
-                  onClick={() => onSelect(profile.image.id)}
-                  type="button"
-                >
-                  <img alt="" loading="lazy" src={sourceImageUrl(workspaceId, profile.image.id, 240)} />
-                  <span className="sl-common-pick-text">
-                    <strong>
-                      {index === 0 ? "首选" : `备选 ${index}`} · 重合 {Math.round(profile.overlap * 100)}%
-                    </strong>
-                    <span className="sl-muted">{profileReason(profile)}</span>
-                  </span>
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <TierBlock lookup={lookup} title="提示词" tiers={result.prompt} total={result.count} />
-          {result.character.all.length + result.character.most.length + result.character.few.length ? (
-            <TierBlock lookup={lookup} title="角色提示词" tiers={result.character} total={result.count} />
-          ) : null}
-
-          <div className="sl-common-block">
-            <h3>参数</h3>
-            <table className="sl-common-params">
-              <tbody>
-                {result.params.map((param) => (
-                  <tr className={param.consistent ? "" : "diff"} key={param.key}>
-                    <th>{param.label}</th>
-                    <td>
-                      {param.consistent ? (
-                        <span className="sl-common-value" title={param.majority}>
-                          {param.majority}
-                        </span>
-                      ) : (
-                        param.values.map((item) => (
-                          <span className="sl-common-value" key={item.value} title={item.value}>
-                            {item.value}
-                            <span className="sl-count">×{item.count}</span>
-                          </span>
-                        ))
-                      )}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-
-          <div className="sl-common-block">
-            <h3>逐张差异</h3>
-            <table className="sl-common-images">
-              <thead>
-                <tr>
-                  <th>图</th>
-                  <th>重合</th>
-                  <th>缺少多数图都有的</th>
-                  <th>只有这张有的</th>
-                  <th>参数和多数不同</th>
-                </tr>
-              </thead>
-              <tbody>
-                {result.profiles.map((profile) => (
-                  <tr
-                    className={profile.image.id === selectedId ? "on" : ""}
-                    key={profile.image.id}
-                    onClick={() => onSelect(profile.image.id)}
-                  >
-                    <td>
-                      <img alt="" loading="lazy" src={sourceImageUrl(workspaceId, profile.image.id, 120)} />
-                    </td>
-                    <td className="num">{Math.round(profile.overlap * 100)}%</td>
-                    <td>
-                      <TagList tags={profile.missing} tone="missing" />
-                    </td>
-                    <td>
-                      <TagList tags={profile.unique} tone="unique" />
-                    </td>
-                    <td>
-                      {profile.deviations.length ? (
-                        profile.deviations.map((item) => (
-                          <span className="sl-common-dev" key={item.label} title={`多数是 ${item.majority}`}>
-                            {item.label} {item.value}
-                          </span>
-                        ))
-                      ) : (
-                        <span className="sl-muted">一致</span>
-                      )}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+    <div className="sl-common-body">
+      <p className="sl-muted">{result.count} 张带元数据 · 共有 {result.prompt.all.length} 个 tag · 参数不一致 {result.params.filter((item) => !item.consistent).length} 项</p>
+      {focused ? (
+        <FocusDiff key={focused.id} comparison={comparison} image={focused} images={usable} lookup={lookup} onSelect={onSelect} workspaceId={workspaceId} />
+      ) : (
+        <p className="sl-hint">在上面选中一张图，这里会列出它和其他图的差异。</p>
+      )}
+      <div className="sl-common-block">
+        <h3>推荐作为基准</h3>
+        <p className="sl-muted">和其他图的提示词重合度最高、参数和多数一致的图，划分出的画风最有代表性。点图片选中它，再在右栏新建配方。</p>
+        <div className="sl-common-recommend">
+          {recommended.map((profile, index) => (
+            <button
+              className={`sl-common-pick ${profile.image.id === selectedId ? "on" : ""}`}
+              key={profile.image.id}
+              onClick={() => onSelect(profile.image.id)}
+              type="button"
+            >
+              <img alt="" loading="lazy" src={sourceImageUrl(workspaceId, profile.image.id, 240)} />
+              <span className="sl-common-pick-text">
+                <strong>
+                  {index === 0 ? "首选" : `备选 ${index}`} · 重合 {Math.round(profile.overlap * 100)}%
+                </strong>
+                <span className="sl-muted">{profileReason(profile)}</span>
+              </span>
+            </button>
+          ))}
         </div>
+      </div>
+
+      <TierBlock lookup={lookup} title="提示词" tiers={result.prompt} total={result.count} />
+      {result.character.all.length + result.character.most.length + result.character.few.length ? (
+        <TierBlock lookup={lookup} title="角色提示词" tiers={result.character} total={result.count} />
       ) : null}
-    </section>
+
+      <div className="sl-common-block">
+        <h3>参数</h3>
+        <table className="sl-common-params">
+          <tbody>
+            {result.params.map((param) => (
+              <tr className={param.consistent ? "" : "diff"} key={param.key}>
+                <th>{param.label}</th>
+                <td>
+                  {param.consistent ? (
+                    <span className="sl-common-value" title={param.majority}>
+                      {param.majority}
+                    </span>
+                  ) : (
+                    param.values.map((item) => (
+                      <span className="sl-common-value" key={item.value} title={item.value}>
+                        {item.value}
+                        <span className="sl-count">×{item.count}</span>
+                      </span>
+                    ))
+                  )}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+
+      <div className="sl-common-block">
+        <h3>逐张差异</h3>
+        <table className="sl-common-images">
+          <thead>
+            <tr>
+              <th>图</th>
+              <th>重合</th>
+              <th>缺少多数图都有的</th>
+              <th>只有这张有的</th>
+              <th>参数和多数不同</th>
+            </tr>
+          </thead>
+          <tbody>
+            {result.profiles.slice(currentPage * PAGE_SIZE, (currentPage + 1) * PAGE_SIZE).map((profile) => (
+              <tr
+                className={profile.image.id === selectedId ? "on" : ""}
+                key={profile.image.id}
+                onClick={() => onSelect(profile.image.id)}
+              >
+                <td>
+                  <img alt="" loading="lazy" src={sourceImageUrl(workspaceId, profile.image.id, 120)} />
+                </td>
+                <td className="num">{Math.round(profile.overlap * 100)}%</td>
+                <td>
+                  <TagList tags={profile.missing} tone="missing" />
+                </td>
+                <td>
+                  <TagList tags={profile.unique} tone="unique" />
+                </td>
+                <td>
+                  {profile.deviations.length ? (
+                    profile.deviations.map((item) => (
+                      <span className="sl-common-dev" key={item.label} title={`多数是 ${item.majority}`}>
+                        {item.label} {item.value}
+                      </span>
+                    ))
+                  ) : (
+                    <span className="sl-muted">一致</span>
+                  )}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+        {pages > 1 && <nav aria-label="逐张差异分页">
+          <button disabled={currentPage === 0} onClick={() => setPage(currentPage - 1)} type="button">上一页</button>
+          <span> {currentPage + 1} / {pages} </span>
+          <button disabled={currentPage + 1 === pages} onClick={() => setPage(currentPage + 1)} type="button">下一页</button>
+        </nav>}
+      </div>
+    </div>
   );
 }
 
@@ -263,22 +305,25 @@ function TagList({ tags, tone }: { tags: string[]; tone: "missing" | "unique" })
 
 /** 选中的图和其他图比：默认和"多数"比，也可以挑一张一对一比。 */
 function FocusDiff({
+  comparison,
   image,
   images,
   workspaceId,
   lookup,
   onSelect,
 }: {
+  comparison: CommonalityPanelProps["comparison"];
   image: ImageRecord;
   images: ImageRecord[];
   workspaceId: string;
   lookup: (text: string) => string | undefined;
   onSelect: (id: string) => void;
 }) {
-  const [target, setTarget] = useState<string | null>(null);
-  const others = images.filter((item) => item.id !== image.id);
-  const against = others.find((item) => item.id === target) ?? null;
-  useEffect(() => setTarget(null), [image.id]);
+  const { targetId, onTarget, onPick, picking } = comparison;
+  const others = useMemo(() => images.filter((item) => item.id !== image.id), [images, image.id]);
+  const ranked = useMemo(() => rankComparisonImages(image, images), [image, images]);
+  const match = ranked.find((candidate) => candidate.image.id === targetId);
+  const against = match?.image ?? null;
   const diff = useMemo(() => diffAgainst(image, against ? [against] : others), [image, against, others]);
   const single = Boolean(against);
   const empty =
@@ -288,23 +333,31 @@ function FocusDiff({
   return (
     <div className="sl-common-block sl-common-focus">
       <h3>选中的图和{single ? "另一张" : `其他 ${others.length} 张的多数`}比</h3>
+      <div className="sl-compare-pick-tools">
+        <button aria-pressed={picking} className="sl-ghost" onClick={onPick} type="button">
+          {picking ? "取消选对比图" : "从上方选对比图"}
+        </button>
+        <span className="sl-muted" title={against?.rel_path}>
+          {match ? `对比图 ${match.image.rel_path.split(/[\\/]/).pop()} · ${match.changes} 项差异` : "候选图按差异从少到多排列"}
+        </span>
+      </div>
       <div className="sl-common-targets">
         <span className="sl-common-target mine" title="选中的图">
           <img alt="选中的图" src={sourceImageUrl(workspaceId, image.id, 160)} />
         </span>
         <span className="sl-muted">对比</span>
-        <button className={`sl-common-target-all ${single ? "" : "on"}`} onClick={() => setTarget(null)} type="button">
+        <button className={`sl-common-target-all ${single ? "" : "on"}`} onClick={() => onTarget(null)} type="button">
           多数
         </button>
-        {others.map((other) => (
+        {ranked.map(({ image: other, changes }) => (
           <button
             aria-label={`和 ${other.rel_path} 比`}
-            aria-pressed={other.id === target}
-            className={`sl-common-target ${other.id === target ? "on" : ""}`}
+            aria-pressed={other.id === targetId}
+            className={`sl-common-target ${other.id === targetId ? "on" : ""}`}
             key={other.id}
-            onClick={() => setTarget(other.id)}
+            onClick={() => onTarget(other.id)}
             onDoubleClick={() => onSelect(other.id)}
-            title={`${other.rel_path}
+            title={`${other.rel_path} · ${changes} 项差异
 单击对比，双击改为选中它`}
             type="button"
           >

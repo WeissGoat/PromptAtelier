@@ -1,7 +1,8 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import type { ImageRecord, PostInfo } from "./api";
+import type { ImageRecord, PostInfo, RecipeSummary, StyleGroup } from "./api";
+import { EMPTY_CUSTOM_GROUPS, newCustomGroup } from "./customGroups";
 import { GroupPanel, groupImageIds, monthBuckets, postBuckets } from "./GroupPanel";
 
 function image(id: string, post: PostInfo | null): ImageRecord {
@@ -49,6 +50,85 @@ const images = [
 
 afterEach(cleanup);
 
+describe("sidebar marks", () => {
+  const parent = { ...newCustomGroup("主组"), id: "cg_parent" };
+  const child = { ...newCustomGroup("子组", parent.id), id: "cg_child" };
+  const recipe: RecipeSummary = {
+    id: "r1", name: "薄涂", version: 1, stage: "edit", locked: true, source_image_id: null, group_id: null,
+    source_group: { kind: "custom", id: child.id }, updated_at: 0, test_summary: { plan_id: "p", status: "succeeded", roles: {} },
+  };
+  const props = {
+    workspaceId: "w", analysis: null, analyzing: null, llmAvailable: true, mode: "custom" as const,
+    postBuckets: postBuckets(images), monthBuckets: monthBuckets(images), selectedGroup: null,
+    customGroups: { ...EMPTY_CUSTOM_GROUPS, groups: [parent, child] }, recipes: [recipe],
+    onChangeMode: vi.fn(), onSelectGroup: vi.fn(), onSelectRepresentative: vi.fn(), onOpenRecipe: vi.fn(),
+  };
+  const button = (name: string) => screen.getByRole("button", { name });
+  const pressed = (name: string) => button(name).getAttribute("aria-pressed");
+
+  afterEach(() => {
+    window.localStorage.clear();
+    vi.restoreAllMocks();
+  });
+
+  it("toggles marks independently without selecting the group or opening the recipe", () => {
+    const { rerender } = render(<GroupPanel {...props} />);
+    fireEvent.click(button("收藏分组「子组」"));
+    fireEvent.click(button("标记分组「子组」为已采用"));
+    fireEvent.click(button("收藏配方「薄涂」"));
+    expect(pressed("收藏分组「主组」")).toBe("false");
+    expect(pressed("收藏分组「子组」")).toBe("true");
+    expect(pressed("标记分组「子组」为已采用")).toBe("true");
+    expect(pressed("标记配方「薄涂」为已采用")).toBe("false");
+    expect(screen.getByText("已测试")).toBeTruthy();
+    expect(props.onSelectGroup).not.toHaveBeenCalled();
+    expect(props.onOpenRecipe).not.toHaveBeenCalled();
+    fireEvent.click(button("收藏分组「子组」"));
+    rerender(<GroupPanel {...props} workspaceId="other" />);
+    expect(pressed("收藏配方「薄涂」")).toBe("false");
+    expect(pressed("标记分组「子组」为已采用")).toBe("false");
+    rerender(<GroupPanel {...props} selectedGroup={parent.id}
+      customGroups={{ ...props.customGroups, groups: [parent, { ...child, name: "新组名" }] }}
+      recipes={[{ ...recipe, version: 2, name: "新配方名" }]} />);
+    expect(pressed("收藏分组「新组名」")).toBe("false");
+    expect(pressed("标记分组「新组名」为已采用")).toBe("true");
+    expect(pressed("收藏配方「新配方名」")).toBe("true");
+    fireEvent.click(screen.getByText("新组名"));
+    fireEvent.click(screen.getByText("新配方名"));
+    expect(props.onSelectGroup).toHaveBeenCalledWith(child.id);
+    expect(props.onOpenRecipe).toHaveBeenCalledWith(recipe.id);
+  });
+
+  it("follows automatic group members through renumbering and keeps post and month marks distinct", () => {
+    const group: StyleGroup = { id: "g1", name: "水彩", image_ids: ["a1", "a2"], image_count: 2, post_count: 1,
+      date_from: null, date_to: null, signature: [], signature_kind: "style", children: [] };
+    const analysis = { groups: [group], categories: {}, classified: 0, total_tags: 0, job_id: null };
+    const { rerender } = render(<GroupPanel {...props} mode="style" analysis={analysis} />);
+    fireEvent.click(button("收藏分组「水彩」"));
+    rerender(<GroupPanel {...props} mode="style" analysis={{ ...analysis, groups: [
+      { ...group, name: "厚涂", image_ids: ["b1"] }, { ...group, id: "g2", image_ids: ["a2", "a1"] },
+    ] }} />);
+    expect(pressed("收藏分组「厚涂」")).toBe("false");
+    expect(pressed("收藏分组「水彩」")).toBe("true");
+    rerender(<GroupPanel {...props} mode="post" />);
+    fireEvent.click(button("收藏分组「プロセカ」"));
+    rerender(<GroupPanel {...props} mode="month" />);
+    expect(pressed("收藏分组「2026 年 8 月」")).toBe("false");
+    rerender(<GroupPanel {...props} mode="post" />);
+    expect(pressed("收藏分组「プロセカ」")).toBe("true");
+  });
+
+  it("warns when storage is unavailable and still allows toggling", () => {
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new Error("quota"); });
+    render(<GroupPanel {...props} />);
+    fireEvent.click(button("收藏分组「主组」"));
+    fireEvent.click(button("标记分组「主组」为已采用"));
+    expect(screen.getByRole("alert").textContent).toContain("无法保存标记");
+    expect(pressed("收藏分组「主组」")).toBe("true");
+    expect(pressed("标记分组「主组」为已采用")).toBe("true");
+  });
+});
+
 describe("post and month groups", () => {
   it("groups images by post in grid order and by month from early to late", () => {
     expect(postBuckets(images).map((bucket) => [bucket.name, bucket.sub, bucket.imageIds])).toEqual([
@@ -86,6 +166,7 @@ describe("post and month groups", () => {
       recipes: [],
       onChangeMode,
       onSelectGroup,
+      onSelectRepresentative: vi.fn(),
       onOpenRecipe: vi.fn(),
     };
     const { rerender } = render(<GroupPanel {...props} mode="style" />);

@@ -11,13 +11,17 @@ const OPENERS: Record<string, string> = { "{": "}", "[": "]", "(": ")" };
 const CLOSERS = new Set(Object.values(OPENERS));
 const WEIGHT_OPEN_RE = /-?\d+(?:\.\d+)?::/y;
 const WEIGHT_OPEN_GLOBAL_RE = /-?\d+(?:\.\d+)?::/g;
-const NUMBER_AT_END_RE = /-?\d+(?:\.\d+)?$/;
 const SD_WEIGHT_RE = /:-?\d+(?:\.\d+)?$/;
 export const DEFAULT_SEP = ", ";
 
-export function tokenize(text: string): TokenList {
+export function tokenize(text: string, protectChoices = false): TokenList {
   const source = text ?? "";
   const isProtected = protectedMask(source);
+  if (protectChoices) {
+    for (const match of source.matchAll(/\|\|.*?\|\|/gs)) {
+      isProtected.fill(true, match.index, match.index! + match[0].length);
+    }
+  }
   const segments: Array<[number, number]> = [];
   let start = 0;
   for (let index = 0; index < source.length; index += 1) {
@@ -137,10 +141,14 @@ function weightRanges(text: string): Array<[number, number]> {
   const ranges: Array<[number, number]> = [];
   let index = 0;
   while (index < text.length) {
+    const char = text[index];
+    if (char !== "-" && (char < "0" || char > "9")) {
+      index += 1;
+      continue;
+    }
     WEIGHT_OPEN_RE.lastIndex = index;
-    // 紧跟在上一个权重组后面（只隔空格）的也算组的开头："1.2::a,:: -2::b, c,::"。
-    const afterGroup = ranges.length > 0 && !text.slice(ranges[ranges.length - 1][1], index).replace(/[ \t]/g, "");
-    const match = afterGroup || isTokenStart(text, index) ? WEIGHT_OPEN_RE.exec(text) : null;
+    const lastEnd = ranges.length ? ranges[ranges.length - 1][1] : 0;
+    const match = isTokenStart(text, index, lastEnd) ? WEIGHT_OPEN_RE.exec(text) : null;
     if (!match) {
       index += 1;
       continue;
@@ -162,7 +170,8 @@ function weightClose(text: string, position: number): number | null {
   let index = position;
   while (index < text.length - 1) {
     if (text.startsWith("::", index)) {
-      if (NUMBER_AT_END_RE.test(text.slice(0, index))) {
+      const preceding = text[index - 1];
+      if (preceding >= "0" && preceding <= "9") {
         depth += 1;
       } else {
         depth -= 1;
@@ -178,11 +187,11 @@ function weightClose(text: string, position: number): number | null {
   return null;
 }
 
-function isTokenStart(text: string, index: number): boolean {
-  const before = text.slice(0, index).replace(/[ \t]+$/, "");
-  if (!before) {
-    return true;
-  }
-  const last = before[before.length - 1];
+function isTokenStart(text: string, index: number, lastGroupEnd: number): boolean {
+  // 相邻权重组之间可以只有空格；只检查紧挨候选数字的字符。
+  let cursor = index - 1;
+  while (cursor >= lastGroupEnd && (text[cursor] === " " || text[cursor] === "\t")) cursor -= 1;
+  if (cursor < lastGroupEnd) return true;
+  const last = text[cursor];
   return SEPARATORS.has(last) || last === "{" || last === "[" || last === "(";
 }
