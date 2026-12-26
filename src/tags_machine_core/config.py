@@ -42,6 +42,8 @@ class WebConfig(BaseModel):
     project_requires: list[str] = Field(default_factory=list)
     # 出图历史额外扫描的目录（如定时跑图输出 design/auto），每个子目录算一批
     history_roots: list[str] = Field(default_factory=list)
+    # Name-only legacy images may refer to a different generation of the node library.
+    compare_legacy_design_root: Path | None = None
 
 
 class NovelAIConfig(BaseModel):

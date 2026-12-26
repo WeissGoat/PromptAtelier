@@ -674,6 +674,162 @@ def coverage_report(
     }
 
 
+_NUDE_TAGS = frozenset({"nude", "completely_nude", "topless", "bottomless"})
+_CLOTHED_BODY_TAGS = frozenset({
+    "dress", "skirt", "pleated_skirt", "shirt", "blouse", "school_uniform", "serafuku", "sailor_collar",
+    "magical_girl", "pantyhose", "black_pantyhose", "thighhighs", "socks", "underwear", "panties", "bra",
+    "open_clothes", "open_skirt", "lifted_skirt", "clothes_around_waist",
+})
+_WIDE_SHOT_TAGS = frozenset({"wide_shot", "very_wide_shot", "distant_view"})
+_CLOSE_FOCUS_TAGS = frozenset({"face_focus", "pussy_focus", "foot_focus", "cum_on_face", "close_up"})
+_CROPPED_NO_FLOOR_TAGS = frozenset({"cowboy_shot", "upper_body", "portrait", "close_up", "face_focus"})
+_FULL_FRAME_FLOOR_TAGS = frozenset({"full_body", "wide_shot", "very_wide_shot", "from_below", "low_angle"})
+_FLOOR_ANCHOR_TAGS = frozenset({"checkerboard_floor", "barefoot", "feet_on_floor"})
+_UPPER_BODY_MALE_POSES = frozenset({"prone_bone", "missionary", "hugging", "hug_from_behind", "kiss", "french_kiss"})
+_SOLO_FEMALE_FOCUS_TAGS = frozenset({"pussy_focus", "female_masturbation"})
+_MALE_INTERACTION_HINTS = frozenset({
+    "penis", "vaginal", "anal", "fellatio", "deepthroat", "handjob", "footjob", "paizuri",
+    "sex", "after_sex", "imminent_penetration", "groping", "grabbing", "male_hand", "male_hands",
+    "faceless_male", "nude_male", "clothed_female_nude_male", "male_pubic_hair", "cum", "cum_in_pussy",
+})
+_TEAR_TAGS = frozenset({"tears", "crying", "teardrop", "tearing_up", "sobbing", "streaming_tears"})
+
+
+@register
+class PromptPitfalls(_Base):
+    """高频提示词避坑静态检查（全部只给 warn，不阻断也不替代人工裁决）。"""
+
+    id = "prompt_pitfalls"
+
+    def validate_frame(self, frame, profile, ctx):
+        issues: list[ContractIssue] = []
+        pos_blocks = prompt_blocks(frame, "positive")
+        neg_blocks = prompt_blocks(frame, "negative")
+        pos_by_char: dict[str, set[str]] = {}
+        neg_by_char: dict[str, set[str]] = {}
+        all_pos: set[str] = set()
+        all_neg: set[str] = set()
+
+        for block in pos_blocks:
+            keys = {tag.key for tag in tokenize_prompt(block.text, profile.separator) if tag.key}
+            pos_by_char[block.character or ""] = keys
+            all_pos.update(keys)
+
+        for block in neg_blocks:
+            scope = block.character or ""
+            tags = [tag for tag in tokenize_prompt(block.text, profile.separator) if tag.key]
+            keys = {tag.key for tag in tags}
+            neg_by_char[scope] = keys
+            all_neg.update(keys)
+            if profile.family == "novelai":
+                neg_weighted = next((tag.raw for tag in tags if "numeric" in tag.syntaxes and tag.weight < 0), None)
+                if neg_weighted:
+                    issues.append(self.issue(
+                        "warn",
+                        f"negative 块本身已是负向语境，写负权重（如「{neg_weighted}」）会形成双重否定并削弱压制；强化屏蔽请改用正权重如 2::...::",
+                        frame, block=block.key, tag=neg_weighted,
+                    ))
+
+        # 1) 同作用域或 Shared Base 与负向同词对冲
+        base_pos = pos_by_char.get("", set())
+        for scope, n_keys in neg_by_char.items():
+            same_pos = pos_by_char.get(scope, set())
+            for key in sorted(same_pos & n_keys):
+                issues.append(self.issue(
+                    "warn",
+                    f"「{key}」同时出现在正向与对应负向（{f'negative {scope}' if scope else 'negative'}）中，正负互相抵消",
+                    frame, block=f"negative {scope}".strip(), tag=key,
+                ))
+            if scope:
+                for key in sorted((base_pos - same_pos) & n_keys):
+                    issues.append(self.issue(
+                        "warn",
+                        f"主提示词含共享词「{key}」，但 negative {scope} 将其封禁，分角色生成时可能压掉共享画面元素",
+                        frame, block=f"negative {scope}", tag=key,
+                    ))
+
+        # 2) 已知语义/词根对冲（全部仅 warn）
+        if {"soul_gem", "gem_ring"} & all_pos:
+            blocked_rings = sorted({"ring", "finger_ring", "wedding_ring", "gem", "jewel", "gemstone"} & all_neg)
+            if blocked_rings:
+                issues.append(self.issue(
+                    "warn",
+                    f"正向含 soul_gem，但负向封了「{', '.join(blocked_rings)}」（ring/gem 词根会压制左手灵魂宝石戒指）",
+                    frame, block="negative", tag=blocked_rings[0],
+                ))
+        if "after_sex" in all_pos and "sex" in all_neg:
+            issues.append(self.issue("warn", "正向含 after_sex 但负向封了 sex，词根对冲可能削弱事后状态", frame, block="negative", tag="sex"))
+        if {"imminent_penetration", "penetration", "vaginal"} & all_pos and "penetration" in all_neg:
+            issues.append(self.issue("warn", "正向含插入/准备插入词但负向封了 penetration，词根对冲", frame, block="negative", tag="penetration"))
+        if {"half_closed_eyes", "closed_eyes"} & all_pos and "closed_eyes" in all_neg:
+            issues.append(self.issue("warn", "正向含闭眼/半睁眼词但负向封了 closed_eyes，易拉扯眼部状态", frame, block="negative", tag="closed_eyes"))
+        if {"x_ray", "cross_section"} & all_pos and "organs" in all_neg:
+            issues.append(self.issue("warn", "剖面透视（x-ray/cross-section）帧负向封 organs 易把子宫剖面一并吞掉", frame, block="negative", tag="organs"))
+
+        # 3) 高频词条与构图陷阱（NAI 家族生效，仅 warn）
+        if profile.family == "novelai":
+            if "knees_up" in all_pos:
+                issues.append(self.issue(
+                    "warn",
+                    "「knees_up」在 NAI 中实为抬膝曲腿坐/躺，并非膝上裁切；站姿半身请改用 cowboy_shot, straight_legs",
+                    frame, block="positive", tag="knees_up",
+                ))
+            if (_NUDE_TAGS & all_pos) and "discarded_clothes" in all_pos and not (_CLOTHED_BODY_TAGS & all_pos):
+                issues.append(self.issue(
+                    "warn",
+                    "全裸帧带「discarded_clothes」易诱发模型往角色身上回穿衣物；若非刚脱完衔接可移出正词",
+                    frame, block="positive", tag="discarded_clothes",
+                ))
+            wide = sorted(_WIDE_SHOT_TAGS & all_pos)
+            close = sorted(_CLOSE_FOCUS_TAGS & all_pos)
+            if wide and close:
+                issues.append(self.issue(
+                    "warn",
+                    f"远景词（{', '.join(wide)}）与局部特写词（{', '.join(close)}）同框，景别会互相拉扯",
+                    frame, block="positive", tag=wide[0],
+                ))
+            cropped = sorted(_CROPPED_NO_FLOOR_TAGS & all_pos)
+            floors = sorted(_FLOOR_ANCHOR_TAGS & all_pos)
+            if cropped and floors and not (_FULL_FRAME_FLOOR_TAGS & all_pos):
+                issues.append(self.issue(
+                    "warn",
+                    f"近景裁切（{', '.join(cropped)}）与地面锚点（{', '.join(floors)}）同框且无 full_body/wide_shot，易使地板浮空或错投到家具上方",
+                    frame, block="positive", tag=floors[0],
+                ))
+            if "headless_male" in all_pos and (_UPPER_BODY_MALE_POSES & all_pos):
+                issues.append(self.issue(
+                    "warn",
+                    "男方上半身必然入画体位写「headless_male」易切出无头男躯，建议改用 faceless_male, face_hidden",
+                    frame, block="positive", tag="headless_male",
+                ))
+            if ({"1boy", "boy"} & all_pos) and (_SOLO_FEMALE_FOCUS_TAGS & all_pos) and not (_MALE_INTERACTION_HINTS & all_pos):
+                issues.append(self.issue(
+                    "warn",
+                    "纯女性局部特写（pussy_focus/female_masturbation）无男方交互却含 1boy/boy，易强行塞入多余站立男腿",
+                    frame, block="positive", tag="1boy",
+                ))
+            if {"pov", "from_above"} <= all_pos and ({"reaching_in_from_bottom_edge", "from_bottom_edge", "bottom_edge"} & all_pos):
+                issues.append(self.issue(
+                    "warn",
+                    "「pov, from_above」搭配下缘伸手（from_bottom_edge）易诱发上下倒置男性躯干",
+                    frame, block="positive", tag="from_bottom_edge",
+                ))
+            if not (_TEAR_TAGS & all_pos) and ({"tears", "crying"} & all_neg):
+                issues.append(self.issue(
+                    "warn",
+                    "正向未出现哭泣词时，在 negative 提前封 tears/crying 反而可能浪费抑制权或反向激活概念",
+                    frame, block="negative", tag="tears",
+                ))
+            if "checkerboard_floor" in all_pos and "on_bed" in all_pos and ({"close_up", "face_focus", "pussy_focus"} & all_pos) and not (_FULL_FRAME_FLOOR_TAGS & all_pos):
+                issues.append(self.issue(
+                    "warn",
+                    "贴床近景特写带 checkerboard_floor 易在边缘切出碎裂棋盘黑墙，近景留白可删除地板词",
+                    frame, block="positive", tag="checkerboard_floor",
+                ))
+
+        return issues
+
+
 def load_conflict_rules(design_root: str | Path | None) -> list[dict[str, list[str]]]:
     rules = list(DEFAULT_CONFLICTS)
     if design_root:
