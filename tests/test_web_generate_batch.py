@@ -166,22 +166,30 @@ class GenerateBatchTest(TestCase):
         self.assertEqual([item["render_request"]["seed"] for item in api.generated], [1])
         self.assertIn("402", record.result["aborted_reason"])
 
-    def test_five_consecutive_non_fatal_failures_trip_circuit_breaker(self):
+    def test_success_after_nine_failures_resets_circuit_breaker(self):
+        seeds = [13] * 9 + [1] + [13] * 9 + [2]
+        record = _run(JobManager(), FakeApi(), {"items": [_item(seed) for seed in seeds]})
+
+        self.assertEqual(record.result["counts"]["succeeded"], 2)
+        self.assertEqual(record.result["counts"]["failed"], 18)
+        self.assertNotIn("aborted_reason", record.result)
+
+    def test_ten_consecutive_non_fatal_failures_trip_circuit_breaker(self):
         class AlwaysFailApi(FakeApi):
             def generate(self, request):
                 self.generated.append(request)
-                raise RuntimeError("transient 502 error")
+                raise RuntimeError("HTTP 429 Too Many Requests")
 
         api = AlwaysFailApi()
-        record = _run(JobManager(), api, {"items": [_item(i) for i in range(1, 7)]})
+        record = _run(JobManager(), api, {"items": [_item(i) for i in range(1, 12)]})
 
         self.assertEqual(record.status, "failed")
-        self.assertEqual(len(api.generated), 5)
+        self.assertEqual(len(api.generated), 10)
         self.assertEqual(
             [item["status"] for item in record.result["items"]],
-            ["failed", "failed", "failed", "failed", "failed", "cancelled"],
+            ["failed"] * 10 + ["cancelled"],
         )
-        self.assertIn("连续 5 项失败", record.result["aborted_reason"])
+        self.assertIn("连续 10 项失败", record.result["aborted_reason"])
 
 
 class GenerateBatchHttpTest(TestCase):

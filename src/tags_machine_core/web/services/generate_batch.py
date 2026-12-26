@@ -15,7 +15,7 @@ from tags_machine_core.web.services.job_manager import JobContext, JobRecord
 GENERATE_BATCH_JOB = "generate-batch"
 GENERATE_BATCH_SCHEMA = "tags-machine-core.web.generate-batch/v1"
 MAX_BATCH_ITEMS = 2000
-MAX_CONSECUTIVE_FAILURES = 5
+MAX_CONSECUTIVE_FAILURES = 10
 # 原样带回给前端展示的项目字段（标签、分组、seed 等），后端不解释。
 _ITEM_DISPLAY_KEYS = ("label", "group", "seed", "labels")
 _GENERATE_OPTION_KEYS = ("output_dir", "comfyui_target", "random_selections", "skip_duplicates")
@@ -52,6 +52,39 @@ def attach_random_selections(payload: dict[str, Any]) -> dict[str, Any]:
     result["render_request"] = render_request
     result["random_selections"] = selections
     return result
+
+
+def batch_queue_key(batch: dict[str, Any]) -> str:
+    """按渲染后端生成后台批量出图 FIFO 队列键（同类后端串行排队，不同后端互不阻塞）。"""
+    items = batch.get("items")
+    if isinstance(items, list):
+        for entry in items:
+            if not isinstance(entry, dict):
+                continue
+            compose = entry.get("compose_request")
+            render = compose.get("render") if isinstance(compose, dict) else None
+            backend = str(render.get("backend") or "").strip().lower() if isinstance(render, dict) else ""
+            if backend:
+                return f"{GENERATE_BATCH_JOB}:{backend}"
+    return GENERATE_BATCH_JOB
+
+
+def batch_contract_id(batch: dict[str, Any]) -> str:
+    """网页提交的批次只有全部项来自同一契约时才归入该契约。"""
+    items = batch.get("items")
+    if not isinstance(items, list):
+        return ""
+    contract_id = ""
+    for entry in items:
+        trace = entry
+        for key in ("compose_request", "compose", "contract", "id"):
+            if not isinstance(trace, dict):
+                return ""
+            trace = trace.get(key)
+        if not isinstance(trace, str) or not trace or (contract_id and contract_id != trace):
+            return ""
+        contract_id = trace
+    return contract_id
 
 
 def validate_generate_batch(payload: dict[str, Any]) -> dict[str, Any]:

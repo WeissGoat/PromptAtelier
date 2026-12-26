@@ -8,7 +8,9 @@ import { STORAGE_KEYS } from "../contracts/persist";
 import type { ContractDetail, ContractSources, FormatSummary } from "../contracts/types";
 import { AgentStudio } from "./AgentStudio";
 
-vi.mock("../components/GenerationTasksPanel", () => ({ GenerationTasksPanel: () => null }));
+vi.mock("../components/GenerationTasksPanel", () => ({
+  GenerationTasksPanel: ({ contractId }: { contractId: string }) => <div>任务范围 {contractId}</div>,
+}));
 vi.mock("../contracts/ContractGeneratePanel", async (importOriginal) => ({
   ...await importOriginal<typeof import("../contracts/ContractGeneratePanel")>(),
   ContractGeneratePanel: () => null,
@@ -73,6 +75,19 @@ describe("AgentStudio history request reuse", () => {
   afterEach(() => {
     cleanup();
     vi.restoreAllMocks();
+  });
+
+  it("only mounts the task panel for the selected contract", async () => {
+    vi.mocked(contractsApi.list).mockResolvedValue({ contracts: [contract("a").summary, contract("b").summary], now: 1 });
+    vi.mocked(contractsApi.get).mockImplementation(async (id) => contract(id));
+    render(<AgentStudio />);
+    await screen.findByText("历史 a", { selector: "strong" });
+    expect(screen.getByText(/选择契约后/)).toBeTruthy();
+    selectHistory("a");
+    expect(await screen.findByText("任务范围 a")).toBeTruthy();
+    selectHistory("b");
+    expect(await screen.findByText("任务范围 b")).toBeTruthy();
+    expect(screen.queryByText("任务范围 a")).toBeNull();
   });
 
   it("shows the full plan separately from the original requirements", async () => {

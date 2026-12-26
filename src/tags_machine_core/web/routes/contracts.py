@@ -20,6 +20,7 @@ from tags_machine_core.web.errors import ApiError
 from tags_machine_core.web.services.contract_prompt_recovery import recover_submission
 from tags_machine_core.web.services.generate_batch import (
     GENERATE_BATCH_JOB,
+    batch_queue_key,
     run_generate_batch,
     validate_generate_batch,
 )
@@ -86,7 +87,13 @@ def generate_contract(contract_id: str, payload: dict[str, Any], request: Reques
             reuse=request.app.state.generation_reuse,
         )
 
-    return request.app.state.job_manager.submit(GENERATE_BATCH_JOB, worker, request=batch).to_dict()
+    return request.app.state.job_manager.submit(
+        GENERATE_BATCH_JOB,
+        worker,
+        request=batch,
+        contract_id=contract_id,
+        queue_key=batch_queue_key(batch),
+    ).to_dict()
 
 
 def _call(operation):

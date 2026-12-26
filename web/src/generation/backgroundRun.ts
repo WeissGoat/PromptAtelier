@@ -54,7 +54,10 @@ export type BackgroundBatchResult = {
   items: BackgroundBatchItem[];
 };
 
-export type BackgroundBatchJob = Omit<JobRecord, "result"> & { result?: BackgroundBatchResult | null };
+export type BackgroundBatchJob = Omit<JobRecord, "result"> & {
+  result?: BackgroundBatchResult | null;
+  can_resume?: boolean;
+};
 
 /** 每一项出图时附带的选项；运行位置只对 ComfyUI 画风生效，后端按实际 backend 决定用不用。 */
 export function backgroundGenerateOptions(

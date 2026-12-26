@@ -7,6 +7,8 @@ from fastapi import APIRouter, Request
 from fastapi.responses import StreamingResponse
 
 from tags_machine_core.web.errors import ApiError
+from tags_machine_core.web.services.batch_search import BatchFilter, BatchSort, search_batches
+from tags_machine_core.web.services.generate_batch import GENERATE_BATCH_JOB
 from tags_machine_core.web.services.job_manager import JobManager
 
 
@@ -18,8 +20,26 @@ def _manager(request: Request) -> JobManager:
 
 
 @router.get("/jobs")
-def list_jobs(request: Request, name: str | None = None, limit: int = 20) -> dict:
-    jobs = _manager(request).list(name=name, limit=max(1, min(limit, 100)))
+def list_jobs(
+    request: Request,
+    name: str | None = None,
+    limit: int = 20,
+    offset: int = 0,
+    batch_filter: BatchFilter | None = None,
+    contract_id: str | None = None,
+    q: str = "",
+    since: float | None = None,
+    before: float | None = None,
+    sort_by: BatchSort = "updated_at",
+    oldest: bool = False,
+) -> dict:
+    limit = max(1, min(limit, 100))
+    if name == GENERATE_BATCH_JOB and (batch_filter is not None or contract_id):
+        return search_batches(
+            _manager(request), batch_filter=batch_filter or "all", contract_id=contract_id, q=q, since=since, before=before,
+            sort_by=sort_by, oldest=oldest, offset=max(0, offset), limit=limit,
+        )
+    jobs = _manager(request).list(name=name, limit=limit)
     return {"jobs": [job.to_dict() for job in jobs]}
 
 

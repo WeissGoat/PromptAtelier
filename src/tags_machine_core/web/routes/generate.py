@@ -10,6 +10,8 @@ from tags_machine_core.web.routes.compose import _validate_prompt_policy_overrid
 from tags_machine_core.web.services.generate_batch import (
     GENERATE_BATCH_JOB,
     attach_random_selections,
+    batch_contract_id,
+    batch_queue_key,
     run_generate,
     run_generate_batch,
     validate_generate_batch,
@@ -84,7 +86,13 @@ def generate_batch(payload: dict[str, Any], request: Request) -> dict[str, Any]:
     def worker(ctx):
         return run_generate_batch(api, batch, ctx, reuse=request.app.state.generation_reuse)
 
-    return manager.submit(GENERATE_BATCH_JOB, worker, request=batch).to_dict()
+    return manager.submit(
+        GENERATE_BATCH_JOB,
+        worker,
+        request=batch,
+        contract_id=batch_contract_id(batch),
+        queue_key=batch_queue_key(batch),
+    ).to_dict()
 
 
 @router.post("/generate/batch/{job_id}/resume")
@@ -95,6 +103,12 @@ def resume_generate_batch(job_id: str, request: Request) -> dict[str, Any]:
     try:
         job = manager.get(job_id)
         batch = manager.request_of(job_id)
+    except (OSError, ValueError) as exc:
+        raise ApiError(
+            code="job_not_resumable",
+            message="原始请求文件无法读取，无法继续这个任务。",
+            status_code=400,
+        ) from exc
     except KeyError as exc:
         raise ApiError(code="job_not_found", message=f"Job not found: {job_id}", status_code=404) from exc
     if job.name != GENERATE_BATCH_JOB or not isinstance(batch, dict):
@@ -112,6 +126,6 @@ def resume_generate_batch(job_id: str, request: Request) -> dict[str, Any]:
         return run_generate_batch(api, batch, ctx, previous=previous, reuse=request.app.state.generation_reuse)
 
     try:
-        return manager.resume(job_id, worker).to_dict()
+        return manager.resume(job_id, worker, queue_key=batch_queue_key(batch)).to_dict()
     except ValueError as exc:
         raise ApiError(code="job_not_resumable", message=str(exc), status_code=409) from exc

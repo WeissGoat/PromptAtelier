@@ -527,6 +527,9 @@ def test_web_batch_uses_same_cache_as_agent_and_can_force(setup):
     setup.app.state.job_manager.wait(job_id, timeout=5)
     item = setup.app.state.job_manager.get(job_id).result["items"][0]
     assert item["cache_hit"] and item["images"] == first["images"]
+    page = setup.client.get("/api/jobs", params={"name": "generate-batch", "contract_id": setup.detail["id"]}).json()
+    assert len(page["jobs"]) == 2
+    assert all(job["contract_id"] == setup.detail["id"] for job in page["jobs"])
 
 
 def test_preview_rejects_invalid_frame_or_parameters_before_queueing(setup):
@@ -754,3 +757,12 @@ def test_cli_generate_forwards_frame_interval_options(setup, monkeypatch):
     assert payload["frame_interval"] == 0.0
     assert payload["retry_policy"] == {"mode": "fixed", "interval_seconds": 15, "max_attempts": 5}
     assert payload["frame_interval_jitter"] == 0.0
+
+
+def test_job_wait_timeout_includes_still_running_hint(monkeypatch):
+    client = GenerationClient("http://127.0.0.1:53211")
+    monkeypatch.setattr(client, "request", lambda method, path, **kw: {"id": "abc123", "status": "running"})
+    res = client.job("abc123", wait=True, timeout=0)
+    assert res["wait_timed_out"] is True
+    assert res["still_running"] is True
+    assert "不要" in res["hint"] or "切勿" in res["hint"]
