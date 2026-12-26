@@ -29,6 +29,10 @@ from tags_machine_core.web.routes.image_meta import extract_artist_metadata
 from tags_machine_core.web.services.generate_batch import MAX_CONSECUTIVE_FAILURES, run_generate
 from tags_machine_core.web.services.history_index import NodeFilterSpec
 from tags_machine_core.web.services import compare_v2_rows as row_store
+from tags_machine_core.web.services import compare_positions as positions
+from tags_machine_core.web.services import compare_roles
+from tags_machine_core.web.services.compare_tags import normalize_tag, tokenize_prompt
+from tags_machine_core.web.services import compare_position_nodes as position_nodes
 from tags_machine_core.web.services.job_manager import JobContext, JobManager, JobRecord
 from tags_machine_core.web.services.output_paths import resolve_output_dir
 
@@ -72,16 +76,6 @@ def _safe_slug(text: str, fallback: str = "artist") -> str:
 # ---------------------------------------------------------------------------
 # Tag diff & actual cell diff resolution (mirrors web/src/compare/v2/diffEngine.ts)
 # ---------------------------------------------------------------------------
-
-
-def tokenize_prompt(prompt: str | None) -> list[str]:
-    if not prompt:
-        return []
-    return [item.strip() for item in re.split(r"[,，\n]", prompt) if item.strip()]
-
-
-def normalize_tag(tag: str) -> str:
-    return re.sub(r"[\s_]+", " ", tag.strip().lower())
 
 
 def compute_tag_diff(base_prompt: str, variant_prompt: str) -> dict[str, list[str]]:
@@ -161,6 +155,9 @@ def apply_tag_diff(
 ) -> str:
     if not diff:
         return base_prompt
+    if diff.get("positionEdits"):
+        ordinary = apply_tag_diff(base_prompt, {**diff, "positionEdits": []})
+        return positions.apply(ordinary, diff["positionEdits"], base=base_prompt)[0]
     working_base = _apply_regex_replaces(base_prompt, diff.get("regexReplaces"))
     added_list = [str(t).strip() for t in (diff.get("added") or []) if str(t).strip()]
     removed_list = [str(t).strip() for t in (diff.get("removed") or []) if str(t).strip()]
@@ -316,19 +313,50 @@ def resolve_cell_effective(
     base_prompt = str(template.get("prompt") or "")
     base_negative = str(template.get("negative") or "")
 
-    # 1. Effective prompt & negative
-    if cell_override and cell_override.get("prompt") is not None:
-        effective_prompt = str(cell_override["prompt"])
-    else:
-        effective_prompt = apply_tag_diff(base_prompt, variant.get("promptDiff"))
+    changes, issues, unresolved = [], [], set()
+    override = cell_override or {}
 
-    if cell_override and cell_override.get("negative") is not None:
-        effective_negative = str(cell_override["negative"])
-    else:
-        effective_negative = apply_tag_diff(base_negative, variant.get("negativeDiff"))
+    def resolve_text(channel, original):
+        diff = variant.get(channel + "Diff") or {}
+        if override.get(channel) is not None:
+            return str(override[channel])
+        edits = diff.get("positionEdits")
+        if not edits:
+            return apply_tag_diff(original, diff)
+        text = apply_tag_diff(original, {**diff, "positionEdits": []})
+        try:
+            text, ops = positions.apply(text, edits, base=base_prompt if channel == "prompt" else original, channel=channel,
+                                        layout=source_case.get("positionLayout") if channel == "prompt" else {},
+                                        move_layouts=source_case.get("positionMoveLayouts") if channel == "prompt" else None,
+                                        pick=(override.get("positionPicks") or {}).get(channel))
+        except ValueError as exc:
+            unresolved.add(channel)
+            issues.append(("正面" if channel == "prompt" else "负面") + " · " + str(exc))
+            return original
+        if text != original:
+            changes.extend(ops)
+        return text
+
+    role_edit = variant.get("roleEdit") if variant.get("role") != "baseline" else None
+    starting_prompt = role_prompt = base_prompt
+    if role_edit is not None:
+        try:
+            starting_prompt, role_prompt = compare_roles.apply(base_prompt, source_case.get("roleBinding"), role_edit)
+        except ValueError as exc:
+            if override.get("prompt") is None:
+                unresolved.add("prompt")
+                issues.append("跨角色 · " + str(exc))
+    effective_prompt = resolve_text("prompt", starting_prompt)
+    effective_negative = resolve_text("negative", base_negative)
 
     p_diff = compute_tag_diff(base_prompt, effective_prompt)
     n_diff = compute_tag_diff(base_negative, effective_negative)
+
+    for field, before, after, diff in (("prompt", base_prompt, effective_prompt, p_diff),
+                                        ("negative", base_negative, effective_negative, n_diff)):
+        if (before != after and not diff["added"] and not diff["removed"]
+                and not any(op["channel"] == field for op in changes)):
+            changes.extend(positions.order_change(before, after, field))
 
     # 2. Effective scalar params
     base_scale = _template_param(template, "scale")
@@ -578,10 +606,15 @@ def resolve_cell_effective(
         "vibeChange": vibe_change,
     }
 
+    if changes:
+        actual_diff["positions"] = changes
+    if issues:
+        actual_diff["positionIssue"] = " · ".join(issues)
+
     diff_kinds: list[str] = []
-    if p_diff["added"] or p_diff["removed"]:
+    if "prompt" in unresolved or p_diff["added"] or p_diff["removed"] or any(op["channel"] == "prompt" for op in changes):
         diff_kinds.append("prompt")
-    if n_diff["added"] or n_diff["removed"]:
+    if "negative" in unresolved or n_diff["added"] or n_diff["removed"] or any(op["channel"] == "negative" for op in changes):
         diff_kinds.append("negative")
     if any(pc["key"] in ("scale", "cfg_rescale", "skip_cfg_above_sigma") for pc in param_changes):
         diff_kinds.append("cfg")
@@ -591,10 +624,21 @@ def resolve_cell_effective(
         diff_kinds.append("vibe")
 
     key_parts: list[str] = []
-    if p_diff["added"]:
-        key_parts.append("P+:" + "|".join(sorted(normalize_tag(t) for t in p_diff["added"])))
-    if p_diff["removed"]:
-        key_parts.append("P-:" + "|".join(sorted(normalize_tag(t) for t in p_diff["removed"])))
+    # Abstract only the bound transformation. Keep additional changes and
+    # arbitrary per-cell overrides literal, including unrelated prompt edits.
+    group_diff = p_diff
+    if (role_prompt != base_prompt and (p_diff["added"] or p_diff["removed"])
+            and (override.get("prompt") is None or
+                 list(map(normalize_tag, tokenize_prompt(effective_prompt))) ==
+                 list(map(normalize_tag, tokenize_prompt(starting_prompt))))):
+        group_diff = compute_tag_diff(role_prompt, effective_prompt)
+        change = compare_roles.describe(role_edit)
+        actual_diff["roleChange"] = dict(change, added=group_diff["added"], removed=group_diff["removed"])
+        key_parts.append(change["key"])
+    if group_diff["added"]:
+        key_parts.append("P+:" + "|".join(sorted(normalize_tag(t) for t in group_diff["added"])))
+    if group_diff["removed"]:
+        key_parts.append("P-:" + "|".join(sorted(normalize_tag(t) for t in group_diff["removed"])))
     if n_diff["added"]:
         key_parts.append("N+:" + "|".join(sorted(normalize_tag(t) for t in n_diff["added"])))
     if n_diff["removed"]:
@@ -637,6 +681,10 @@ def resolve_cell_effective(
                 + ",".join(f"{x:g}" for x in effective_vibe["infoExtracted"])
             )
 
+    if changes:
+        key_parts.append(positions.diff_key(changes))
+    if issues:
+        key_parts = ["PENDING:" + actual_diff["positionIssue"]]
     actual_diff_key = ";".join(key_parts) if key_parts else "baseline"
     is_noop = variant.get("role") != "baseline" and actual_diff_key == "baseline"
 
@@ -710,12 +758,28 @@ def resolve_cell_effective(
 def format_actual_diff_label(actual_diff: dict[str, Any], is_baseline: bool = False) -> str:
     if is_baseline:
         return "对照组 (基准)"
-    parts: list[str] = []
-    for t in actual_diff.get("promptAdded") or []:
+    if actual_diff.get("positionIssue"):
+        return "待确认 · " + actual_diff["positionIssue"]
+    parts = [positions.label(op) for op in actual_diff.get("positions", [])]
+    if role_change := actual_diff.get("roleChange"):
+        parts.insert(0, role_change["label"])
+        actual_diff = dict(actual_diff, promptAdded=role_change["added"], promptRemoved=role_change["removed"])
+
+    def other_additions(channel):
+        tags = list(actual_diff.get(channel + "Added") or [])
+        for op in actual_diff.get("positions", []):
+            if op["channel"] == channel and op["op"] == "insert":
+                for word in tokenize_prompt(", ".join(op["block"])):
+                    idx = next((i for i, tag in enumerate(tags) if normalize_tag(word) == normalize_tag(tag)), None)
+                    if idx is not None:
+                        tags.pop(idx)
+        return tags
+
+    for t in other_additions("prompt"):
         parts.append(f"+{t}")
     for t in actual_diff.get("promptRemoved") or []:
         parts.append(f"-{t}")
-    for t in actual_diff.get("negativeAdded") or []:
+    for t in other_additions("negative"):
         parts.append(f"N+{t}")
     for t in actual_diff.get("negativeRemoved") or []:
         parts.append(f"N-{t}")
@@ -898,6 +962,7 @@ def _template_from_image(path: Path, *, metadata: dict | None = None) -> tuple[d
                 "label": extra["vibe_summary"]["label"],
             },
             "raw_parameters": params,
+            **({"nodeRefs": refs} if (refs := position_nodes.references(png_text)) else {}),
             "sourceImage": {
                 "filename": path.name,
                 "sourcePath": str(path.resolve()),
@@ -1032,13 +1097,16 @@ def _normalize_diff_dict(diff: Any) -> dict[str, Any] | None:
         for r in (diff.get("regexReplaces") or [])
         if isinstance(r, dict) and str(r.get("pattern") or "")
     ]
-    if not (added or removed or replaced or regex_replaces):
+    position_edits = diff.get("positionEdits")
+    if not (added or removed or replaced or regex_replaces or position_edits):
         return None
     out: dict[str, Any] = {"added": added, "removed": removed}
     if replaced:
         out["replaced"] = replaced
     if regex_replaces:
         out["regexReplaces"] = regex_replaces
+    if position_edits:
+        out["positionEdits"] = position_edits
     return out
 
 
@@ -1060,6 +1128,8 @@ def _variant_spec_key(spec: dict[str, Any]) -> str:
             "ie": list(vibe_sig.get("infoExtracted") or []),
         },
     }
+    if spec.get("roleEdit"):
+        payload["roleEdit"] = spec["roleEdit"]
     if isinstance(vibe_ov, dict) and vibe_ov.get("mode") and vibe_ov.get("mode") != "inherit":
         payload["vo"] = vibe_ov
     return json.dumps(payload, sort_keys=True, ensure_ascii=False)
@@ -1077,6 +1147,8 @@ def _merge_override_dict(base: dict[str, Any], patch: dict[str, Any]) -> dict[st
                 prev["removed"] = list(prev.get("removed") or []) + list(cur["removed"])
             if cur.get("replaced"):
                 prev["replaced"] = list(prev.get("replaced") or []) + list(cur["replaced"])
+            if cur.get("positionEdits"):
+                prev["positionEdits"] = list(prev.get("positionEdits") or []) + list(cur["positionEdits"])
             if cur.get("regexReplaces"):
                 prev["regexReplaces"] = list(prev.get("regexReplaces") or []) + list(cur["regexReplaces"])
     if "paramOverrides" in patch and isinstance(patch["paramOverrides"], dict):
@@ -1458,7 +1530,7 @@ def _experiment_tags(experiment: dict[str, Any]) -> list[str]:
         if variant.get("role") == "baseline":
             continue
         if not cases:
-            if _normalize_diff_dict(variant.get("promptDiff")) or _normalize_diff_dict(variant.get("negativeDiff")):
+            if variant.get("roleEdit") or _normalize_diff_dict(variant.get("promptDiff")) or _normalize_diff_dict(variant.get("negativeDiff")):
                 kinds.add("prompt")
             if variant.get("paramOverrides"):
                 kinds.add("params")
@@ -1495,9 +1567,9 @@ def _build_experiment_summary(experiment: dict[str, Any], *, counts=None) -> dic
         for var in variants:
             resolved = resolve_cell_effective(case, var, (row.get(var["id"]) or {}).get("cellOverride"))
             is_dup = resolved["effectiveSignature"] in seen_sigs
-            if not is_dup:
+            if not is_dup and not resolved["actualDiff"].get("positionIssue"):
                 seen_sigs.add(resolved["effectiveSignature"])
-            if not resolved["isNoOp"] and not is_dup:
+            if not resolved["isNoOp"] and not resolved["actualDiff"].get("positionIssue") and not is_dup:
                 runnable += 1
             cell = row.get(var["id"]) or {}
             if cell.get("status") == "succeeded" and cell.get("resultImage"):
@@ -1592,11 +1664,16 @@ class CompareV2Store:
         root: str | Path = COMPARE_V2_ROOT,
         *,
         legacy_path: str | Path = Path("output") / ".compare_workspace_autosave.json",
+        design_root: str | Path | None = None,
+        legacy_design_root: str | Path | None = None,
     ):
         self.root = Path(root)
         self.experiments_dir = self.root / "experiments"
         self.index_path = self.root / "index.json"
         self.legacy_path = Path(legacy_path)
+        self.design_root = design_root
+        self.legacy_design_root = legacy_design_root
+        self.position_image_resolver = None
         self._lock = threading.RLock()
         self._backfill_lock = threading.Lock()
         self._backfill_active: set[str] = set()
@@ -1714,7 +1791,100 @@ class CompareV2Store:
             self._index_summary(summary)
         return experiment
 
+    def _prepare_positions(self, experiment, cases, variants=None):
+        variants = variants if variants is not None else experiment.get("variants", [])
+        keys = position_nodes.required(variants)
+        role_edits = [v["roleEdit"] for v in variants if v.get("roleEdit") is not None and v.get("role") != "baseline"]
+        for edit in role_edits:
+            compare_roles.validate(edit)
+        if not (keys or role_edits) or not cases:
+            return
+        artists = self._load_index_unlocked().get("artists", [])
+        artist = next((a for a in artists if a["id"] == experiment["artistId"]), {})
+        resolver = position_nodes.Resolver(self.design_root, artist, self.legacy_design_root,
+                                           self.position_image_resolver)
+        moves = {tuple(e["block"]) for v in variants for e in (v.get("promptDiff") or {}).get("positionEdits") or []
+                 if isinstance(e, dict) and e.get("op") == "move" and isinstance(e.get("block"), list)
+                 and e["block"] and all(isinstance(w, str) for w in e["block"])}
+        for case in cases:
+            if role_edits:
+                compare_roles.prepare(case, resolver)
+            if keys:
+                resolver.prepare(case, keys, moves)
+
+    def position_layout(self, exp_id, case_id, section):
+        """Look up only the selected row and node when choosing an internal gap."""
+        if section not in {"artist.1", "artist.2", "artist.3", "character.name", "character.traits",
+                           "character.outfit", "action.main", "background"}:
+            raise ValueError("未知提示词段落")
+        with self._lock:
+            rows = self._rows(exp_id)
+            exp = rows.read(ids=[case_id]) if rows else self._load_experiment_unlocked(exp_id)
+            case = next((c for c in exp["cases"] if c["id"] == case_id), None)
+            if case is None:
+                raise ValueError("未找到底图")
+            layout = case.get("positionLayout") or {}
+            if section not in layout:
+                artists = self._load_index_unlocked().get("artists", [])
+                artist = next((a for a in artists if a["id"] == exp["artistId"]), {})
+                resolver = position_nodes.Resolver(self.design_root, artist, self.legacy_design_root,
+                                                   self.position_image_resolver)
+                resolver.prepare(case, {section})
+                layout = case["positionLayout"]
+            return {"span": layout.get(section)}
+
+    def preview_positions(self, exp_id, variant, case_id=None):
+        """Preview a draft column against all persisted rows without saving or planning any jobs."""
+        if not isinstance(variant, dict) or not variant.get("id"):
+            raise ValueError("缺少变体配方")
+        counts = dict(total=0, ready=0, pending=0, duplicate=0, noop=0, done=0)
+        issues, sample = [], None
+        existing_count = 0
+        with self._lock:
+            rows = self._rows(exp_id)
+            offset = 0
+            while True:
+                exp = rows.read(offset=offset, limit=100) if rows else self._load_experiment_unlocked(exp_id)
+                variants = [variant if v["id"] == variant["id"] else v for v in exp["variants"]]
+                if variant not in variants:
+                    variants.append(variant)
+                self._prepare_positions(exp, exp["cases"], variants)
+                for case in exp["cases"]:
+                    cid = case["id"]
+                    cells = exp.get("cells", {}).get(cid, {})
+                    seen = set()
+                    for v in variants:
+                        cell = cells.get(v["id"]) or {}
+                        res = resolve_cell_effective(case, v, cell.get("cellOverride"))
+                        reason = res["actualDiff"].get("positionIssue")
+                        sig = res["effectiveSignature"]
+                        if v["id"] == variant["id"]:
+                            break
+                        if not reason:
+                            seen.add(sig)
+                    status = ("pending" if reason else "noop" if res["isNoOp"] else
+                              "duplicate" if sig in seen else "done" if cell.get("status") == "succeeded"
+                              and (cell.get("resultImage") or {}).get("path") else "ready")
+                    counts["total"] += 1
+                    counts[status] += 1
+                    if any(op["op"] == "insert" and positions.matches(
+                            positions.tokenize(case["template"].get(op["channel"]) or "", protect_choices=True).texts(),
+                            op["block"]) for op in res["actualDiff"].get("positions", [])):
+                        existing_count += 1
+                    if reason and len(issues) < 12:
+                        issues.append(dict(id=cid, name=case.get("name"), reason=reason))
+                    if sample is None or cid == case_id:
+                        sample = dict(id=cid, status=status, roleBinding=case.get("roleBinding"), layout=case.get("positionLayout", {}),
+                                      diff=res["actualDiff"], prompt=res["effectivePrompt"],
+                                      negative=res["effectiveNegative"])
+                offset += len(exp["cases"])
+                if not rows or offset >= exp["page"]["total"] or not exp["cases"]:
+                    break
+        return dict(counts=counts, issues=issues, sample=sample, existingCount=existing_count,
+                    rolePreview=bool(variant.get("roleEdit")))
+
     def _store_and_summarize(self, experiment, *, need_summary=True, preserve_time=False):
+        self._prepare_positions(experiment, experiment.get("cases", []))
         experiment["schema"] = EXPERIMENT_SCHEMA
         if not preserve_time or not experiment.get("updatedAt"):
             experiment["updatedAt"] = _now_iso()
@@ -1928,15 +2098,31 @@ class CompareV2Store:
         def specs(seq):
             return [{k: v for k, v in x.items() if k not in ("visible", "name")} for x in seq]
 
+        # Only explicit binding edits can update existing paged rows. Never
+        # write stale cells or templates back from a page snapshot.
+        prior = {c["id"]: c.get("roleBinding") for c in previous["cases"]}
+        rebind = {}
+        for case in payload.get("cases", []):
+            cid = case["id"]
+            if (cid in prior and cid not in removed and "roleBinding" in case
+                    and case["roleBinding"] != prior[cid]):
+                rebind[cid] = case["roleBinding"]
+
         if specs(variants) == specs(header["variants"]):
             if variants != header["variants"]:
                 patches.update(variants=variants, layoutRevision=uuid.uuid4().hex)
-            self._index_summary(rows.update_header(patches, removed=removed, additions=additions))
+            self._prepare_positions(header, additions)
+            changed = [dict(c, roleBinding=rebind[c["id"]]) for c in previous["cases"] if c["id"] in rebind]
+            self._prepare_positions(header, changed)
+            self._index_summary(rows.update_header(patches, removed=removed, additions=additions, rebound=changed))
         else:
             # New recipes affect every case. Use the latest cells, including off-page feedback.
             exp = rows.read()
             exp.update(patches, variants=variants)
             exp["cases"] = [c for c in exp["cases"] if c["id"] not in removed]
+            for case in exp["cases"]:
+                if case["id"] in rebind:
+                    case["roleBinding"] = rebind[case["id"]]
             existing = {c["id"] for c in exp["cases"]}
             if additions:
                 paths = {str((c["template"].get("sourceImage") or {}).get("sourcePath") or "").lower()
@@ -2730,6 +2916,10 @@ class CompareV2Store:
                             "effectiveParams": resolved["effectiveParams"],
                             "effectiveVibe": resolved["effectiveVibe"],
                             "effectivePrompt": resolved["effectivePrompt"],
+                            **({"sourcePrompt": case["template"].get("prompt"),
+                                "sourceNegative": case["template"].get("negative"),
+                                "effectiveNegative": resolved["effectiveNegative"]}
+                               if resolved["actualDiff"].get("positions") else {}),
                             **({"similarity": cell["similarity"]} if isinstance(cell.get("similarity"), dict) else {}),
                         }
                     )
@@ -3113,6 +3303,8 @@ class CompareV2Store:
                                 "name": str(sc.get("name") or cid),
                                 "artist": sc.get("artist"),
                                 "character": sc.get("character"),
+                                **({"roleBinding": sc["roleBinding"]} if sc.get("roleBinding") else {}),
+                                **({"nodeRefs": sc["nodeRefs"]} if sc.get("nodeRefs") else {}),
                                 "action": sc.get("action"),
                                 "template": cloned_tpl,
                                 "origin": {
@@ -3136,6 +3328,8 @@ class CompareV2Store:
             )
 
             preview_limit = 200
+            variants = latest_exp.get("variants", [])
+            self._prepare_positions(latest_exp, candidate_cases[:preview_limit], variants)
             preview_items: list[dict[str, Any]] = []
             artist_counts: dict[str, int] = {}
             ready_count = 0
@@ -3155,6 +3349,12 @@ class CompareV2Store:
                     "vibeCount": ((tpl.get("vibeSummary") or {}).get("count") or 0),
                     "sourceHash": src_img.get("sourceHash"),
                     "status": status,
+                    "positionIssues": [
+                        f"{v.get('name') or v['id']} · {reason}" for v in variants
+                        if status == "ready" and (v.get("roleEdit") or any(
+                            (v.get(k) or {}).get("positionEdits") for k in ("promptDiff", "negativeDiff")))
+                        and (reason := resolve_cell_effective(c, v)["actualDiff"].get("positionIssue"))
+                    ],
                 }
 
             for cand in candidate_cases:
@@ -3754,6 +3954,8 @@ class CompareV2Store:
         output_dir: str,
     ) -> dict[str, Any]:
         resolved = resolve_cell_effective(case, variant, cell.get("cellOverride"))
+        if reason := resolved["actualDiff"].get("positionIssue"):
+            raise ValueError(("角色待确认 · " if reason.startswith("跨角色") else "位置待确认 · ") + reason)
         tpl = case.get("template") or {}
         raw_params = dict(tpl.get("raw_parameters") or {}) if isinstance(tpl.get("raw_parameters"), dict) else {}
         for k in ("prompt", "negative_prompt", "uc", "request_type", "signed_hash", "extra_passthrough_testing"):
@@ -3899,6 +4101,7 @@ class CompareV2Store:
             "runnableCount": 0,
             "alreadyDoneCount": 0,
             "noopCount": 0,
+            "positionPendingCount": 0,
             "duplicateEffectiveCount": 0,
             "filteredOutCount": 0,
             "failedCount": 0,
@@ -3918,17 +4121,21 @@ class CompareV2Store:
                     cell = row.get(vid) or {"status": "idle"}
                     resolved = resolve_cell_effective(case, variant, cell.get("cellOverride"))
                     is_dup = resolved["effectiveSignature"] in seen_sigs
-                    if not is_dup:
+                    if not is_dup and not resolved["actualDiff"].get("positionIssue"):
                         seen_sigs.add(resolved["effectiveSignature"])
 
                     done = cell.get("status") == "succeeded" and bool((cell.get("resultImage") or {}).get("path"))
                     entry = dict(case=case, variant=variant, cell=cell, resolved=resolved)
-                    yield cid, vid, resolved["isNoOp"], is_dup, done, cell.get("status") == "failed", entry
+                    blocked = bool(resolved["actualDiff"].get("positionIssue"))
+                    yield cid, vid, resolved["isNoOp"], is_dup, done, cell.get("status") == "failed", entry, blocked
 
         samples = []
         records = preview_rows.plan_records() if preview_rows else resolve_records()
-        for cid, vid, noop, is_dup, is_done, failed, entry in records:
+        for cid, vid, noop, is_dup, is_done, failed, entry, blocked in records:
             counts["totalCells"] += 1
+            if blocked:
+                counts["positionPendingCount"] += 1
+                continue
             if noop:
                 counts["noopCount"] += 1
                 by_variant[vid]["skippedNoOp"] += 1
@@ -4035,6 +4242,7 @@ class CompareV2Store:
             "runnableCount": planned["runnableCount"],
             "alreadyDoneCount": planned["alreadyDoneCount"],
             "noopCount": planned["noopCount"],
+            "positionPendingCount": planned["positionPendingCount"],
             "duplicateEffectiveCount": planned["duplicateEffectiveCount"],
             "filteredOutCount": planned["filteredOutCount"],
             "failedCount": planned["failedCount"],

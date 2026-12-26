@@ -138,11 +138,14 @@ def create_app(
     app.state.compare_v2_store = CompareV2Store(
         root=compare_v2_dir or COMPARE_V2_ROOT,
         legacy_path=compare.AUTOSAVE_PATH,
+        design_root=design_root,
+        legacy_design_root=config.web.compare_legacy_design_root,
     )
     app.state.result_index = result_index or ResultIndex(
         roots=roots, thumb_dir=web_data_dir / "thumbs",
         image_registry=app.state.compare_v2_store.root / "registered_images.sqlite3",
     )
+    app.state.compare_v2_store.position_image_resolver = getattr(app.state.result_index, "resolve_image", None)
     app.state.history_compare_import = HistoryCompareImport(app.state.compare_v2_store, config.runtime.output_dir)
     for ext_root in app.state.compare_v2_store.list_external_roots():
         app.state.result_index.add_root(ext_root)

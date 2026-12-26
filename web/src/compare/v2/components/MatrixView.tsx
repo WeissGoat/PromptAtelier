@@ -24,6 +24,8 @@ import {
   pickPrimarySimilarity,
   similarityTone,
 } from "../diffEngine";
+import { positionPeers } from "../pairPositions";
+import { ActualDiffBadge } from "./ActualDiffBadge";
 import { readMatrixPosition, restoreMatrixPosition, saveMatrixPosition } from "../matrixPosition";
 import type {
   CellRating,
@@ -330,12 +332,14 @@ export function MatrixView({
         experimentId: experiment.id,
         caseId: sc.id,
         caseName: sc.name,
+        positionPeers: positionPeers(sc, visibleVariants, row, variant.id, resolvedRight),
         leftVariantId: targetMode === "baseline" ? baselineVariant?.id : undefined,
         rightVariantId: variant.id,
         left: {
           label: targetMode === "source" ? "底图原图" : baselineVariant?.name || "对照组",
           path: leftPath,
           prompt: resolvedLeft?.effectivePrompt ?? sc.template.prompt,
+          negative: resolvedLeft?.effectiveNegative ?? sc.template.negative,
           params: resolvedLeft?.effectiveParams,
           vibe: resolvedLeft?.effectiveVibe,
           actualDiff: resolvedLeft?.actualDiff,
@@ -344,6 +348,7 @@ export function MatrixView({
           label: variant.name,
           path: rCell.resultImage.path,
           prompt: resolvedRight?.effectivePrompt,
+          negative: resolvedRight?.effectiveNegative,
           params: resolvedRight?.effectiveParams,
           vibe: resolvedRight?.effectiveVibe,
           actualDiff: resolvedRight?.actualDiff,
@@ -523,7 +528,7 @@ export function MatrixView({
                           <Play size={11} /> 跑本列
                         </button>
                       </div>
-                      <div className="cv2-badges-wrap">
+                      <div className={variant.roleEdit ? "cv2-badges-wrap cv2-role-words" : "cv2-badges-wrap"}>
                         {badges.slice(0, 4).map((b, i) => (
                           <span className={`cv2-badge ${b.tone}`} key={i}>
                             {b.text}
@@ -659,6 +664,7 @@ export function MatrixView({
                         })
                       : [];
 
+                    const badgeLimit = Math.max(3, resolved?.actualDiff.positions?.length ?? 0);
                     return (
                       <td
                         className={isBaselineSticky ? "cv2-sticky-baseline" : undefined}
@@ -734,6 +740,8 @@ export function MatrixView({
                                     <Loader2 className="spinning" size={18} />
                                     <span>{cell.status === "running" ? "生成中..." : "排队中"}</span>
                                   </>
+                                ) : resolved?.actualDiff.positionIssue ? (
+                                  <span className="cv2-position-alert">待确认 · {resolved.actualDiff.positionIssue}</span>
                                 ) : cell.status === "failed" ? (
                                   <>
                                     <span>失败: {cell.error?.slice(0, 60)}</span>
@@ -768,14 +776,15 @@ export function MatrixView({
                             )}
                           </div>
 
-                          <div className="cv2-badges-wrap">
-                            {actualBadges.slice(0, 3).map((b, i) => (
-                              <span className={`cv2-badge ${b.tone}`} key={i}>
-                                {b.text}
-                              </span>
-                            ))}
-                            {actualBadges.length > 3 ? (
-                              <span className="cv2-badge muted">+{actualBadges.length - 3}</span>
+                          <div className={resolved?.actualDiff.roleChange ? "cv2-badges-wrap cv2-role-words" : "cv2-badges-wrap"}>
+                            {actualBadges.slice(0, badgeLimit).map((badge, i) => <ActualDiffBadge badge={badge} key={i} />)}
+                            {actualBadges.length > badgeLimit ? (
+                              <details className="cv2-more-diffs">
+                                <summary className="cv2-badge muted">+{actualBadges.length - badgeLimit}</summary>
+                                <div className="cv2-badges-wrap">
+                                  {actualBadges.slice(badgeLimit).map((badge, i) => <ActualDiffBadge badge={badge} key={i} />)}
+                                </div>
+                              </details>
                             ) : null}
                           </div>
 

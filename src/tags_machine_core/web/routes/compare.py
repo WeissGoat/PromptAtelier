@@ -189,6 +189,26 @@ def get_compare_experiment(
         raise ApiError(code="invalid_experiment_id", message=str(exc), status_code=400) from exc
 
 
+@router.get("/compare/v2/experiments/{exp_id}/positions/layout")
+def get_compare_position_layout(exp_id: str, case_id: str, section: str, request: Request):
+    try:
+        return _store(request).position_layout(exp_id, case_id, section)
+    except FileNotFoundError as exc:
+        raise ApiError(code="experiment_not_found", message=str(exc), status_code=404) from exc
+    except ValueError as exc:
+        raise ApiError(code="invalid_position", message=str(exc), status_code=400) from exc
+
+
+@router.post("/compare/v2/experiments/{exp_id}/positions/preview")
+def preview_compare_positions(exp_id: str, payload: dict[str, Any], request: Request):
+    try:
+        return _store(request).preview_positions(exp_id, payload.get("variant"), payload.get("caseId"))
+    except FileNotFoundError as exc:
+        raise ApiError(code="experiment_not_found", message=str(exc), status_code=404) from exc
+    except ValueError as exc:
+        raise ApiError(code="invalid_position", message=str(exc), status_code=400) from exc
+
+
 @router.put("/compare/v2/experiments/{exp_id}")
 def save_compare_experiment(exp_id: str, payload: dict[str, Any], request: Request) -> dict[str, Any]:
     try:

@@ -168,6 +168,45 @@ describe("CompareStudio v2", () => {
     window.location.hash = "";
   });
 
+  it("shows the exact inserted words only in matrix rows where the position resolved", async () => {
+    const block = ["blue", "1.2::night, sky::", "blue", "solo focus", "sunlight", "blur", "highres", "detailed eyes"];
+    const variant = {
+      ...mockExperiment.variants[1],
+      promptDiff: {
+        added: [], removed: [],
+        positionEdits: [{ op: "insert", block, to: { section: "phrase", after: ["bokeh"] } }],
+      },
+    };
+    setupFetchMock({ ...mockExperiment, variants: [mockExperiment.variants[0], variant] });
+    const { container } = render(<CompareStudio />);
+
+    await waitFor(() => expect(container.querySelectorAll(".cv2-matrix-table tbody .cv2-changed-words")).toHaveLength(1));
+    const change = container.querySelector(".cv2-matrix-table tbody .cv2-position-change");
+    expect(change?.querySelector(".cv2-badge")?.textContent).toBe("新增 8 词 · bokeh 后");
+    expect(change?.querySelector(".cv2-changed-words")?.textContent).toBe(block.join(", "));
+    expect(container.querySelector(".cv2-matrix-table tbody .cv2-badge.pending")?.textContent).toContain("参照词未找到");
+  });
+
+  it("shows the before and after words for a row reorder and lets other rows expand long tag diffs", async () => {
+    const first = { ...mockExperiment.cells.case_1.var_clean, cellOverride: { prompt: "1girl, bokeh, shiny skin" } };
+    const second = { ...mockExperiment.cells.case_2.var_clean, cellOverride: { prompt: "1girl, solo, blue, sun, tree, cloud" } };
+    setupFetchMock({
+      ...mockExperiment,
+      cells: {
+        case_1: { ...mockExperiment.cells.case_1, var_clean: first },
+        case_2: { ...mockExperiment.cells.case_2, var_clean: second },
+      },
+    });
+    const { container } = render(<CompareStudio />);
+
+    await waitFor(() => expect(container.querySelector(".cv2-matrix-table tbody .cv2-changed-words")?.textContent)
+      .toBe("shiny skin, bokeh → bokeh, shiny skin"));
+    const more = container.querySelector<HTMLDetailsElement>(".cv2-more-diffs")!;
+    fireEvent.click(more.querySelector("summary")!);
+    expect(more.open).toBe(true);
+    expect(more.textContent).toContain("+cloud");
+  });
+
   it("renders artist sidebar, brief banner, sync button, and matrix with actual diff badges", async () => {
     setupFetchMock();
     render(<CompareStudio />);

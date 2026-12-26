@@ -302,6 +302,8 @@ export function CompareStudio({ onOpenNode, history }: { onOpenNode?: OpenImageN
             onRemoveVariant={ws.removeVariant}
             onReorderVariants={ws.reorderVariants}
             onUpdateVariant={ws.updateVariant}
+            onBindRole={ws.bindRole}
+            onPatchCell={ws.updateCellOverride}
             sweepModalOpen={sweepModalOpen}
           />
         ) : null}

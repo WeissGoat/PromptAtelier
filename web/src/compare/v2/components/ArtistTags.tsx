@@ -5,6 +5,7 @@ import { apiGet, errorMessage } from "../../../api/client";
 import type { NodeListResponse, NodeSourceFile, NodeSourceFilesResponse } from "../../../api/types";
 import { matchArtistVariant, parseArtistTags } from "../artistTags";
 import type { CompareArtist, VariantSpec } from "../types";
+import { caption } from "../positions";
 
 async function findArtistRef(name: string) {
   const matches: string[] = [];
@@ -54,12 +55,13 @@ function ArtistTagsComparison({ text, variants }: { text: string; variants: Vari
         {entries.map((variant) => {
           const { changes, matched } = matchArtistVariant(counts, variant.promptDiff);
           const regex = variant.promptDiff?.regexReplaces ?? [];
+          const positions = variant.promptDiff?.positionEdits ?? [];
           const passed = changes.filter((change) => change.ok).length;
           return (
             <article className="cv2-tags-entry" key={variant.id}>
               <div className="cv2-tags-entry-heading">
                 <strong>{variant.name}{variant.visible === false && "（已隐藏）"}</strong>
-                {matched && !regex.length ? (
+                {matched && !regex.length && !positions.length ? (
                   <span className="cv2-tags-match"><Check size={15} /> 已匹配</span>
                 ) : changes.length && counts.size ? (
                   <span className="cv2-hint">{passed}/{changes.length} 项符合</span>
@@ -77,7 +79,10 @@ function ArtistTagsComparison({ text, variants }: { text: string; variants: Vari
                 {regex.map((rule, index) => (
                   <span className="cv2-badge muted" key={index}>正则（未核对） {rule.pattern} → {rule.replacement}</span>
                 ))}
-                {!changes.length && !regex.length && <span className="cv2-hint">无正文增删项</span>}
+                {positions.map((op, i) => <span className="cv2-badge position" key={"pos" + i} title={op.block.join(", ")}>
+                  {op.op === "move" ? "移动" : "新增"} {op.block.length} 词 · {caption(op.to)}
+                </span>)}
+                {!changes.length && !regex.length && !positions.length && <span className="cv2-hint">无正文增删项</span>}
               </div>
             </article>
           );

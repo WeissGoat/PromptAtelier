@@ -18,7 +18,7 @@ generation:
   executor: "ai_image_gateway_raw"
 
 web:
-  compare_legacy_design_root: "D:/AI/design"
+  compare_legacy_design_root: "output/compare_legacy_nodes/20261226"
   project_requires:
     - examples/project/collections.yaml
     - examples/project/nai_const_action_groups.yaml

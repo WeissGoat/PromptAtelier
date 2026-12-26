@@ -14,8 +14,8 @@ generation:
   executor: "ai_image_gateway_raw"
 
 web:
-  # 可选，旧图仅含节点名时，优先使用当时的角色、动作和背景节点。
-  # compare_legacy_design_root: "D:/AI/design"
+  # 可选，旧图按名称查找角色、动作和背景时，优先使用历史节点快照。目录相对 Web 启动目录，先从备份恢复。
+  # compare_legacy_design_root: "output/compare_legacy_nodes/20261226"
   project_requires:
     - examples/project/collections.yaml
     - examples/project/nai_const_action_groups.yaml

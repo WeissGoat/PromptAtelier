@@ -12,6 +12,7 @@ from typing import Any
 from fastapi import APIRouter, Request
 
 from tags_machine_core.clients.novelai import normalize_novelai_model
+from tags_machine_core.web.services.compare_position_nodes import references
 from tags_machine_core.verification.image_params import (
     read_image_parameters,
     read_png_dimensions,
@@ -232,6 +233,7 @@ def _parse_meta_dict(
         "noise_schedule": str(noise_schedule) if noise_schedule is not None else None,
         "skip_cfg_above_sigma": float(skip_cfg_above_sigma) if skip_cfg_above_sigma is not None else None,
         "artist": extra_meta["artist"],
+        "node_refs": references(png_text or {}),
         "character": extra_meta["character"],
         "action": extra_meta["action"],
         "vibe_summary": extra_meta["vibe_summary"],

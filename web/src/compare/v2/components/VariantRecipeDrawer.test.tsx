@@ -1,5 +1,6 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
+import * as api from "../api";
 import { VariantRecipeDrawer } from "./VariantRecipeDrawer";
 import type { CompareExperiment, VariantSpec } from "../types";
 
@@ -50,4 +51,32 @@ it("only saves extracted recipes that reproduce the edited order", () => {
   expect(update).toHaveBeenCalledWith("history_variant", {
     promptDiff: { added: [], removed: [], replaced: [{ from: "red", to: "green" }] },
   }, true);
+});
+
+it("previews the whole character column and invalidates the preview after editing", async () => {
+  const { update } = openDrawer();
+  const preview = vi.spyOn(api, "previewPositions").mockResolvedValue({
+    rolePreview: true, counts: { total: 21, ready: 19, pending: 1, duplicate: 1, noop: 0, done: 0 }, issues: [],
+  });
+  try {
+    fireEvent.click(screen.getByText("跨角色配方"));
+    const button = screen.getByText("应用角色配方") as HTMLButtonElement;
+    expect(button.disabled).toBe(true);
+    fireEvent.click(screen.getByText("预览跨角色配方"));
+    await screen.findByText(/共 21 行/);
+    expect(preview).toHaveBeenCalledWith("exp", expect.objectContaining({
+      roleEdit: { source: { role: "<name>", work: "" }, target: { role: "2.0::<name>::", work: "" } },
+    }), "case");
+    expect(button.disabled).toBe(false);
+    fireEvent.change(screen.getByLabelText("变体角色预设"), { target: { value: "1.5::<name>::" } });
+    expect(button.disabled).toBe(true);
+    fireEvent.click(screen.getByText("预览跨角色配方"));
+    await screen.findByText(/共 21 行/);
+    fireEvent.click(button);
+    expect(update).toHaveBeenCalledWith("history_variant", {
+      roleEdit: { source: { role: "<name>", work: "" }, target: { role: "1.5::<name>::", work: "" } },
+    }, true);
+  } finally {
+    preview.mockRestore();
+  }
 });

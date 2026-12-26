@@ -106,6 +106,7 @@ export function inspectedToSourceCase(inspected: InspectedImagePayload): SourceC
     : undefined;
 
   const template: CompareTemplateV2 = {
+    nodeRefs: inspected.node_refs,
     prompt: inspected.prompt || "",
     negative: inspected.negative_prompt || "",
     seed: inspected.seed ?? Math.floor(Math.random() * 0x1_0000_0000),
@@ -715,6 +716,13 @@ export function useCompareV2Workspace() {
     [mutateExperiment],
   );
 
+  const bindRole = useCallback((caseId: string, roleBinding: SourceCase["roleBinding"]) => {
+    mutateExperiment(prev => ({
+      ...prev,
+      cases: prev.cases.map(c => c.id === caseId ? { ...c, roleBinding } : c),
+    }), true);
+  }, [mutateExperiment]);
+
   const updateVariant = useCallback(
     (variantId: string, patch: Partial<VariantSpec>, immediate = false) => {
       mutateExperiment(
@@ -934,6 +942,7 @@ export function useCompareV2Workspace() {
     addVariant,
     addSweepVariants,
     updateVariant,
+    bindRole,
     duplicateVariant,
     removeVariant,
     reorderVariants,

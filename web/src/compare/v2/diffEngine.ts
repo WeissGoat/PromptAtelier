@@ -1,4 +1,7 @@
 import { computeTagDiff, normalizeTag, tokenizePrompt } from "../tagDiff";
+import { applyRole, describeRole } from "./roles";
+import { applyPositions, caption, orderChange, positionKey, positionLabel } from "./positions";
+import type { PositionChannel, PositionChange, PositionEdit } from "./types";
 import { normalizeNovelAIModel } from "../useCompareBatchRunner";
 import type {
   ActualCellDiff,
@@ -85,6 +88,7 @@ function applyRegexReplaces(
 export function applyVariantTagDiff(
   basePrompt: string,
   diff?: {
+    positionEdits?: PositionEdit[];
     added?: string[];
     removed?: string[];
     replaced?: Array<{ from: string; to: string }>;
@@ -92,6 +96,10 @@ export function applyVariantTagDiff(
   } | null,
 ): string {
   if (!diff) return basePrompt;
+  if (diff.positionEdits?.length) {
+    const text = applyVariantTagDiff(basePrompt, { ...diff, positionEdits: [] });
+    return applyPositions(text, diff.positionEdits, basePrompt).text;
+  }
   const workingBase = applyRegexReplaces(basePrompt, diff.regexReplaces);
   const addedList = (diff.added ?? []).map((t) => t.trim()).filter(Boolean);
   const removedList = (diff.removed ?? []).map((t) => t.trim()).filter(Boolean);
@@ -202,18 +210,50 @@ export function resolveCellEffective(
   const basePrompt = tpl.prompt || "";
   const baseNegative = tpl.negative || "";
 
-  const effectivePrompt =
-    cellOverride?.prompt !== undefined
-      ? cellOverride.prompt
-      : applyVariantTagDiff(basePrompt, variant.promptDiff);
-
-  const effectiveNegative =
-    cellOverride?.negative !== undefined
-      ? cellOverride.negative
-      : applyVariantTagDiff(baseNegative, variant.negativeDiff);
+  const changes: PositionChange[] = [];
+  const issues: string[] = [];
+  const unresolved = new Set<PositionChannel>();
+  function resolveText(channel: PositionChannel, original: string, diff?: VariantSpec["promptDiff"]) {
+    if (cellOverride?.[channel] != null) return cellOverride[channel];
+    if (!diff?.positionEdits?.length) return applyVariantTagDiff(original, diff);
+    const text = applyVariantTagDiff(original, { ...diff, positionEdits: [] });
+    try {
+      const result = applyPositions(text, diff.positionEdits, channel === "prompt" ? basePrompt : original,
+        channel === "prompt" ? sourceCase.positionLayout : undefined, channel, cellOverride?.positionPicks?.[channel],
+        channel === "prompt" ? sourceCase.positionMoveLayouts : undefined);
+      if (result.text !== original) changes.push(...result.changes);
+      return result.text;
+    } catch (error) {
+      unresolved.add(channel);
+      issues.push((channel === "prompt" ? "正面" : "负面") + " · " + (error instanceof Error ? error.message : String(error)));
+      return original;
+    }
+  }
+  const roleEdit = variant.role === "baseline" ? undefined : variant.roleEdit;
+  let startingPrompt = basePrompt;
+  let rolePrompt = basePrompt;
+  if (roleEdit) {
+    try {
+      ({ prompt: startingPrompt, rolePrompt } = applyRole(basePrompt, sourceCase.roleBinding, roleEdit));
+    } catch (error) {
+      if (cellOverride?.prompt == null) {
+        unresolved.add("prompt");
+        issues.push("跨角色 · " + (error instanceof Error ? error.message : String(error)));
+      }
+    }
+  }
+  const effectivePrompt = resolveText("prompt", startingPrompt, variant.promptDiff);
+  const effectiveNegative = resolveText("negative", baseNegative, variant.negativeDiff);
 
   const pDiff = computeTagDiff(basePrompt, effectivePrompt);
   const nDiff = computeTagDiff(baseNegative, effectiveNegative);
+  for (const [channel, original, value, delta] of [
+    ["prompt", basePrompt, effectivePrompt, pDiff], ["negative", baseNegative, effectiveNegative, nDiff],
+  ] as const) {
+    if (original !== value && !delta.added.length && !delta.removed.length && !changes.some(c => c.channel === channel)) {
+      changes.push(...orderChange(original, value, channel));
+    }
+  }
 
   const baseScale = numericParam(tpl.scale ?? raw.scale) ?? 5.0;
   const baseRescale = numericParam(tpl.cfg_rescale ?? raw.cfg_rescale);
@@ -433,6 +473,8 @@ export function resolveCellEffective(
   }
 
   const actualDiff: ActualCellDiff = {
+    ...(changes.length ? { positions: changes } : {}),
+    ...(issues.length ? { positionIssue: issues.join(" · ") } : {}),
     promptAdded: pDiff.added,
     promptRemoved: pDiff.removed,
     negativeAdded: nDiff.added,
@@ -442,8 +484,8 @@ export function resolveCellEffective(
   };
 
   const diffKinds: DiffKind[] = [];
-  if (pDiff.added.length > 0 || pDiff.removed.length > 0) diffKinds.push("prompt");
-  if (nDiff.added.length > 0 || nDiff.removed.length > 0) diffKinds.push("negative");
+  if (unresolved.has("prompt") || pDiff.added.length || pDiff.removed.length || changes.some(c => c.channel === "prompt")) diffKinds.push("prompt");
+  if (unresolved.has("negative") || nDiff.added.length || nDiff.removed.length || changes.some(c => c.channel === "negative")) diffKinds.push("negative");
   if (paramChanges.some((pc) => pc.key === "scale" || pc.key === "cfg_rescale" || pc.key === "skip_cfg_above_sigma")) {
     diffKinds.push("cfg");
   }
@@ -453,11 +495,18 @@ export function resolveCellEffective(
   if (vibeChange) diffKinds.push("vibe");
 
   const keyParts: string[] = [];
-  if (pDiff.added.length > 0) {
-    keyParts.push(`P+:${pDiff.added.map(normalizeTag).sort().join("|")}`);
+  let groupDiff = pDiff;
+  if (roleEdit && rolePrompt !== basePrompt && (pDiff.added.length || pDiff.removed.length)
+    && (cellOverride?.prompt == null || tokenizePrompt(effectivePrompt).map(normalizeTag).join(",") === tokenizePrompt(startingPrompt).map(normalizeTag).join(","))) {
+    groupDiff = computeTagDiff(rolePrompt, effectivePrompt);
+    actualDiff.roleChange = { ...describeRole(roleEdit), added: groupDiff.added, removed: groupDiff.removed };
+    keyParts.push(actualDiff.roleChange.key);
   }
-  if (pDiff.removed.length > 0) {
-    keyParts.push(`P-:${pDiff.removed.map(normalizeTag).sort().join("|")}`);
+  if (groupDiff.added.length > 0) {
+    keyParts.push(`P+:${groupDiff.added.map(normalizeTag).sort().join("|")}`);
+  }
+  if (groupDiff.removed.length > 0) {
+    keyParts.push(`P-:${groupDiff.removed.map(normalizeTag).sort().join("|")}`);
   }
   if (nDiff.added.length > 0) {
     keyParts.push(`N+:${nDiff.added.map(normalizeTag).sort().join("|")}`);
@@ -490,7 +539,8 @@ export function resolveCellEffective(
     }
   }
 
-  const actualDiffKey = keyParts.length > 0 ? keyParts.join(";") : "baseline";
+  if (changes.length) keyParts.push(positionKey(changes));
+  const actualDiffKey = actualDiff.positionIssue ? "PENDING:" + actualDiff.positionIssue : keyParts.join(";") || "baseline";
   const isNoOp = variant.role !== "baseline" && actualDiffKey === "baseline";
 
   const normP = tokenizePrompt(effectivePrompt).join(", ");
@@ -548,6 +598,22 @@ export function formatVariantBadges(variant: VariantSpec): DiffBadge[] {
     return [{ text: "对照组 (基准)", tone: "baseline" }];
   }
   const badges: DiffBadge[] = [];
+  if (variant.roleEdit && variant.role !== "baseline") {
+    const { source, target, edit } = variant.roleEdit;
+    if (source.role !== target.role || source.work !== target.work) {
+      badges.push({ text: describeRole(variant.roleEdit).label, tone: "replaced" });
+    }
+    for (const [before, after] of edit ?? []) {
+      badges.push({ text: before.join(", ") + " → " + (after.join(", ") || "删除"), tone: "replaced" });
+    }
+  }
+  for (const channel of ["prompt", "negative"] as const) {
+    const diff = channel === "prompt" ? variant.promptDiff : variant.negativeDiff;
+    for (const edit of diff?.positionEdits ?? []) {
+      const text = positionLabel({ ...edit, at: 0, channel, origin: edit.from && caption(edit.from), target: caption(edit.to) });
+      badges.push({ text, tone: "position" });
+    }
+  }
   for (const t of variant.promptDiff?.added ?? []) {
     badges.push({ text: `+${t}`, tone: "added" });
   }
@@ -648,14 +714,32 @@ function collapseTagBadges(tags: string[], prefix: string, tone: DiffBadge["tone
 
 export function formatActualDiffBadges(
   actualDiff: ActualCellDiff,
-  options: { isBaseline?: boolean; isNoOp?: boolean } = {},
+  options: { isBaseline?: boolean; isNoOp?: boolean; group?: boolean } = {},
 ): DiffBadge[] {
   if (options.isBaseline) return [{ text: "对照组", tone: "baseline" }];
   if (options.isNoOp) return [{ text: "无实际差异 (跳过)", tone: "noop" }];
   const badges: DiffBadge[] = [];
-  badges.push(...collapseTagBadges(actualDiff.promptAdded, "+", "added"));
+  if (actualDiff.positionIssue) return [{ text: "待确认 · " + actualDiff.positionIssue, tone: "pending" }];
+  if (options.group && actualDiff.roleChange) {
+    const { label, added, removed } = actualDiff.roleChange;
+    badges.push({ text: label, tone: "replaced" });
+    actualDiff = { ...actualDiff, promptAdded: added, promptRemoved: removed };
+  }
+  for (const c of actualDiff.positions ?? []) badges.push({ text: positionLabel(c), tone: "position", position: c });
+  const extra = (channel: PositionChannel, tags: string[]) => {
+    const remaining = [...tags];
+    for (const c of actualDiff.positions ?? []) {
+      if (c.channel !== channel || c.op !== "insert") continue;
+      for (const word of tokenizePrompt(c.block.join(", "))) {
+        const i = remaining.findIndex(t => normalizeTag(t) === normalizeTag(word));
+        if (i >= 0) remaining.splice(i, 1);
+      }
+    }
+    return remaining;
+  };
+  badges.push(...collapseTagBadges(extra("prompt", actualDiff.promptAdded), "+", "added"));
   badges.push(...collapseTagBadges(actualDiff.promptRemoved, "-", "removed"));
-  badges.push(...collapseTagBadges(actualDiff.negativeAdded, "N+", "added"));
+  badges.push(...collapseTagBadges(extra("negative", actualDiff.negativeAdded), "N+", "added"));
   badges.push(...collapseTagBadges(actualDiff.negativeRemoved, "N-", "removed"));
   for (const pc of actualDiff.paramChanges) {
     const cfg = ["scale", "cfg_rescale", "skip_cfg_above_sigma"].includes(pc.key);
@@ -674,9 +758,9 @@ export function formatActualDiffBadges(
   return badges;
 }
 
-export function formatActualDiffLabel(actualDiff: ActualCellDiff, isBaseline = false): string {
+export function formatActualDiffLabel(actualDiff: ActualCellDiff, isBaseline = false, group = false): string {
   if (isBaseline) return "对照组 (基准)";
-  const badges = formatActualDiffBadges(actualDiff);
+  const badges = formatActualDiffBadges(actualDiff, { group });
   return badges.length > 0 ? badges.map((b) => b.text).join(" · ") : "无实际变化";
 }
 
@@ -690,9 +774,10 @@ export function getCaseDuplicateMap(
   for (const variant of variants) {
     const cell = rowCells[variant.id];
     const resolved = resolveCellEffective(sourceCase, variant, cell?.cellOverride);
-    const isDuplicate = seen.has(resolved.effectiveSignature);
-    if (!isDuplicate) seen.add(resolved.effectiveSignature);
-    const isRunnable = !resolved.isNoOp && !isDuplicate;
+    const pending = Boolean(resolved.actualDiff.positionIssue);
+    const isDuplicate = !pending && seen.has(resolved.effectiveSignature);
+    if (!pending) seen.add(resolved.effectiveSignature);
+    const isRunnable = !pending && !resolved.isNoOp && !isDuplicate;
     result.set(variant.id, { resolved, isDuplicate, isRunnable });
   }
   return result;
@@ -762,7 +847,7 @@ export function groupExperimentCellsByDiff(
           ? variant.name
           : resolved.isNoOp
           ? "无实际变化 (跳过)"
-          : formatActualDiffLabel(resolved.actualDiff, isBaseline);
+          : formatActualDiffLabel(resolved.actualDiff, isBaseline, true);
 
       let group = groupsMap.get(gKey);
       if (!group) {
@@ -810,6 +895,8 @@ export function groupExperimentCellsByDiff(
         effectiveParams: resolved.effectiveParams,
         effectiveVibe: resolved.effectiveVibe,
         effectivePrompt: resolved.effectivePrompt,
+        sourcePrompt: sourceCase.template.prompt, sourceNegative: sourceCase.template.negative,
+        effectiveNegative: resolved.effectiveNegative,
       };
       group.items.push(item);
     }

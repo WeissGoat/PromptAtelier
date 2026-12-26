@@ -23,6 +23,7 @@ export type SourceVibeSummary = {
 };
 
 export type CompareTemplateV2 = BaseTemplate & {
+  nodeRefs?: Record<string, { ref: string; hash?: string | null }[]>;
   cfg_rescale?: number | null;
   noise_schedule?: string | null;
   skip_cfg_above_sigma?: number | null;
@@ -76,7 +77,42 @@ export type CompareIndexV2 = {
   legacy_available?: boolean;
 };
 
+export type PositionChannel = "prompt" | "negative";
+export type PositionAnchor = {
+  section: "artist" | "character.name" | "character.traits" | "character.outfit" | "action.main" | "background" | "prompt" | "phrase";
+  index?: number;
+  edge?: "before" | "after";
+  after?: string[];
+  before?: string[];
+};
+export type PositionEdit = {
+  op: "insert" | "move";
+  block: string[];
+  from?: PositionAnchor;
+  to: PositionAnchor;
+};
+export type PositionChange = {
+  channel: PositionChannel;
+  op: "insert" | "move" | "order";
+  block: string[];
+  start?: number;
+  at: number;
+  previous?: string[];
+  origin?: string;
+  target: string;
+  from?: PositionAnchor;
+  to?: PositionAnchor | { manual: number };
+};
+export type PositionPick = { index: number; text: string; edits: PositionEdit[]; at: number };
+
+export type RoleBinding = { name: string; work: string; source: "manual" | "node"; at?: number };
+export type RoleSlot = { role: string; work: string };
+export type RoleEdit = { source: RoleSlot; target: RoleSlot; edit?: [string[], string[]][] };
+
 export type SourceCase = {
+  roleBinding?: RoleBinding | null;
+  positionLayout?: Record<string, [number, number]>;
+  positionMoveLayouts?: Record<string, Record<string, [number, number]>>;
   id: string;
   name: string;
   artist?: string | null;
@@ -144,18 +180,21 @@ export type RegexReplaceRule = {
 };
 
 export type VariantSpec = {
+  roleEdit?: RoleEdit;
   id: string;
   name: string;
   role: "baseline" | "variant";
   order: number;
   visible: boolean;
   promptDiff?: {
+    positionEdits?: PositionEdit[];
     added: string[];
     removed: string[];
     replaced?: Array<{ from: string; to: string }>;
     regexReplaces?: RegexReplaceRule[];
   };
   negativeDiff?: {
+    positionEdits?: PositionEdit[];
     added: string[];
     removed: string[];
     replaced?: Array<{ from: string; to: string }>;
@@ -174,6 +213,9 @@ export type ParamChangeItem = {
 };
 
 export type ActualCellDiff = {
+  roleChange?: { key: string; label: string; added: string[]; removed: string[] };
+  positions?: PositionChange[];
+  positionIssue?: string;
   promptAdded: string[];
   promptRemoved: string[];
   negativeAdded: string[];
@@ -188,6 +230,7 @@ export type ActualCellDiff = {
 };
 
 export type CellOverride = {
+  positionPicks?: Partial<Record<PositionChannel, PositionPick>>;
   prompt?: string;
   negative?: string;
   seed?: number;
@@ -290,10 +333,14 @@ export type EffectiveResolvedCell = {
 
 export type DiffBadge = {
   text: string;
-  tone: "added" | "removed" | "replaced" | "cfg" | "params" | "vibe" | "baseline" | "noop";
+  position?: PositionChange;
+  tone: "added" | "removed" | "replaced" | "cfg" | "params" | "vibe" | "baseline" | "noop" | "position" | "pending";
 };
 
 export type DiffGroupItem = {
+  sourcePrompt?: string;
+  sourceNegative?: string;
+  effectiveNegative?: string;
   experimentId: string;
   experimentName: string;
   caseId: string;
@@ -377,6 +424,7 @@ export type CompareBatchJobSnapshot = {
 };
 
 export type ComparePairSide = {
+  negative?: string;
   label: string;
   path: string;
   prompt?: string;
@@ -386,6 +434,7 @@ export type ComparePairSide = {
 };
 
 export type ComparePairItem = {
+  positionPeers?: (ComparePairSide & { variantId: string })[];
   id: string;
   experimentId: string;
   caseId: string;
