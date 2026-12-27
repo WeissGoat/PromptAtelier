@@ -322,23 +322,57 @@ class ContractToolingTest(unittest.TestCase):
         )
         self.assertEqual(code, 0, packed)
         self.assertEqual(packed["kind"], "image")
+        self.assertEqual(packed["mode"], "two_step_blind")
         self.assertEqual(packed["included_frames"], ["f01", "f02"])
+        self.assertEqual(packed["required_candidate_count"], 1)
         self.assertTrue(packed.get("sheets"))
         self.assertTrue(all(Path(p).is_file() for p in packed["sheets"]))
         self.assertTrue(packed["suggested_report_path"].endswith("image_r1.md"))
+        # 盲看模式下不向联系表目录写入含剧透的 review.json
+        sheets_dir = Path(packed["sheets"][0]).parent
+        self.assertFalse((sheets_dir / "review.json").exists())
 
-        md = Path(packed["pack_path"]).read_text(encoding="utf-8")
-        self.assertIn("# 契约复核材料包（图片复核）", md)
-        self.assertIn("## 复核执行指令", md)
-        self.assertIn("缺陷审计器", md)
-        self.assertIn("逐张候选", md)
-        self.assertIn("红线质检清单（画面视角）", md)
-        self.assertNotIn("## 提示词修订与重出流程", md)
-        self.assertNotIn("止损规则", md)
-        self.assertNotIn("红线质检清单（词块视角）", md)
-        self.assertIn("## 出图总览与审计", md)
-        self.assertIn("overview_01.jpg", md)
-        self.assertIn("a.png", md)
+        blind_md = Path(packed["pack_path"]).read_text(encoding="utf-8")
+        self.assertIn("# 图片复核材料包（阶段一：纯视觉盲看模式）", blind_md)
+        self.assertIn("unlock-review", blind_md)
+        self.assertIn("overview_01.jpg", blind_md)
+        self.assertIn("a.png", blind_md)
+        self.assertIn("`f01#1`", blind_md)
+        # 零剧透：不含帧标题、提示词、用户要求、阶段二红线清单
+        self.assertNotIn("站立", blind_md)
+        self.assertNotIn("坐下", blind_md)
+        self.assertNotIn("char_a, 1girl, standing", blind_md)
+        self.assertNotIn("夜晚教室", blind_md)
+        self.assertNotIn("红线质检清单（画面视角）", blind_md)
+
+        # 解锁阶段二后才出现完整审图指南与契约上下文
+        blind_draft = Path(packed["blind_draft_path"])
+        blind_draft.write_text(
+            "### f01#1 (a.png)\n- 实际人数与可见部位：画面见 1 人，头与躯干四肢完整可见。\n"
+            "- 未入画部位去向：全身在画，无截断。\n- 基础解剖与物理硬伤：未见明显结构异常。\n"
+            "- 第一眼最违和点：无显著违和。\n- 盲看初判：结构成立\n",
+            encoding="utf-8",
+        )
+        ucode, unlocked = self._cli("contract", "unlock-review", packed["pack_path"], "--blind-file", str(blind_draft))
+        self.assertEqual(ucode, 0, unlocked)
+        self.assertEqual(unlocked["status"], "unlocked")
+        self.assertFalse(unlocked["already_unlocked"])
+        self.assertTrue(Path(unlocked["blind_locked_path"]).is_file())
+
+        ctx_md = Path(unlocked["context_pack_path"]).read_text(encoding="utf-8")
+        self.assertIn("# 契约复核材料包（图片复核 · 阶段二契约对照）", ctx_md)
+        self.assertIn("## 复核执行指令", ctx_md)
+        self.assertIn("## 已锁定的第一步盲看底账", ctx_md)
+        self.assertIn("缺陷审计器", ctx_md)
+        self.assertIn("逐张候选", ctx_md)
+        self.assertIn("红线质检清单（画面视角）", ctx_md)
+        self.assertNotIn("## 提示词修订与重出流程", ctx_md)
+        self.assertNotIn("止损规则", ctx_md)
+        self.assertNotIn("红线质检清单（词块视角）", ctx_md)
+        self.assertIn("## 出图总览与审计", ctx_md)
+        self.assertIn("overview_01.jpg", ctx_md)
+        self.assertIn("a.png", ctx_md)
+        self.assertIn("char_a, 1girl, standing", ctx_md)
 
     def test_show_frames_only_omits_contract_header(self):
         body = (
@@ -438,9 +472,17 @@ class ContractToolingTest(unittest.TestCase):
         md = Path(packed["pack_path"]).read_text(encoding="utf-8")
         self.assertIn(cur.name, md)
         self.assertNotIn(stale.name, md)
-        self.assertIn("当前词版", md)
 
-        code, packed_all = self._cli("contract", "pack-review", cid, "--kind", "image", "--include-stale")
+        # --no-blind 单包模式下直接包含词版标记
+        code_single, packed_single = self._cli("contract", "pack-review", cid, "--kind", "image", "--no-blind")
+        self.assertEqual(code_single, 0, packed_single)
+        self.assertEqual(packed_single["mode"], "single_pack")
+        md_single = Path(packed_single["pack_path"]).read_text(encoding="utf-8")
+        self.assertIn(cur.name, md_single)
+        self.assertNotIn(stale.name, md_single)
+        self.assertIn("当前词版", md_single)
+
+        code, packed_all = self._cli("contract", "pack-review", cid, "--kind", "image", "--include-stale", "--no-blind")
         self.assertEqual(code, 0, packed_all)
         md_all = Path(packed_all["pack_path"]).read_text(encoding="utf-8")
         self.assertIn(cur.name, md_all)
@@ -547,7 +589,15 @@ class ContractToolingTest(unittest.TestCase):
         md = Path(packed["pack_path"]).read_text(encoding="utf-8")
         self.assertIn(new_img.name, md)
         self.assertNotIn(old_img.name, md)
-        self.assertIn("latest_run", md)
+
+        ucode, unlocked = self._cli(
+            "contract", "unlock-review", packed["pack_path"],
+            "--blind-text",
+            "f01#1 (new_same_hash.png)：实际人数 1 人，躯干与四肢完整可见，未入画部分自然贴底框延出，无内部截断与悬空异常，盲看初判：结构成立。",
+        )
+        self.assertEqual(ucode, 0, unlocked)
+        ctx_md = Path(unlocked["context_pack_path"]).read_text(encoding="utf-8")
+        self.assertIn("latest_run", ctx_md)
 
         # --run 指定看旧 run
         code_run, packed_run = self._cli("contract", "pack-review", cid, "--kind", "image", "--frames", "f01", "--run", "contract_20260101_0001")
@@ -562,6 +612,216 @@ class ContractToolingTest(unittest.TestCase):
         md_all = Path(packed_all["pack_path"]).read_text(encoding="utf-8")
         self.assertIn(old_img.name, md_all)
         self.assertIn(new_img.name, md_all)
+
+    def test_cli_two_step_blind_gate_validation_lock_and_repoll_cleanup(self):
+        body = (
+            "### 阶段安排\n1. 局部近景上身自然出画\n\n"
+            "## f01 上身出画双人特写\nsource: #1\ncharacters: c1\n\n"
+            "```positive\nchar_a, 1girl, upper body out of frame, standing\n```\n\n"
+            "备注：女方上身自然出画，不要看镜头。\n"
+        )
+        detail = self._create(requirements="绝对禁止看镜头，双人近景", body=body)
+        cid = detail["id"]
+        f01 = detail["frames"][0]
+        img1 = self._image("contract_20260101_0001", f01, cid, "cand1.png")
+        img2 = self._image("contract_20260101_0001", f01, cid, "cand2.png")
+
+        reports_dir = self.output / ".contract_review" / cid / "reports"
+        reports_dir.mkdir(parents=True, exist_ok=True)
+        prev = reports_dir / "image_r1.md"
+        prev.write_text("# 上轮审图报告：f01 悬空腿阻断\n", encoding="utf-8")
+
+        guidance_file = Path(self.temp.name) / "stage2_guidance.md"
+        guidance_file.write_text(
+            "- 本轮改动：调整了女方腿部透视与黑丝磨损。\n- 阶段二重点核查：眼罩有无漏戴，勿纠结男方袖口。\n",
+            encoding="utf-8",
+        )
+
+        code, packed = self._cli(
+            "contract", "pack-review", cid, "--kind", "image", "--frames", "f01",
+            "--prev-report", str(prev), "--guidance-file", str(guidance_file),
+        )
+        self.assertEqual(code, 0, packed)
+        self.assertTrue(packed.get("has_guidance"))
+        pack_path = Path(packed["pack_path"])
+        context_path = pack_path.parent / f"{pack_path.stem}_context.md"
+        self.assertFalse(context_path.exists())
+
+        # 阶段一盲看包严格隔离所有剧透（含引导词内容与引导文件路径）
+        blind_md = pack_path.read_text(encoding="utf-8")
+        for spoiler in (
+            "上身出画双人特写",
+            "upper body out of frame",
+            "女方上身自然出画",
+            "绝对禁止看镜头",
+            "局部近景上身自然出画",
+            "image_r1.md",
+            "黑丝磨损",
+            "眼罩有无漏戴",
+            "stage2_guidance.md",
+        ):
+            self.assertNotIn(spoiler, blind_md)
+        self.assertIn("`f01#1`", blind_md)
+        self.assertIn("`f01#2`", blind_md)
+        self.assertIn(img1.name, blind_md)
+        self.assertIn(img2.name, blind_md)
+
+        # 1) 过短 / 缺候选 / 缺判定标签均被门控拒绝
+        c_short, _ = self._cli("contract", "unlock-review", str(pack_path), "--blind-text", "f01#1 f01#2 结构成立")
+        self.assertEqual(c_short, 2)
+        self.assertFalse(context_path.exists())
+
+        c_missing_cand, _ = self._cli(
+            "contract", "unlock-review", str(pack_path), "--blind-text",
+            "### f01#1\n实际人数2人，女方腰胯在画面中部凭空截断消失，仅剩两截悬空腿，缺少上半身连接，非常像AI崩坏。盲看初判：视觉硬伤-阻断。视觉硬伤-阻断。",
+        )
+        self.assertEqual(c_missing_cand, 2)
+        self.assertFalse(context_path.exists())
+
+        c_missing_verdict, _ = self._cli(
+            "contract", "unlock-review", str(pack_path), "--blind-text",
+            "### f01#1 (cand1.png)\n画面2人，女方腰胯在画面中部突然截断仅剩悬空腿，未贴画框边缘。\n"
+            "### f01#2 (cand2.png)\n画面2人，人物躯干与四肢完整，未入画部分自然贴顶框延出，结构基本合理。\n",
+        )
+        self.assertEqual(c_missing_verdict, 2)
+        self.assertFalse(context_path.exists())
+
+        # 2) 提交完整盲看记录成功解锁并锁定快照
+        blind_draft = Path(packed["blind_draft_path"])
+        blind_draft.write_text(
+            "### f01#1 (cand1.png)\n"
+            "- 实际人数与可见部位：画面见2人，男方胸腹完整，女方仅见两截腿。\n"
+            "- 未入画部位去向：女方腰胯在画面内部直接截断消失，未贴任何画框边缘。\n"
+            "- 第一眼最违和点：两截悬空腿凭空截断。\n"
+            "- 盲看初判：视觉硬伤-阻断\n\n"
+            "### f01#2 (cand2.png)\n"
+            "- 实际人数与可见部位：画面见2人，躯干与四肢衔接自然。\n"
+            "- 未入画部位去向：头肩贴顶框延出画外。\n"
+            "- 第一眼最违和点：无明显解剖硬伤。\n"
+            "- 盲看初判：结构成立\n",
+            encoding="utf-8",
+        )
+        ucode, unlocked = self._cli("contract", "unlock-review", str(pack_path), "--blind-file", str(blind_draft))
+        self.assertEqual(ucode, 0, unlocked)
+        self.assertFalse(unlocked["already_unlocked"])
+        self.assertEqual(unlocked["locked_blind_summary"]["blocking_count"], 1)
+        self.assertEqual(unlocked["locked_blind_summary"]["verdicts"]["结构成立"], 1)
+        self.assertEqual(unlocked["prev_report"], str(prev.resolve()))
+
+        locked_path = Path(unlocked["blind_locked_path"])
+        self.assertTrue(locked_path.is_file())
+        self.assertIn("_r2_blind_locked.md", locked_path.name)
+        locked_content_first = locked_path.read_text(encoding="utf-8")
+        self.assertIn("视觉硬伤-阻断", locked_content_first)
+        self.assertIn(unlocked["blind_sha256"], locked_content_first)
+
+        # 阶段二上下文包含完整提示词、备注、计划、上轮报告、主 Agent 阶段二引导与已锁定盲看底账
+        ctx_md = Path(unlocked["context_pack_path"]).read_text(encoding="utf-8")
+        self.assertIn("upper body out of frame", ctx_md)
+        self.assertIn("女方上身自然出画", ctx_md)
+        self.assertIn("绝对禁止看镜头", ctx_md)
+        self.assertIn(str(prev.resolve()), ctx_md)
+        self.assertIn("已锁定的第一步盲看底账", ctx_md)
+        self.assertIn("视觉硬伤-阻断=1", ctx_md)
+        self.assertIn("## 主 Agent 阶段二核查引导（本轮改动摘要与重点）", ctx_md)
+        self.assertIn("眼罩有无漏戴", ctx_md)
+        self.assertIn("`f01#1`", ctx_md)
+        self.assertIn("`f01#2`", ctx_md)
+
+        # 3) 防事后篡改洗白：二次调用 unlock-review 不会覆盖原始锁定快照
+        ucode2, unlocked2 = self._cli(
+            "contract", "unlock-review", str(pack_path), "--blind-text",
+            "### f01#1 (cand1.png)\n重新看后觉得其实自然出画。盲看初判：结构成立\n"
+            "### f01#2 (cand2.png)\n无问题。盲看初判：结构成立\n",
+        )
+        self.assertEqual(ucode2, 0, unlocked2)
+        self.assertTrue(unlocked2["already_unlocked"])
+        self.assertEqual(unlocked2["blind_sha256"], unlocked["blind_sha256"])
+        self.assertEqual(locked_path.read_text(encoding="utf-8"), locked_content_first)
+
+        # 4) 重新派单使用独立目录，保留使用中的旧上下文和已锁定快照。
+        code_repack, repacked = self._cli("contract", "pack-review", cid, "--kind", "image", "--frames", "f01")
+        self.assertEqual(code_repack, 0, repacked)
+        self.assertEqual(context_path.read_text(encoding="utf-8"), ctx_md)
+        self.assertNotEqual(Path(repacked["pack_path"]).parent, pack_path.parent)
+        ucode3, unlocked3 = self._cli("contract", "unlock-review", repacked["pack_path"], "--blind-file", str(blind_draft))
+        self.assertEqual(ucode3, 0, unlocked3)
+        self.assertNotEqual(unlocked3["blind_locked_path"], unlocked["blind_locked_path"])
+        self.assertTrue(locked_path.is_file())
+        self.assertTrue(Path(unlocked3["blind_locked_path"]).is_file())
+
+    def test_cli_unlock_review_handles_empty_target_candidates(self):
+        detail = self._create(body="## f01 缺图帧\nsource: #1\ncharacters: c1\n\n```positive\nchar_a, 1girl\n```\n")
+        cid = detail["id"]
+        code, packed = self._cli("contract", "pack-review", cid, "--kind", "image", "--frames", "f01")
+        self.assertEqual(code, 0, packed)
+        self.assertEqual(packed["required_candidate_count"], 0)
+
+        ucode, unlocked = self._cli(
+            "contract", "unlock-review", packed["pack_path"], "--blind-text", "目标帧 f01 缺图，无待审候选图。",
+        )
+        self.assertEqual(ucode, 0, unlocked)
+        self.assertEqual(unlocked["locked_blind_summary"]["total_candidates"], 0)
+        self.assertTrue(Path(unlocked["context_pack_path"]).is_file())
+
+    def test_cli_pack_review_guidance_file_for_prompt_and_stdin_conflict(self):
+        detail = self._create(body="## f01 站立\nsource: #1\ncharacters: c1\n\n```positive\nchar_a, 1girl, standing\n```\n")
+        cid = detail["id"]
+        guidance_file = Path(self.temp.name) / "prompt_guidance.md"
+        guidance_file.write_text("本轮新增了表情过渡词，请核对是否与全局禁令冲突。\n", encoding="utf-8")
+
+        code, packed = self._cli(
+            "contract", "pack-review", cid, "--kind", "prompt", "--guidance-file", str(guidance_file),
+        )
+        self.assertEqual(code, 0, packed)
+        self.assertTrue(packed.get("has_guidance"))
+        md = Path(packed["pack_path"]).read_text(encoding="utf-8")
+        self.assertIn("## 主 Agent 核查引导（本轮改动摘要与重点）", md)
+        self.assertIn("表情过渡词", md)
+
+        # 不能同时将 --images-file 和 --guidance-file 设为 -
+        conflict_code, _ = self._cli(
+            "contract", "pack-review", cid, "--kind", "image", "--images-file", "-", "--guidance-file", "-",
+        )
+        self.assertEqual(conflict_code, 2)
+
+    def test_cli_pack_review_ref_frames_attaches_non_adjacent_reference(self):
+        body = (
+            "## f01 开篇全景\nsource: #1\ncharacters: c1\n\n```positive\nchar_a, 1girl, wide_shot\n```\n\n"
+            "## f02 中间近景\nsource: #2\ncharacters: c1\n\n```positive\nchar_a, 1girl, close_up\n```\n\n"
+            "## f03 尾帧镜像\nsource: custom\ncharacters: c1\n\n```positive\nchar_a, 1girl, wide_shot\n```\n"
+        )
+        detail = self._create(body=body)
+        cid = detail["id"]
+        f01, _f02, f03 = detail["frames"]
+        ref_img = self._image("contract_20260101_0001", f01, cid, "f01_unpicked_ref.png")
+        target_img = self._image("contract_20260101_0002", f03, cid, "f03_cand.png")
+
+        code, packed = self._cli(
+            "contract", "pack-review", cid, "--kind", "image", "--frames", "f03", "--ref-frames", "f01",
+        )
+        self.assertEqual(code, 0, packed)
+        self.assertEqual(packed["ref_frames"], ["f01"])
+        self.assertEqual(packed["target_frames"], ["f03"])
+        self.assertEqual(packed["context_frames"], ["f02"])
+
+        blind_md = Path(packed["pack_path"]).read_text(encoding="utf-8")
+        self.assertIn("[指定对照图]", blind_md)
+        self.assertIn(ref_img.name, blind_md)
+        self.assertIn(target_img.name, blind_md)
+        # 盲看阶段照常隔离对照帧标题与提示词
+        self.assertNotIn("开篇全景", blind_md)
+
+        ucode, unlocked = self._cli(
+            "contract", "unlock-review", packed["pack_path"],
+            "--blind-text",
+            "### f03#1 (f03_cand.png)\n实际人数1人，躯干与四肢完整，未入画部分自然贴画框边缘，结构合理，盲看初判：结构成立。",
+        )
+        self.assertEqual(ucode, 0, unlocked)
+        ctx_md = Path(unlocked["context_pack_path"]).read_text(encoding="utf-8")
+        self.assertIn("[指定对照帧]", ctx_md)
+        self.assertIn("开篇全景", ctx_md)
+        self.assertIn("指定对照图", ctx_md)
 
 
 if __name__ == "__main__":

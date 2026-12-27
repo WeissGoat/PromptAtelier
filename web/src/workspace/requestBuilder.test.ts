@@ -45,6 +45,14 @@ describe("request builder", () => {
     expect(request.compose.negative).toBe("");
   });
 
+  it("sends seed digits exactly beyond the safe integer range", () => {
+    const request = buildComposeRenderRequest(
+      { artist: artistSlot(), character: null, action: null },
+      { ...params, nt: 1, seed: "18446744073709551615" },
+    );
+    expect(request.render.seed).toBe("18446744073709551615");
+  });
+
   it("serializes prompt behavior overrides", () => {
     const request = buildComposeRenderRequest(
       { artist: artistSlot(), character: null, action: null },

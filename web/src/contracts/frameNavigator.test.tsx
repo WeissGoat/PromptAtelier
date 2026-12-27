@@ -14,7 +14,7 @@ function makeFrame(id: string): ContractFrame {
 }
 
 const frames = Array.from({ length: 102 }, (_, i) => makeFrame(`f${String(i + 1).padStart(2, "0")}`));
-frames.splice(26, 0, makeFrame("f26f"));
+frames.splice(26, 0, { ...makeFrame("f26f"), stage: "第二幕 · 重逢" });
 
 function image(id: string): ContractResultImage {
   return { frame_id: id, path: `outputs/${id}.png`, run: "demo", created_at: 1, current: true, picked: false };
@@ -40,13 +40,24 @@ function openDirectory(view: "board" | "contract") {
 describe("FrameNavigator", () => {
   afterEach(cleanup);
 
+  it("finds frames by their optional stage", () => {
+    const { search, onJump } = openDirectory("contract");
+    fireEvent.change(search, { target: { value: "重逢" } });
+    fireEvent.click(screen.getByRole("button", { name: /f26f.*第二幕/ }));
+    expect(onJump).toHaveBeenCalledWith("f26f");
+  });
+
   it("keeps inserted frames in contract order and previews the pointed frame without jumping", () => {
     const { search, onJump, container } = openDirectory("board");
     const allRows = screen.getAllByRole("button").filter(button => button.textContent?.includes("场景 "));
     expect(allRows).toHaveLength(103);
     expect(allRows.slice(25, 28).map(row => row.textContent)).toEqual([
-      expect.stringContaining("场景 f26"), expect.stringContaining("场景 f26f"), expect.stringContaining("场景 f27"),
+      expect.stringContaining("#26f26场景 f26"),
+      expect.stringContaining("#27f26f场景 f26f"),
+      expect.stringContaining("#28f27场景 f27"),
     ]);
+    fireEvent.change(search, { target: { value: "#27" } });
+    expect(screen.getByRole("button", { name: /#27.*f26f/ })).toBeTruthy();
     fireEvent.change(search, { target: { value: "场景 f26f" } });
     const match = screen.getByRole("button", { name: /f26f/ });
     fireEvent.pointerMove(match);

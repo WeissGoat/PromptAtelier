@@ -1,17 +1,18 @@
-import { Plus, RefreshCw, X } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { ChevronDown, ChevronUp, Plus, RefreshCw, Star, X } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import { errorMessage } from "../api/client";
 import type { NodeSummary } from "../api/types";
 import { NodePicker } from "../components/NodePicker";
 import { contractsApi } from "./api";
+import { readFavoriteContracts, readStored, STORAGE_KEYS, writeStored } from "./persist";
 import type { ActionGroupSummary, ContractDetail, ContractSummary, FormatSummary, NodeRefEntry } from "./types";
 
 export type NodeChoice = { ref: string; name: string };
 
 export type ContractDraft = {
   characters: NodeChoice[];
-  actionGroup: NodeChoice | null;
+  actionGroups: NodeChoice[];
   clothing: NodeChoice | null;
   background: NodeChoice | null;
   requirements: string;
@@ -23,7 +24,7 @@ export type ContractDraft = {
 
 export const EMPTY_DRAFT: ContractDraft = {
   characters: [],
-  actionGroup: null,
+  actionGroups: [],
   clothing: null,
   background: null,
   requirements: "",
@@ -32,6 +33,14 @@ export const EMPTY_DRAFT: ContractDraft = {
   allowNewFrames: true,
   maxNewFrames: 2,
 };
+
+export function readContractDraft(): ContractDraft {
+  const { actionGroup, ...draft } = readStored<ContractDraft & { actionGroup?: NodeChoice | null }>(
+    STORAGE_KEYS.draft, EMPTY_DRAFT,
+  );
+  if (actionGroup && !draft.actionGroups.length) draft.actionGroups = [actionGroup];
+  return draft;
+}
 
 export function draftFromContract(detail: ContractDetail): ContractDraft {
   const { request, sources } = detail;
@@ -45,7 +54,9 @@ export function draftFromContract(detail: ContractDetail): ContractDraft {
     characters: Object.entries(request.nodes.characters)
       .sort(([a], [b]) => a.localeCompare(b, undefined, { numeric: true }))
       .map(([id, entry]) => choice(entry, sources.characters[id])!),
-    actionGroup: choice(request.nodes.action_group, sources.action_group),
+    actionGroups: request.nodes.action_groups?.length
+      ? request.nodes.action_groups.map(entry => choice(entry, sources.action_group?.groups?.find(g => g.ref === entry.ref))!)
+      : request.nodes.action_group ? [choice(request.nodes.action_group, sources.action_group)!] : [],
     clothing: choice(request.nodes.clothing, sources.clothing),
     background: choice(request.nodes.background, sources.background),
     requirements: request.requirements,
@@ -61,6 +72,7 @@ type Props = {
   formats: FormatSummary[];
   contracts: ContractSummary[];
   activeId: string | null;
+  source: ContractDetail | null;
   creating: boolean;
   onChange(draft: ContractDraft): void;
   onCreate(): void;
@@ -74,13 +86,17 @@ function tail(ref: string): string {
   return ref.replace(/\\/g, "/").replace(/\/+$/, "").split("/").slice(-2).join("/");
 }
 
+function groupRefs(nodes: ContractSummary["nodes"]): string[] {
+  return nodes.action_groups?.length ? nodes.action_groups : nodes.action_group ? [nodes.action_group] : [];
+}
+
 function matchLevel(contract: ContractSummary, draft: ContractDraft): "full" | "partial" | null {
   const wanted: string[] = [];
-  if (draft.actionGroup) wanted.push(tail(draft.actionGroup.ref).split("/").pop()!);
+  draft.actionGroups.forEach(group => wanted.push(tail(group.ref).split("/").pop()!));
   draft.characters.forEach((item) => wanted.push(tail(item.ref)));
   if (!wanted.length) return "partial";
   const refs = [
-    contract.nodes.action_group ?? "",
+    ...groupRefs(contract.nodes),
     ...Object.values(contract.nodes.characters ?? {}),
   ].map((ref) => tail(ref));
   const hits = wanted.filter((item) => refs.some((ref) => ref === item || ref.endsWith(`/${item}`) || ref === item.split("/").pop()));
@@ -88,45 +104,63 @@ function matchLevel(contract: ContractSummary, draft: ContractDraft): "full" | "
   return hits.length ? "partial" : null;
 }
 
-function ActionGroupPicker({ value, onChange }: { value: NodeChoice | null; onChange(value: NodeChoice | null): void }) {
-  const [groups, setGroups] = useState<ActionGroupSummary[]>([]);
+function ActionGroupPicker({ value, onChange }: { value: NodeChoice[]; onChange(value: NodeChoice[]): void }) {
+  const search = useRef<HTMLInputElement>(null);
+  const [groups, setGroups] = useState<ActionGroupSummary[] | null>(null);
   const [query, setQuery] = useState("");
   const [open, setOpen] = useState(false);
   const [error, setError] = useState("");
   useEffect(() => {
-    if (!open || groups.length) return;
+    if (!open || groups) return;
+    setError("");
     contractsApi.actionGroups().then(setGroups).catch((err) => setError(errorMessage(err)));
-  }, [open, groups.length]);
+  }, [open, groups]);
   const visible = useMemo(() => {
     const needle = query.trim().toLowerCase();
-    return groups.filter((group) => !needle || group.name.toLowerCase().includes(needle)).slice(0, 80);
-  }, [groups, query]);
+    const selected = new Set(value.map(group => group.name));
+    return (groups ?? []).filter(group => !selected.has(group.name) && group.name.toLowerCase().includes(needle)).slice(0, 80);
+  }, [groups, query, value]);
+  function move(index: number, offset: number) {
+    const next = [...value];
+    const [group] = next.splice(index, 1);
+    next.splice(index + offset, 0, group);
+    onChange(next);
+  }
   return (
-    <div className="field ct-group-picker">
-      <span>动作组（st_ / stn_，可选）</span>
-      {value ? (
-        <div className="ct-chosen">
-          <span className="mono">{value.name}</span>
-          <button aria-label="清除动作组" className="icon-button btn-ghost btn-sm" onClick={() => onChange(null)} type="button"><X size={13} /></button>
+    <div className="field ct-group-picker"
+      onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false); }}
+      onKeyDown={event => { if (event.key === "Escape") setOpen(false); }}>
+      <span>动作组（可多选，按顺序拼接）</span>
+      {value.map((group, index) => (
+        <div className="ct-chosen ct-group-choice" key={group.ref}>
+          <span className="mono ct-wrap">{index + 1}. {group.name}</span>
+          {value.length > 1 && <>
+            <button aria-label={`上移动作组 ${group.name}`} disabled={index === 0} className="icon-button btn-ghost btn-sm"
+              onClick={() => move(index, -1)} type="button"><ChevronUp size={14} /></button>
+            <button aria-label={`下移动作组 ${group.name}`} disabled={index === value.length - 1} className="icon-button btn-ghost btn-sm"
+              onClick={() => move(index, 1)} type="button"><ChevronDown size={14} /></button>
+          </>}
+          <button aria-label={`移除动作组 ${group.name}`} className="icon-button btn-ghost btn-sm"
+            onClick={() => onChange(value.filter(item => item.ref !== group.ref))} type="button"><X size={13} /></button>
         </div>
-      ) : (
-        <input
-          aria-label="搜索动作组"
-          onChange={(event) => setQuery(event.target.value)}
-          onFocus={() => setOpen(true)}
-          placeholder="留空为自由 / 跨组编排，或搜索 st_* / stn_*"
-          value={query}
-        />
-      )}
-      {open && !value ? (
+      ))}
+      <input
+        aria-label="搜索动作组" ref={search}
+        onChange={event => { setQuery(event.target.value); setOpen(true); }}
+        onFocus={() => setOpen(true)} onClick={() => setOpen(true)}
+        placeholder={value.length ? "继续添加动作组" : "搜索 st_ / stn_，留空自由编排"}
+        value={query}
+      />
+      {open ? (
         <div className="ct-dropdown" role="listbox">
           {error ? <p className="field-error">{error}</p> : null}
           {visible.map((group) => (
             <button
               key={group.ref}
               onClick={() => {
-                onChange({ ref: group.ref, name: group.name });
-                setOpen(false);
+                search.current?.focus();
+                onChange([...value, { ref: group.ref, name: group.name }]);
+                setQuery("");
               }}
               role="option"
               type="button"
@@ -135,7 +169,7 @@ function ActionGroupPicker({ value, onChange }: { value: NodeChoice | null; onCh
               <small>{group.member_count} 个</small>
             </button>
           ))}
-          {!error && !visible.length ? <p className="muted">{groups.length ? "没有匹配的动作组" : "加载中…"}</p> : null}
+          {!error && !visible.length ? <p className="muted">{groups ? "没有可添加的动作组" : "加载中…"}</p> : null}
           <button className="btn-ghost" onClick={() => setOpen(false)} type="button">收起</button>
         </div>
       ) : null}
@@ -146,18 +180,65 @@ function ActionGroupPicker({ value, onChange }: { value: NodeChoice | null; onCh
 const STATUS_LABEL: Record<string, string> = { pending: "等待 Agent", done: "已完成", invalid: "无法解析" };
 
 export function ContractRequestPanel(props: Props) {
-  const { draft, onChange } = props;
+  const { draft, onChange, source } = props;
+  const panel = useRef<HTMLElement>(null);
+  const [pickerVersion, setPickerVersion] = useState(0);
+  const [undo, setUndo] = useState<{ previous: ContractDraft; applied: ContractDraft } | null>(null);
   const [filterByNodes, setFilterByNodes] = useState(true);
-  const update = (patch: Partial<ContractDraft>) => onChange({ ...draft, ...patch });
+  const [favorites, setFavorites] = useState(readFavoriteContracts);
+  const ranks = useMemo(() => new Map(favorites.map((id, index) => [id, index])), [favorites]);
+
+  function toggleFavorite(id: string) {
+    const ids = ranks.has(id) ? favorites.filter((item) => item !== id) : [id, ...favorites];
+    setFavorites(ids);
+    writeStored(STORAGE_KEYS.favorites, { ids });
+  }
+
+  function replaceDraft(next: ContractDraft, restoring = false) {
+    if (restoring) setUndo(null);
+    else if (draft !== next) setUndo({ previous: draft, applied: next });
+    // Reset pending picker searches too, even when both drafts have the same node count.
+    setPickerVersion(version => version + 1);
+    onChange(next);
+    if (panel.current) panel.current.scrollTop = 0;
+  }
+
+  const update = (patch: Partial<ContractDraft>) => {
+    setUndo(null);
+    onChange({ ...draft, ...patch });
+  };
   const history = props.contracts
-    .map((contract) => ({ contract, level: filterByNodes ? matchLevel(contract, draft) : "partial" as const }))
-    .filter((item) => item.level !== null);
+    .map((contract) => ({
+      contract,
+      rank: ranks.get(contract.id),
+      level: filterByNodes ? matchLevel(contract, draft) : "partial" as const,
+    }))
+    .filter(({ rank, level }) => rank !== undefined || level !== null)
+    .sort((a, b) => (a.rank ?? favorites.length) - (b.rank ?? favorites.length));
+  const favoriteCount = history.filter(({ rank }) => rank !== undefined).length;
   const canCreate = draft.characters.length > 0 && !props.creating;
-  const hasGroup = Boolean(draft.actionGroup);
+  const hasGroup = draft.actionGroups.length > 0;
 
   return (
-    <section aria-label="请求与历史" className="panel ct-left">
-      <div className="panel-title"><h2>请求</h2></div>
+    <section aria-label="请求与历史" className="panel ct-left" ref={panel}>
+      <div className="panel-title ct-draft-title">
+        <h2>新建契约</h2>
+        <div className="ct-row">
+          <button className="btn-sm" disabled={!source || props.creating}
+            onClick={() => source && replaceDraft(draftFromContract(source))}
+            title={source ? `将「${source.request.title || source.id}」的请求复制到草稿` : "请先打开一份历史契约"}
+            type="button">套用当前</button>
+          <button className="btn-sm btn-ghost" disabled={props.creating}
+            onClick={() => replaceDraft(EMPTY_DRAFT)} title="清空草稿并恢复默认选项" type="button">清空</button>
+        </div>
+      </div>
+      {undo && draft === undo.applied ? (
+        <div className="ct-draft-undo" role="status">
+          {draft === EMPTY_DRAFT ? "草稿已清空" : "已套用契约请求"}
+          <button className="btn-sm btn-ghost" disabled={props.creating}
+            onClick={() => replaceDraft(undo.previous, true)} type="button">撤销</button>
+        </div>
+      ) : null}
       <div className="field">
         <span>角色（可多选，按顺序为 c1、c2…）</span>
         {draft.characters.map((item, index) => (
@@ -175,7 +256,7 @@ export function ContractRequestPanel(props: Props) {
           </div>
         ))}
         <NodePicker
-          key={draft.characters.length}
+          key={`${pickerVersion}-${draft.characters.length}`}
           label="添加角色"
           onClear={() => undefined}
           onSelect={(node: NodeSummary) => {
@@ -186,8 +267,9 @@ export function ContractRequestPanel(props: Props) {
           value=""
         />
       </div>
-      <ActionGroupPicker onChange={(actionGroup) => update({ actionGroup })} value={draft.actionGroup} />
+      <ActionGroupPicker key={`group-${pickerVersion}`} onChange={actionGroups => update({ actionGroups })} value={draft.actionGroups} />
       <NodePicker
+        key={`clothing-${pickerVersion}`}
         displayValue={draft.clothing?.name}
         label="服装（可选）"
         onClear={() => update({ clothing: null })}
@@ -197,6 +279,7 @@ export function ContractRequestPanel(props: Props) {
         value={draft.clothing?.ref ?? ""}
       />
       <NodePicker
+        key={`background-${pickerVersion}`}
         displayValue={draft.background?.name}
         label="背景（可选）"
         onClear={() => update({ background: null })}
@@ -259,25 +342,39 @@ export function ContractRequestPanel(props: Props) {
           </button>
         </div>
       </div>
-      <p className="muted">选择历史契约后自动填充上方请求，可修改后新建。</p>
+      <p className="muted">点击查看契约，点「套用当前」将请求复制到草稿。</p>
+      <div className="ct-favorite-hint" role="status">
+        <Star size={13} fill={favoriteCount ? "currentColor" : "none"} aria-hidden="true" />
+        {favoriteCount ? `已收藏 ${favoriteCount} 份，始终置顶` : "点击星标收藏并置顶"}
+      </div>
       <ul className="ct-history">
-        {history.map(({ contract, level }) => (
+        {history.map(({ contract, level, rank }) => (
           <li key={contract.id}>
             <button
               aria-current={contract.id === props.activeId ? "true" : undefined}
-              className={contract.id === props.activeId ? "active" : ""}
+              className={contract.id === props.activeId ? "ct-history-open active" : "ct-history-open"}
               onClick={() => props.onOpen(contract.id)}
               type="button"
             >
               <span className="ct-history-title-line">
-                <strong>{contract.title || contract.nodes.action_group || contract.id}</strong>
+                <strong>{contract.title || groupRefs(contract.nodes).join(" → ") || contract.id}</strong>
                 <span className={`ct-pill ct-status-${contract.status}`}>{STATUS_LABEL[contract.status] ?? contract.status}</span>
               </span>
               <small className="mono">{contract.id}</small>
               <small>
                 {contract.target_format} · {contract.frame_count} 帧
-                {filterByNodes && level === "full" ? " · 完全匹配" : filterByNodes && level === "partial" && (draft.characters.length || draft.actionGroup) ? " · 部分匹配" : ""}
+                {filterByNodes && level === "full" ? " · 完全匹配" : filterByNodes && level === "partial" && (draft.characters.length || hasGroup) ? " · 部分匹配" : ""}
               </small>
+            </button>
+            <button
+              aria-label={`${rank === undefined ? "收藏" : "取消收藏"}契约 ${contract.id}`}
+              aria-pressed={rank !== undefined}
+              className="ct-favorite"
+              onClick={() => toggleFavorite(contract.id)}
+              title={rank === undefined ? "收藏并置顶" : "取消收藏"}
+              type="button"
+            >
+              <Star size={16} fill={rank === undefined ? "none" : "currentColor"} aria-hidden="true" />
             </button>
           </li>
         ))}

@@ -29,12 +29,15 @@ STUB_EXPORTER = textwrap.dedent(
     with marker.open("a", encoding="utf-8") as handle:
         handle.write("run\\n")
 
-    if os.environ.get("STUB_EXPORTER_FAIL") == "1":
+    if Path(__file__).with_name("fail").exists():
         sys.stderr.write("boom: exporter exploded\\n")
         raise SystemExit(3)
 
     root = Path(args.export_dir) / "st_2girls" / "node"
     root.mkdir(parents=True, exist_ok=True)
+    if (root / "meta.yaml").exists():
+        print("Exported Clothing Nodes   : 0")
+        raise SystemExit(0)
     (root / "meta.yaml").write_text("schema: tags-machine.clothing/v1\\n", encoding="utf-8")
     print("Total Candidates Scanned  : 1")
     print("Exported Clothing Nodes   : 1")
@@ -87,6 +90,46 @@ class ClothingPoolTest(unittest.TestCase):
         self.assertTrue(again["ok"], again)
         self.assertNotIn("skipped", again)
         self.assertEqual(self._calls(), 2)
+        self.assertEqual(again["stats"]["exported"], 0)
+        # Existing nodes are deliberately not rewritten. A successful no-op still counts.
+        cached = refresh_clothing_pool(self.root, export_root=self.export)
+        self.assertEqual(cached["skipped"], "up to date")
+        self.assertEqual(self._calls(), 2)
+
+    def test_only_tag_inputs_trigger_export_even_when_cloud_files_are_backdated(self) -> None:
+        refresh_clothing_pool(self.root, export_root=self.export)
+        for name in ("meta.yaml", "classify.yaml"):
+            (self.node / name).write_text("label: changed", encoding="utf-8")
+        refresh_clothing_pool(self.root, export_root=self.export)
+        self.assertEqual(self._calls(), 1)
+        sibling = self.node.parent / "older"
+        sibling.mkdir()
+        tags = sibling / "tags.txt"
+        tags.write_text("red coat", encoding="utf-8")
+        os.utime(tags, (100, 100))
+        refresh_clothing_pool(self.root, export_root=self.export)
+        self.assertEqual(self._calls(), 2)
+
+    def test_legacy_category_without_collection_is_still_a_clothing_source(self) -> None:
+        refresh_clothing_pool(self.root, export_root=self.export)
+        old = self.root / "pn_legacy_human" / "01"
+        old.mkdir(parents=True)
+        (old / "tags.txt").write_text("white coat", encoding="utf-8")
+        refresh_clothing_pool(self.root, export_root=self.export)
+        self.assertEqual(self._calls(), 2)
+
+    def test_failed_export_is_retried_and_missing_output_is_restored(self) -> None:
+        refresh_clothing_pool(self.root, export_root=self.export)
+        (self.node / "tags.txt").write_text("pink scarf", encoding="utf-8")
+        failure = self.root / "tools" / "fail"
+        failure.touch()
+        self.assertFalse(refresh_clothing_pool(self.root, export_root=self.export)["ok"])
+        failure.unlink()
+        self.assertTrue(refresh_clothing_pool(self.root, export_root=self.export)["ok"])
+        self.assertEqual(self._calls(), 3)
+        next(self.export.rglob("meta.yaml")).unlink()
+        self.assertTrue(refresh_clothing_pool(self.root, export_root=self.export)["ok"])
+        self.assertEqual(self._calls(), 4)
 
     def test_force_ignores_timestamps(self) -> None:
         refresh_clothing_pool(self.root, export_root=self.export)
@@ -95,11 +138,8 @@ class ClothingPoolTest(unittest.TestCase):
         self.assertEqual(self._calls(), 2)
 
     def test_exporter_failure_is_reported_not_raised(self) -> None:
-        os.environ["STUB_EXPORTER_FAIL"] = "1"
-        try:
-            report = refresh_clothing_pool(self.root, export_root=self.export)
-        finally:
-            os.environ.pop("STUB_EXPORTER_FAIL", None)
+        (self.root / "tools" / "fail").touch()
+        report = refresh_clothing_pool(self.root, export_root=self.export)
         self.assertFalse(report["ok"])
         self.assertEqual(report["returncode"], 3)
         self.assertIn("boom", report["error"])

@@ -219,6 +219,18 @@ def save_compare_experiment(exp_id: str, payload: dict[str, Any], request: Reque
         raise ApiError(code="invalid_experiment", message=str(exc), status_code=400) from exc
 
 
+@router.put("/compare/v2/experiments/{exp_id}/review")
+def set_compare_experiment_review(exp_id: str, payload: dict[str, Any], request: Request) -> dict[str, Any]:
+    reviewed = payload.get("reviewed")
+    if not isinstance(reviewed, bool):
+        raise ApiError(code="invalid_review", message="reviewed must be a boolean", status_code=400)
+    try:
+        _store(request).set_experiment_reviewed(exp_id, reviewed)
+    except KeyError as exc:
+        raise ApiError(code="experiment_not_found", message=f"Experiment not found: {exp_id}", status_code=404) from exc
+    return {"id": exp_id, "reviewed": reviewed}
+
+
 @router.delete("/compare/v2/experiments/{exp_id}")
 def delete_compare_experiment(exp_id: str, request: Request) -> dict[str, Any]:
     try:

@@ -571,6 +571,9 @@ export function ImportCasesModal({
                             ) : isArtistMismatch ? (
                               <span className="cv2-badge negative">非当前画风</span>
                             ) : null}
+                            {item.positionIssues?.map(reason => (
+                              <span className="cv2-badge pending" key={reason}>待确认 · {reason}</span>
+                            ))}
                             {item.status === "duplicate" ? (
                               <span className="cv2-badge muted">重复，将跳过</span>
                             ) : !willSkipArtist ? (

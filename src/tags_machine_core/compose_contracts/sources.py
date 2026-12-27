@@ -10,7 +10,9 @@ import hashlib
 import json
 import os
 import re
-from dataclasses import dataclass, field
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field, replace
+from functools import cached_property, lru_cache, partial
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +26,8 @@ from tags_machine_core.nodes.role_paths import primary_role_root
 
 ACTION_GROUP_PREFIXES = ("st_", "stn_")
 NODE_FILES = ("node.yaml", "meta.yaml", "tags.txt")
+_MEMBER_FILES = {*NODE_FILES, "classify.yaml", "action_profile.yaml", "run-prompt-prompt.md"}
+_SOURCE_READS = ThreadPoolExecutor(max_workers=6, thread_name_prefix="contract-source")
 CLASSIFY_SUMMARY_KEYS = ("phase", "cast", "pose", "environment", "clothing", "domain", "tone", "flags")
 _LEADING_NUMBER_RE = re.compile(r"^(\d+)[_\-\s]*")
 
@@ -69,6 +73,8 @@ class ActionMember:
     classify: dict[str, Any] = field(default_factory=dict)
     # 成员链接指向的目录名（new/<id> 的 <id>），机器上没有 new/ 时也能按它找到成员。
     link_name: str | None = None
+    # Kept separately from the group position so existing contract hashes do not change.
+    original_ref: str | None = None
 
     @property
     def title(self) -> str:
@@ -103,6 +109,7 @@ class ActionMember:
             "title": self.title,
             "ref": self.ref,
             "group_ref": self.group_ref,
+            "original_ref": self.original_ref,
             "path": str(self.path),
             "positive": self.positive,
             "negative": self.negative,
@@ -118,20 +125,63 @@ class ActionGroup:
     ref: str
     path: Path
     members: list[ActionMember]
+    groups: tuple[ActionGroup, ...] = ()
+
+    @classmethod
+    def combine(cls, groups: list[ActionGroup]) -> ActionGroup | None:
+        if len(groups) < 2:
+            return groups[0] if groups else None
+        members = []
+        for group in groups:
+            for member in group.members:
+                # The same linked action can occupy distinct positions in different groups.
+                ref = f"{group.ref}/{member.name}"
+                members.append(replace(member, index=len(members) + 1, ref=ref, group_ref=ref))
+        return cls(ref="", path=groups[0].path.parent, members=members, groups=tuple(groups))
 
     @property
     def name(self) -> str:
+        if self.groups:
+            return " → ".join(group.name for group in self.groups)
         return self.path.name
+
+    @cached_property
+    def _by_alias(self) -> dict[str, ActionMember]:
+        aliases = {}
+        for member in self.members:
+            for key in member.aliases():
+                aliases.setdefault(key, member)
+        return aliases
 
     def find_member(self, value: str | None) -> ActionMember | None:
         if not value:
             return None
         key = _normalize_ref(value)
-        found = next((member for member in self.members if key in member.aliases()), None)
+        if key.startswith(("new/", "legacy/")):
+            original = [m for m in self.members if m.original_ref == key]
+            if original:
+                return original[0] if len(original) == 1 else None
+            # A same-named node in the other library is a cross-group action.
+            if any(m.original_ref and m.link_name == key.split("/", 1)[1] for m in self.members):
+                return None
+        if self.groups:
+            if key.removeprefix("#").isdecimal():
+                index = int(key.removeprefix("#"))
+                return self.members[index - 1] if 1 <= index <= len(self.members) else None
+            if "/" in key:
+                exact = next((m for m in self.members if _normalize_ref(m.ref) == key), None)
+                if exact:
+                    return exact
+                if not key.startswith("new/"):
+                    return None
+                key = key.rsplit("/", 1)[-1]
+            matches = [m for m in self.members if key in (m.name, m.link_name)]
+            return matches[0] if len(matches) == 1 else None
+        found = self._by_alias.get(key)
         if found is None and "/" in key:
             # 别的机器写的 ref（如 new/<id>）在本机换算不出来时，按最后一段再找一次。
             tail = key.rsplit("/", 1)[-1]
-            found = next((member for member in self.members if tail in member.aliases()), None)
+            found = self._by_alias.get(tail)
         return found
 
     def content_hash(self) -> str:
@@ -148,6 +198,9 @@ class ActionGroup:
         }
         if include_members:
             data["members"] = [member.summary() for member in self.members]
+        if self.groups:
+            data["kind"] = "multiple"
+            data["groups"] = [group.summary(include_members=False) for group in self.groups]
         return data
 
 
@@ -181,7 +234,8 @@ class ContractSources:
     def __init__(self, design_root: str | Path, reader: NodeReader | None = None):
         self.design_root = Path(design_root)
         self.reader = reader or NodeReader()
-        self._linked_action_dirs: dict[str, str] | None = None
+        self._read_member = lru_cache(maxsize=512)(self._load_member)
+        self.role_root = lru_cache(maxsize=8)(self.role_root)
 
     # ---- 路径 ----
 
@@ -208,12 +262,13 @@ class ContractSources:
         """存进契约的 ref：能相对角色根目录就写相对路径，否则保留绝对路径。"""
         path = Path(path)
         root = self.role_root(role)
-        for base, candidate in ((root, path), (root.resolve(), path.resolve())):
+        try:
+            return path.relative_to(root).as_posix()
+        except ValueError:
             try:
-                return candidate.relative_to(base).as_posix()
+                return path.resolve().relative_to(root.resolve()).as_posix()
             except ValueError:
-                continue
-        return str(path)
+                return str(path)
 
     # ---- 动作组 ----
 
@@ -250,18 +305,45 @@ class ContractSources:
             raise FileNotFoundError(f"动作组不存在：{ref}")
         if not is_action_group_name(path.name):
             raise ValueError(f"动作组必须是 st_* 或 stn_* 目录：{ref}")
-        members = [
-            self._load_member(entry, index=index, group_dir=path)
-            for index, entry in enumerate(self._member_entries(path), start=1)
-        ]
+        entries = sorted(path.iterdir(), key=lambda item: _natural_key(item.name))
+        load = partial(self._member, group_dir=path)
+        rows = _SOURCE_READS.map(load, entries) if len(entries) > 4 else map(load, entries)
+        members = [replace(member, index=index) for index, member in
+                   enumerate((row for row in rows if row is not None), start=1)]
         return ActionGroup(ref=self.relative_ref("action", path), path=path, members=members)
 
     def load_action_node(self, ref: str) -> ActionMember:
         """读取单个动作节点（`inspired_by` 引用的参考动作）。"""
         path = self.resolve("action", ref)
-        if not path.is_dir() or not has_node_file(path):
+        member = self._member(path, group_dir=None)
+        if member is None:
             raise FileNotFoundError(f"动作节点不存在：{ref}")
-        return self._load_member(path, index=0, group_dir=None)
+        return member
+
+    def action_references(self, refs: list[str]) -> dict[str, ActionMember | None]:
+        def read(ref: str):
+            try:
+                return self.load_action_node(ref)
+            except (FileNotFoundError, ValueError):
+                return None
+
+        rows = _SOURCE_READS.map(read, refs) if len(refs) > 4 else map(read, refs)
+        return dict(zip(refs, rows))
+
+    def _member(self, entry: Path, group_dir: Path | None) -> ActionMember | None:
+        # 一次列目录取得节点正文、分类与角色配置的版本。目录 mtime 无法反映原地改词。
+        files = {}
+        try:
+            with os.scandir(entry) as entries:
+                for item in entries:
+                    if item.name.lower() in _MEMBER_FILES:
+                        stat = item.stat()
+                        files[item.name.lower()] = (stat.st_mtime_ns, stat.st_size)
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        if not any(name in files for name in NODE_FILES):
+            return None
+        return self._read_member(entry, group_dir, link_target(entry), tuple(sorted(files.items())))
 
     def _member_entries(self, group_dir: Path) -> list[Path]:
         try:
@@ -270,21 +352,26 @@ class ContractSources:
             return []
         return sorted(entries, key=lambda item: _natural_key(item.name))
 
+    @cached_property
     def _action_link_dirs(self) -> dict[str, str]:
         """动作根目录下本身是链接的普通目录（如 Windows 上 `new` → G:/GoogleDrive/action）：目标路径 → 目录名。"""
-        if self._linked_action_dirs is None:
-            self._linked_action_dirs = {}
-            try:
-                entries = list(self.action_root.iterdir())
-            except OSError:
-                entries = []
-            for entry in entries:
-                if is_action_group_name(entry.name) or is_legacy_source(entry):
-                    continue
-                target = link_target(entry)
-                if target is not None:
-                    self._linked_action_dirs.setdefault(_path_key(target), entry.name)
-        return self._linked_action_dirs
+        dirs = {}
+        try:
+            entries = list(self.action_root.iterdir())
+        except OSError:
+            entries = []
+        for entry in entries:
+            if is_action_group_name(entry.name) or is_legacy_source(entry):
+                continue
+            target = link_target(entry)
+            if target is not None:
+                dirs.setdefault(_path_key(target), entry.name)
+        return dirs
+
+    @cached_property
+    def _legacy_target(self) -> Path:
+        mount = self.action_root / "legacy"
+        return link_target(mount) or mount
 
     def canonical_action_ref(self, path: Path) -> str:
         """动作节点的 ref，与机器上用相对符号链接还是绝对链接 / junction 无关。
@@ -293,22 +380,23 @@ class ContractSources:
         Windows：成员和 new 都是指向同一个外部目录（如 G:/GoogleDrive/action）的 junction，
         按 new 指向的目录换算回 new/<id>。
         """
-        ref = self.relative_ref("action", path)
-        if not Path(ref).is_absolute():
-            return ref
-        name = self._action_link_dirs().get(_path_key(path.parent))
-        return f"{name}/{path.name}" if name else ref
+        if path.is_relative_to(self.action_root):
+            return path.relative_to(self.action_root).as_posix()
+        name = self._action_link_dirs.get(_path_key(path.parent))
+        return f"{name}/{path.name}" if name else self.relative_ref("action", path)
 
-    def _load_member(self, entry: Path, *, index: int, group_dir: Path | None) -> ActionMember:
-        target = link_target(entry)
+    def _load_member(self, entry: Path, group_dir: Path | None, target: Path | None, _signature: tuple) -> ActionMember:
         canonical = target or entry
         ref = self.canonical_action_ref(canonical)
+        original_ref = ref if ref.startswith(("new/", "legacy/")) else None
+        if target is not None and target.parent == self._legacy_target:
+            original_ref = f"legacy/{target.name}"
         if Path(ref).is_absolute() and group_dir is not None:
             ref = f"{group_dir.name}/{entry.name}"
         node = self.reader.read(entry)
         positive, negative, source_file = action_prompt(node, entry)
         return ActionMember(
-            index=index,
+            index=0,
             name=canonical.name if group_dir is None else entry.name,
             ref=ref,
             group_ref=f"{group_dir.name}/{entry.name}" if group_dir is not None else None,
@@ -319,6 +407,7 @@ class ContractSources:
             source_file=source_file,
             classify=_classify_summary(entry),
             link_name=target.name if target is not None else None,
+            original_ref=original_ref,
         )
 
     # ---- 角色 / 服装 / 背景 ----

@@ -69,6 +69,14 @@ describe("Compare v2 diffEngine", () => {
     expect(formatActualDiffBadges(adjusted.actualDiff).map(b => b.text)).toContain("SkipCFG: 88.8778→-");
   });
 
+  it("applies seed offsets without truncating large source seeds", () => {
+    const res = resolveCellEffective(makeCase("c", "sky", { seed: 6193685524 }), {
+      id: "v", name: "Seed +2", role: "variant", order: 1, visible: true,
+      paramOverrides: { seedOffset: 2 },
+    });
+    expect(res.effectiveParams.seed).toBe(6193685526);
+  });
+
   it("uses the saved Vibe precision for both the diff label and the group key", () => {
     const res = resolveCellEffective(makeCase("c", "sky"), {
       id: "v", name: "Vibe", role: "variant", order: 1, visible: true,

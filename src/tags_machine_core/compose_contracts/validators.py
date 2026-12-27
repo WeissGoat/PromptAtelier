@@ -63,6 +63,7 @@ class ValidationContext:
     character_tags: dict[str, set[str]] = field(default_factory=dict)
     # 角色 id → 身份词（角色名、发色、瞳色等），用来发现特写里把人删没了的帧。
     identity_tags: dict[str, set[str]] = field(default_factory=dict)
+    token_usage: dict[int, dict | None] = field(default_factory=dict)
 
     def member_for(self, frame: ParsedFrame) -> ActionMember | None:
         if frame.is_custom or not frame.source:
@@ -285,6 +286,7 @@ class TokenLength(_Base):
     def validate_frame(self, frame, profile, ctx):
         limit = profile.length.max_tokens
         usage = frame_token_usage(frame, profile)
+        ctx.token_usage[id(frame)] = usage
         if not limit or not usage or not usage["over"]:
             return []
         exact = usage["exact"]
@@ -412,7 +414,13 @@ def _format_counts(counts: Counter[str]) -> str:
 
 
 def character_tag_keys(characters: dict[str, dict]) -> dict[str, set[str]]:
-    """角色 id → 角色节点各分区的词（归一化），不含作品名等多个角色共用的分区。"""
+    """角色 id → 角色节点各分区的词（归一化），不含作品名/角色定位等多个角色共用的词。"""
+    shared_keys: set[str] = set()
+    for summary in characters.values():
+        for section, tags in (summary.get("sections") or {}).items():
+            if section in SHARED_CHARACTER_SECTIONS:
+                shared_keys.update(tag_keys(", ".join(tags)))
+
     result: dict[str, set[str]] = {}
     for cid, summary in characters.items():
         keys: set[str] = set()
@@ -420,7 +428,7 @@ def character_tag_keys(characters: dict[str, dict]) -> dict[str, set[str]]:
             if section in SHARED_CHARACTER_SECTIONS:
                 continue
             keys.update(tag_keys(", ".join(tags)))
-        result[cid] = keys
+        result[cid] = keys - shared_keys
     return result
 
 
@@ -486,7 +494,8 @@ class FrameNovelty(_Base):
         if len(frames) < 2:
             return []
         identity = set().union(*ctx.identity_tags.values()) if ctx.identity_tags else set()
-        keyed = [set(tag_keys(frame_positive_text(frame), profile.separator)) for frame in frames]
+        ordered = [tag_keys(frame_positive_text(frame), profile.separator) for frame in frames]
+        keyed = [set(keys) for keys in ordered]
         counts = Counter(key for keys in keyed for key in keys)
         common = {key for key, count in counts.items() if len(frames) >= 4 and count >= NOVELTY_COMMON_SHARE * len(frames)}
         ignored = common | identity
@@ -496,7 +505,7 @@ class FrameNovelty(_Base):
             before, frame = frames[index - 1], frames[index]
             if before.size != frame.size or set(before.characters) != set(frame.characters):
                 continue  # 换了画幅或出场人物，本身就是变化
-            if tag_keys(frame_positive_text(before), profile.separator) == tag_keys(frame_positive_text(frame), profile.separator):
+            if ordered[index - 1] == ordered[index]:
                 issues.append(self.issue("warn", f"和上一帧 {before.id} 的提示词完全相同", frame,
                                          fix_hint="合并成一帧，或改变机位、景别、姿势、表情、互动、服装或道具状态中的至少一项"))
                 continue
@@ -566,11 +575,11 @@ class CharacterBlocks(_Base):
             for tag in tokenize_prompt(block.text, profile.separator):
                 if tag.key in own or tag.key in reported:
                     continue
-                owner = next((cid for cid in sorted(tags) if cid != block.character and tag.key in tags[cid]), None)
-                if owner:
+                owners = [cid for cid in sorted(tags) if cid != block.character and tag.key in tags[cid]]
+                if len(owners) == 1:
                     reported.add(tag.key)
                     issues.append(self.issue(
-                        "warn", f"「{tag.raw}」是 {owner} 的角色词，写在了 {block.character} 的块里", frame,
+                        "warn", f"「{tag.raw}」是 {owners[0]} 的角色词，写在了 {block.character} 的块里", frame,
                         block=block.key, tag=tag.raw,
                     ))
         reported = set()
@@ -606,7 +615,7 @@ class SourceExists(_Base):
                     "error",
                     message,
                     frame,
-                    fix_hint="写主动作组成员 ref / #序号、跨组动作节点 ref（如 new/... 或 st_*/...），纯自定义帧写 source: custom",
+                    fix_hint="写主动作组成员 ref / #序号、跨组原始动作 ref（new/... 或 legacy/...），纯自定义帧写 source: custom",
                 ))
         for ref in frame.inspired_by:
             if ctx.references.get(ref) is None:

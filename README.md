@@ -294,6 +294,10 @@ uv run --frozen python -m tools.legacy_migration sync-action-meta `
 
 动作节点只要存在 `tags.txt`，正负面提示词就实时读取该文件，忽略 YAML 中的旧提示词；删除文本中的负面词也会立即清空动作负面词。负面支持 `uc`、`origin_uc`、`after_uc`、`negative_prompt`、`after_negative_prompt`，其他旧扩展指令不执行。没有 `tags.txt` 才回退到 YAML。`tags.compiled.txt` 不再隐式覆盖 `tags.txt`。Web 动作编辑、批量生图、契约素材与知识库重建采用同一来源规则；既有契约成品提示词和已生成的知识库仍需显式更新。
 
+[动作知识库使用说明](docs/knowledge_base_readme.md)介绍双源索引与契约检索。用 `uv run tm-core kb import` 收录 `new/`、`legacy/` 中有 `classify.yaml` 的原始动作。用 `kb categories` 和 `kb collections` 找视图，`kb search --collection <组> --category <分类目录>` 查交集。默认按 `--fold-threshold 0.80` 折叠相似动作，变体仅附原始 ref、相似度和正向词差异。`--full` 展开当页。两种模式均返回完整正向词与分类，省略负向词。逐位置核对用 `kb related <ref> --neighbors 2 --full`。
+
+普通搜索先折叠，再优先展示每组前 2 个代表项。动作列表默认每页 `--max-chars 8000`，按 `next_offset` 翻页。多轮选材可在不同查询中复用 `--session <任务名>`，已返回的动作和变体会自动跳过。可重复传 `--exclude-ref <ref>`。详见[分页与会话](docs/knowledge_base_readme.md#同一条件翻页)。
+
 `audit-legacy-tags` 用于迁移前预检，可以扫描单个 `tags.txt`、单个旧节点目录或一个旧节点根目录；它只读源目录，不会生成 `meta.yaml` / `node.yaml`。报告里的 `summary` 会统计 `ok`、`needs_review`、`errors` 和 issue code 数量；`items` 会列出每个旧节点的迁移风险，例如 character 的 `unclassified`、action 的默认 `character_scope`、疑似混入角色外观词、旧扩展字段是否只归档不执行。
 
 `plan-legacy-tags-migration` 在预检基础上生成批量迁移计划，只写计划文件，不写节点 YAML。计划会把旧 `tags.txt` 映射到 `--output-root\nodes\{styles|characters|actions|backgrounds}\...\{node.yaml|meta.yaml}`，并标出 `ready`、`needs_review`、`target_exists`、`blocked`、`error` 状态；遇到目标文件已存在或目标路径冲突时不会覆盖，需要人工处理。

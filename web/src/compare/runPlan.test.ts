@@ -10,6 +10,20 @@ const matrix = [
 ] satisfies CompareCombination[];
 
 describe("buildCompareRunPlan", () => {
+  it("increments without truncating at 32 bits or rounding uint64 values", () => {
+    for (const [seed, expected] of [
+      ["4294967295", [4294967295, 4294967297]],
+      ["6193685524", [6193685524, 6193685526]],
+      ["18446744073709551612", ["18446744073709551612", "18446744073709551614"]],
+    ] as const) {
+      const plan = buildCompareRunPlan(matrix, { n: 2, nt: 2, seed, randomSeed: vi.fn() });
+      expect(plan.groups.map(group => group.seed)).toEqual(expected);
+    }
+    expect(() => buildCompareRunPlan(matrix, {
+      n: 1, nt: 2, seed: "18446744073709551615", randomSeed: vi.fn(),
+    })).toThrow("调整起始种子");
+  });
+
   it("expands complete matrix groups in group-first order with explicit seeds", () => {
     const plan = buildCompareRunPlan(matrix, { n: 3, seed: "42", randomSeed: vi.fn() });
 

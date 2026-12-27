@@ -16,7 +16,10 @@ export type ContractIssue = {
 
 export type NodeRefEntry = { ref: string; content_hash?: string | null };
 
+export type ContractOrigin = { contract_id: string; file_hash: string; history_id?: string; title?: string };
+
 export type ContractRequest = {
+  derived_from?: ContractOrigin;
   schema: string;
   id: string;
   title: string;
@@ -26,6 +29,7 @@ export type ContractRequest = {
   nodes: {
     characters: Record<string, NodeRefEntry>;
     action_group: NodeRefEntry | null;
+    action_groups?: NodeRefEntry[];
     clothing: NodeRefEntry | null;
     background: NodeRefEntry | null;
   };
@@ -37,8 +41,10 @@ export type ContractRequest = {
 export type CharacterPrompt = { id: string; positive: string; negative: string };
 
 export type ContractFrame = {
+  locked?: boolean;
   id: string;
   title: string;
+  stage?: string | null;
   source: string | null;
   source_kind?: "group" | "external" | "custom" | "missing";
   is_custom: boolean;
@@ -51,7 +57,7 @@ export type ContractFrame = {
   prompts: Record<string, string>;
   /** 提交生图用的文本：按格式 profile 处理过换行。 */
   submit: Record<string, string>;
-  /** 提交生图用的分角色提示词（```positive cN），按 c1、c2… 排列；没有角色块时为空。 */
+  /** 已按帧头、顶层节点、剩余正向块顺序排列的提交列表。没有角色正向块时为空。 */
   character_prompts?: CharacterPrompt[];
   member_ref: string | null;
   member_index: number | null;
@@ -82,7 +88,8 @@ export type ActionGroupDetail = {
   ref: string;
   name: string;
   path: string;
-  kind: "st" | "stn";
+  kind: "st" | "stn" | "multiple";
+  groups?: Pick<ActionGroupSummary, "ref" | "name" | "path" | "member_count">[];
   member_count: number;
   content_hash: string;
   members: ActionMember[];
@@ -146,6 +153,7 @@ export type ContractSummary = {
   nodes: {
     characters?: Record<string, string>;
     action_group?: string | null;
+    action_groups?: string[];
     clothing?: string | null;
     background?: string | null;
   };
@@ -175,6 +183,11 @@ export type ContractDetail = {
 };
 
 export type ContractResultImage = {
+  record_id?: string;
+  source_contract_id?: string;
+  source_picked?: boolean;
+  reused?: boolean;
+  otherRecords?: ContractResultImage[];
   path: string;
   run: string;
   frame_id: string;
@@ -190,4 +203,15 @@ export type ContractResults = {
   id: string;
   frames: Record<string, ContractResultImage[]>;
   picks: Record<string, string[]>;
+  linked?: {
+    source: ContractOrigin;
+    source_available?: boolean;
+    captured_at?: number;
+    frames: Record<string, ContractResultImage[]>;
+    attempts: Array<{ frame_id: string; source_contract_id: string; run: string; artist?: string;
+      at: number; status: "failed" | "cancelled"; error?: string }>;
+    counts: { frames: number; images: number; records: number };
+    missing: number;
+    error?: string;
+  };
 };

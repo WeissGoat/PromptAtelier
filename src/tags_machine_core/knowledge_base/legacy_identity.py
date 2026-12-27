@@ -24,6 +24,7 @@ def _registered(root: Path, versions: tuple) -> dict[str, tuple[str, str]]:
         if owner != "legacy" or source in ("", ".", "..", "_views") or ":" in source:
             raise ValueError("Invalid legacy source")
         ids[source] = item["source_id"]
+        result["legacy/" + source] = source, item["source_id"]
         result[item["dest"]] = source, item["source_id"]
     for group in groups["groups"]:
         for entry in group["members"]:
@@ -35,7 +36,7 @@ def _registered(root: Path, versions: tuple) -> dict[str, tuple[str, str]]:
 
 def matches_legacy_id(node_dir: Path, value: str) -> bool:
     """Preserve mismatch warnings for real folders, changed IDs and misdirected links."""
-    if not node_dir.parent.name.startswith(("st_", "story", "pn_legacy_")):
+    if node_dir.parent.name != "legacy" and not node_dir.parent.name.startswith(("st_", "story", "pn_legacy_")):
         return False
     root = node_dir.parent.parent
     try:

@@ -68,6 +68,12 @@ export async function saveCompareExperiment(
   return apiPut<CompareExperiment>(`/compare/v2/experiments/${encodeURIComponent(expId)}`, experiment);
 }
 
+export function setCompareExperimentReviewed(expId: string, reviewed: boolean) {
+  return apiPut<{ id: string; reviewed: boolean }>(
+    `/compare/v2/experiments/${encodeURIComponent(expId)}/review`, { reviewed },
+  );
+}
+
 export async function deleteCompareExperiment(expId: string): Promise<void> {
   await apiDelete(`/compare/v2/experiments/${encodeURIComponent(expId)}`);
 }

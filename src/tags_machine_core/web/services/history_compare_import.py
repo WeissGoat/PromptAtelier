@@ -157,6 +157,16 @@ class HistoryCompareImport:
         self.failed_previews = {}
         self.lock = Lock()
 
+    @staticmethod
+    def _active_group(index, key, group):
+        # A retired pair may share a run or a recipe with a future import.
+        retired = index.get("retiredHistoryCases", {}).get(key, {})
+        if not retired:
+            return group
+        pairs = [p for p in group["pairs"]
+                 if retired.get(case_id(p), {}).get("stamps") != sorted(p["stamps"])]
+        return {**group, "pairs": pairs}
+
     def listing(self):
         self.catalog.refresh()
         index = self.store.get_index()
@@ -166,6 +176,9 @@ class HistoryCompareImport:
             groups = self.catalog.groups
             state = dict(scanning=self.catalog.running, ready=self.catalog.ready, error=self.catalog.error)
         for key, group in groups.items():
+            group = self._active_group(index, key, group)
+            if not group["pairs"]:
+                continue
             old = existing.get("hc_" + key, {})
             counts = Counter(p["run"] for p in group["pairs"])
             previous = old.get("historyRuns", {})
@@ -178,7 +191,8 @@ class HistoryCompareImport:
                               rows=sum(counts.values()), runs=len(counts), blocked=blocked,
                               newRows=sum(max(0, n - previous.get(r, 0)) for r, n in counts.items()),
                               experimentId=old.get("id"), artistId=old.get("artistId")))
-        return {**state, "pendingRuns": len(pending), "groups": sorted(items, key=lambda i: (-bool(i["newRows"]), i["artist"], i["name"]))}
+        return {**state, "retirementsApplied": True, "pendingRuns": len(pending),
+                "groups": sorted(items, key=lambda i: (-bool(i["newRows"]), i["artist"], i["name"]))}
 
     def _existing(self, key):
         path = self.store._experiment_path("hc_" + key)
@@ -249,6 +263,9 @@ class HistoryCompareImport:
     def preview(self, key):
         group = self.catalog.group(key)
         with self.store._lock:
+            group = self._active_group(self.store._load_index_unlocked(), key, group)
+            if not group["pairs"]:
+                raise ValueError("这组历史对比已废弃，请刷新列表")
             existing = self._existing(key)
         if existing:
             choices = [existing["historyDirection"]]
@@ -292,13 +309,14 @@ class HistoryCompareImport:
         if not plan:
             raise ValueError("预览已过期，请重新校验")
         group = self.catalog.group(plan.key)
-        if self._members(group) != plan.members:
-            raise ValueError("分组已有更新，请重新预览")
-        for p in group["pairs"]:
-            if [file_stamp(p[k]) for k in ("left", "right")] != p["stamps"]:
-                raise ValueError("来源图片已改变，请重新预览")
         store = self.store
         with store._lock:
+            group = self._active_group(store._load_index_unlocked(), plan.key, group)
+            if self._members(group) != plan.members:
+                raise ValueError("分组已有更新，请重新预览")
+            for p in group["pairs"]:
+                if [file_stamp(p[k]) for k in ("left", "right")] != p["stamps"]:
+                    raise ValueError("来源图片已改变，请重新预览")
             exp = self._existing(plan.key)
             if exp.get("updatedAt", "") != plan.revision:
                 if exp.get("historyToken") == token:

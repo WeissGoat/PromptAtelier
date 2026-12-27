@@ -11,8 +11,10 @@ import {
   DEFAULT_GENERATE_SETTINGS,
   type GenerateSettings,
 } from "../contracts/ContractGeneratePanel";
-import { ContractRequestPanel, draftFromContract, EMPTY_DRAFT, type ContractDraft } from "../contracts/ContractRequestPanel";
+import { ContractRequestPanel, EMPTY_DRAFT, readContractDraft } from "../contracts/ContractRequestPanel";
 import { ContractStoryboard, DEFAULT_BOARD_FILTERS, type BoardFilters } from "../contracts/ContractStoryboard";
+import { DeriveButton, DeriveContractDialog, displayResults, OriginSummary } from "../contracts/ContractHistory";
+import { ContractOpening } from "../contracts/ContractOpening";
 import { FrameNavigator } from "../contracts/FrameNavigator";
 import { frameHash, frameTarget } from "../contracts/storyboardLink";
 import { ContractSaveButton } from "../contracts/ContractSaveButton";
@@ -71,11 +73,13 @@ export function AgentStudio() {
   const [focusMode, setFocusMode] = useState(target?.view === "board");
   const [formats, setFormats] = useState<FormatSummary[]>([]);
   const [contracts, setContracts] = useState<ContractSummary[]>([]);
-  const [draft, setDraft] = useState<ContractDraft>(() => readStored(STORAGE_KEYS.draft, EMPTY_DRAFT));
+  const [draft, setDraft] = useState(readContractDraft);
   const [activeId, setActiveId] = useState<string | null>(() => target?.contract ?? readActive());
-  const [requestSourceId, setRequestSourceId] = useState<string | null>(null);
   const [detail, setDetail] = useState<ContractDetail | null>(null);
-  const [results, setResults] = useState<ContractResults | null>(null);
+  const [failedId, setFailedId] = useState<string | null>(null);
+  const [rawResults, setResults] = useState<ContractResults | null>(null);
+  const results = useMemo(() => displayResults(rawResults), [rawResults]);
+  const [deriveSource, setDeriveSource] = useState<ContractDetail | null>(null);
   const [resultsFailed, setResultsFailed] = useState(false);
   const resultMessage = results?.id === detail?.id && results ? undefined
     : resultsFailed ? "图片结果读取失败，稍后自动重试" : "正在读取图片结果…";
@@ -102,6 +106,7 @@ export function AgentStudio() {
   const [boardFilters, setBoardFilters] = useState<BoardFilters>({ ...DEFAULT_BOARD_FILTERS, ...(target?.view === "board" ? {} : initialView.boardFilters) });
   const [contractFocus, setContractFocus] = useState<string | null>(target?.view === "contract" ? target.frame : null);
   const [boardFocus, setBoardFocus] = useState<string | null>(target?.view === "board" ? target.frame : null);
+  const [expandHistory, setExpandHistory] = useState(false);
   const [tileSize, setTileSize] = useState<TileSize>(loadTileSize);
   const [provider, setProvider] = useState<TranslateProvider>(translationStore.provider);
   const [selected, setSelected] = useState<Set<string>>(new Set());
@@ -113,6 +118,8 @@ export function AgentStudio() {
   } | null>(null);
   const sinceRef = useRef(0);
   const resultsRequest = useRef(0);
+  const detailRequest = useRef(0);
+  const loadingResults = useRef<string | null>(null);
   const statusRef = useRef<Map<string, string>>(new Map());
   const restoredRef = useRef<string | null>(null);
   const detailRef = useRef<ContractDetail | null>(null);
@@ -132,38 +139,49 @@ export function AgentStudio() {
   }, [rememberStatuses]);
 
   const loadDetail = useCallback(async (id: string) => {
+    const request = ++detailRequest.current;
+    setFailedId(null);
     try {
       const data = await contractsApi.get(id);
-      if (activeIdRef.current !== id) return null;
+      if (activeIdRef.current !== id || detailRequest.current !== request) return null;
       setDetail(data);
       setFileChanged(false);
       setError("");
       return data;
     } catch (err) {
-      if (activeIdRef.current !== id) return null;
+      if (activeIdRef.current !== id || detailRequest.current !== request) return null;
       setError(errorMessage(err));
+      setFailedId(id);
       setDetail(null);
-      setRequestSourceId((current) => current === id ? null : current);
       return null;
     }
   }, []);
 
   const loadResults = useCallback(async (id: string) => {
     const request = ++resultsRequest.current;
+    loadingResults.current = id;
     try {
       const data = await contractsApi.results(id);
       if (activeIdRef.current === id && resultsRequest.current === request) {
-        setResults(data);
+        // 没有出图或选图变化时，避免轮询触发整份契约的重新渲染。
+        setResults(current => current?.id === id && JSON.stringify(current) === JSON.stringify(data) ? current : data);
         setResultsFailed(false);
       }
     } catch {
       if (activeIdRef.current === id && resultsRequest.current === request) setResultsFailed(true);
+    } finally {
+      if (resultsRequest.current === request) loadingResults.current = null;
     }
   }, []);
 
   useEffect(() => {
-    contractsApi.formats().then(setFormats).catch((err) => setError(errorMessage(err)));
-    loadList().catch((err) => setError(errorMessage(err)));
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (cancelled) return;
+      contractsApi.formats().then(setFormats).catch((err) => setError(errorMessage(err)));
+      loadList().catch((err) => setError(errorMessage(err)));
+    });
+    return () => { cancelled = true; };
   }, [loadList]);
 
   useEffect(() => {
@@ -175,25 +193,23 @@ export function AgentStudio() {
     setSelected(new Set());
     setResults(null);
     setResultsFailed(false);
-    setDetail(null);
-    if (activeId) {
-      restoredRef.current = null;
+    setDetail(current => current?.id === activeId ? current : null);
+    setFailedId(null);
+    if (!activeId) return;
+    restoredRef.current = null;
+    // StrictMode 会先挂载再清理。等本次挂载确定有效，再发出较重的详情和图片请求。
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (cancelled) return;
       void loadDetail(activeId).then((data) => {
-        if (!data?.frames) return;
+        if (cancelled || !data?.frames) return;
         setSelected(restoreSelection(activeId, data.frames.map((frame) => frame.id)));
         restoredRef.current = activeId;
       });
       void loadResults(activeId);
-    } else {
-      setDetail(null);
-    }
+    });
+    return () => { cancelled = true; };
   }, [activeId, loadDetail, loadResults]);
-
-  useEffect(() => {
-    if (!requestSourceId || detail?.id !== requestSourceId) return;
-    setRequestSourceId(null);
-    if (!detail.parse_error) setDraft(draftFromContract(detail));
-  }, [detail, requestSourceId]);
 
   useEffect(() => {
     function followLink() {
@@ -219,17 +235,33 @@ export function AgentStudio() {
   useLayoutEffect(() => {
     if (board || !contractFocus || detail?.id !== activeId) return;
     const card = document.getElementById(`frame-${contractFocus}`);
-    if (card) {
-      card.scrollIntoView?.({ block: "start" });
-      if (!window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
-        card.animate?.([{ boxShadow: "inset 3px 0 var(--accent)" }, { boxShadow: "inset 3px 0 transparent" }], 1200);
+    if (!card) return;
+    const align = () => {
+      const margin = parseFloat(getComputedStyle(card).scrollMarginTop) || 0;
+      if (Math.abs(card.getBoundingClientRect().top - margin) > 1) {
+        card.scrollIntoView?.({ block: "start", behavior: "instant" });
       }
-      setContractFocus(null);
+    };
+    align();
+    if (!window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
+      card.animate?.([{ boxShadow: "inset 3px 0 var(--accent)" }, { boxShadow: "inset 3px 0 transparent" }], 1200);
     }
+    // 上方帧的标记、差异和缩略图分批就绪，等布局稳定时保持定位。用户一操作就交还滚动控制。
+    if (typeof ResizeObserver === "undefined") { setContractFocus(null); return; }
+    const observer = new ResizeObserver(align);
+    observer.observe(card.parentElement!);
+    const events = ["wheel", "pointerdown", "touchstart", "keydown"];
+    const release = () => { observer.disconnect(); setContractFocus(null); };
+    for (const name of events) window.addEventListener(name, release, { passive: true, capture: true });
+    return () => {
+      observer.disconnect();
+      for (const name of events) window.removeEventListener(name, release, true);
+    };
   }, [activeId, board, contractFocus, detail]);
 
-  function openBoard(frame = "") {
+  function openBoard(frame = "", history = false) {
     if (!detail) return;
+    setExpandHistory(history);
     window.location.hash = frameHash(detail.id, "board", frame);
     setBoard(true);
     setBoardFocus(frame || null);
@@ -245,7 +277,6 @@ export function AgentStudio() {
 
   function openContract(id: string) {
     if (frameTarget()) window.history.pushState(null, "", frameHash(id, "contract"));
-    setRequestSourceId(id);
     setActiveId(id);
   }
 
@@ -290,7 +321,7 @@ export function AgentStudio() {
     if (!activeId) return;
     const refresh = () => void loadResults(activeId);
     const timer = window.setInterval(() => {
-      if (!document.hidden) refresh();
+      if (!document.hidden && loadingResults.current !== activeId) refresh();
     }, RESULTS_POLL_MS);
     window.addEventListener(BACKGROUND_RUNS_CHANGED, refresh);
     return () => {
@@ -305,7 +336,9 @@ export function AgentStudio() {
     setError("");
     try {
       const created = await contractsApi.create({
-        action_group: draft.actionGroup?.ref ?? null,
+        ...(draft.actionGroups.length > 1
+          ? { action_groups: draft.actionGroups.map(group => group.ref) }
+          : { action_group: draft.actionGroups[0]?.ref ?? null }),
         characters: draft.characters.map((item) => item.ref),
         clothing: draft.clothing?.ref ?? null,
         background: draft.background?.ref ?? null,
@@ -313,6 +346,8 @@ export function AgentStudio() {
         target_format: draft.targetFormat,
         options: { keep_order: draft.keepOrder, allow_new_frames: draft.allowNewFrames, max_new_frames: draft.maxNewFrames },
       });
+      // Keep any edits made while the request was in flight.
+      setDraft(current => current === draft ? EMPTY_DRAFT : current);
       await loadList();
       if (frameTarget()) window.history.pushState(null, "", frameHash(created.id, "contract"));
       setActiveId(created.id);
@@ -376,6 +411,7 @@ export function AgentStudio() {
     try {
       const data = await contractsApi.importFrames(importBase.id, importText, importBase.hash);
       setDetail(data);
+      void loadResults(importBase.id);
       setSelected(new Set(data.frames.map((frame) => frame.id)));
       setImportBase(null);
       setImportText("");
@@ -410,11 +446,11 @@ export function AgentStudio() {
     }
   }
 
-  async function saveFrame(frameId: string, prompts: Record<string, string>, hash: string): Promise<boolean> {
+  async function saveFrame(frameId: string, prompts: Record<string, string>, hash: string, ...options: [newShot?: boolean, stage?: string]): Promise<boolean> {
     if (!detail) return false;
     setSaving(true);
     try {
-      const updated = await contractsApi.saveFrame(detail.id, frameId, prompts, hash);
+      const updated = await contractsApi.saveFrame(detail.id, frameId, prompts, hash, ...options);
       if (activeIdRef.current !== detail.id) return false;
       setDetail(updated);
       setFileChanged(false);
@@ -440,23 +476,26 @@ export function AgentStudio() {
   }
 
   function openFrameImages(frame: ContractFrame, images: ContractResultImage[], index: number) {
+    const order = detail ? detail.frames.findIndex((item) => item.id === frame.id) + 1 : 0;
+    const framePrefix = order > 0 ? `#${order} ${frame.id}` : frame.id;
     setOpenImages({
       contractId: detail?.id,
       results: images,
-      frameHistory: results?.id === detail?.id ? results?.frames[frame.id] ?? images : images,
+      frameHistory: (results?.id === detail?.id ? results?.frames[frame.id] ?? images : images)
+        .flatMap(image => [image, ...(image.otherRecords ?? [])]),
       items: images.map((image) => ({
         path: image.path,
-        label: `${frame.id} · ${image.artist ?? ""}${image.seed !== undefined && image.seed !== null ? ` · seed ${image.seed}` : ""}`,
+        label: `${framePrefix} · ${image.artist ?? ""}${image.seed !== undefined && image.seed !== null ? ` · seed ${image.seed}` : ""}${image.source_contract_id ? " · 来自 " + image.source_contract_id : ""}`,
         badge: image.current ? (image.picked ? "已采用" : undefined) : "提示词已改",
       })),
       index,
     });
   }
 
-  const handleBoardFocus = useCallback(() => setBoardFocus(null), []);
+  const handleBoardFocus = useCallback(() => { setBoardFocus(null); setExpandHistory(false); }, []);
 
   function locateFrame(frameId: string) {
-    document.getElementById(`frame-${frameId}`)?.scrollIntoView({ behavior: "smooth", block: "start" });
+    setContractFocus(frameId);
   }
 
   const issuesByFrame = useMemo(() => {
@@ -480,9 +519,12 @@ export function AgentStudio() {
     <main ref={studioRef} className={showBoard ? `studio-grid agent-studio is-board${focusMode ? " is-focused" : ""}` : "studio-grid agent-studio"}>
       {showBoard && detail ? (
         <ContractStoryboard
+          key={detail.id}
           detail={detail}
+          onDerive={() => setDeriveSource(detail)}
           filters={boardFilters}
           focusFrame={boardFocus}
+          expandHistory={expandHistory}
           focusMode={focusMode}
           onToggleFocus={() => setFocusMode(!focusMode)}
           onBack={showContractFrame}
@@ -493,13 +535,14 @@ export function AgentStudio() {
           onTileSizeChange={setTileSize}
           onTogglePick={(image) => void togglePick(image)}
           resultMessage={resultMessage}
-          results={results?.id === detail.id ? results : null}
+          results={rawResults?.id === detail.id ? rawResults : null}
           tileSize={tileSize}
         />
       ) : (
       <>
       <ContractRequestPanel
         activeId={activeId}
+        source={detail && detail.id === activeId && !detail.parse_error ? detail : null}
         contracts={contracts}
         creating={creating}
         draft={draft}
@@ -535,7 +578,12 @@ export function AgentStudio() {
           </div>
         ) : null}
 
-        {!detail ? (
+        {activeId && activeId !== detail?.id ? (
+          failedId === activeId
+            ? <button type="button" onClick={() => void loadDetail(activeId)}>重新读取契约</button>
+            : <ContractOpening key={activeId} id={activeId} summary={contracts.find(item => item.id === activeId)}
+                frame={board ? boardFocus : contractFocus} />
+        ) : !detail ? (
           <div className="ct-empty">
             <FileText size={28} />
             <p>在左侧选角色（动作组可选，留空为自由 / 跨组编排）、写定制要求后「新建并生成要求」，把要求 prompt 复制给外部 agent；或打开一份历史契约。</p>
@@ -550,7 +598,7 @@ export function AgentStudio() {
           <>
             <header className="ct-head">
               <div className="ct-head-title">
-                <h2>{detail.request.title || detail.request.nodes.action_group?.ref || detail.id}</h2>
+                <h2>{detail.request.title || detail.request.nodes.action_groups?.map(group => group.ref).join(" → ") || detail.request.nodes.action_group?.ref || detail.id}</h2>
                 <div className="ct-row">
                   <span className={`ct-pill ct-status-${detail.request.status}`}>{detail.request.status === "done" ? "已完成" : "等待 Agent"}</span>
                   <span className="chip">{detail.profile.label || detail.profile.id}</span>
@@ -581,9 +629,11 @@ export function AgentStudio() {
                   </span>
                 </div>
                 <small className="mono ct-wrap" title={detail.file.path}>{detail.id}</small>
+                <OriginSummary detail={detail} results={results?.id === detail.id ? results : null} />
               </div>
               <div className="ct-row ct-head-actions">
                 <button className="btn-sm" onClick={() => openBoard()} title="每帧一行，看整组的全部出图结果" type="button"><LayoutGrid size={13} /> 结果故事板</button>
+                <DeriveButton detail={detail} onOpen={() => setDeriveSource(detail)} />
                 <button className="btn-sm" onClick={() => void showPrompt(detail.id, "tools")} type="button"><ClipboardCopy size={13} /> 工具版 prompt</button>
                 <button className="btn-sm" onClick={() => void showPrompt(detail.id, "standalone")} type="button"><ClipboardCopy size={13} /> 自包含版 prompt</button>
                 <button className="btn-sm" onClick={openImport} type="button"><Download size={13} /> 导入</button>
@@ -686,17 +736,21 @@ export function AgentStudio() {
               </div>
             ) : (
               <div className="ct-frames">
-                {detail.frames.map((frame) => (
+                {detail.frames.map((frame, index) => (
                   <FrameCard
                     frame={frame}
+                    focused={frame.id === contractFocus}
+                    order={index + 1}
+                    totalFrames={detail.frames.length}
                     issues={issuesByFrame.get(frame.id) ?? []}
                     key={frame.id}
                     onGenerate={() => setPendingFrame(frame.id)}
                     onOpenImage={(images, index) => openFrameImages(frame, images, index)}
                     fileHash={detail.file.hash}
-                    onSave={(prompts, hash) => saveFrame(frame.id, prompts, hash)}
+                    onSave={(...args) => saveFrame(frame.id, ...args)}
                     onTogglePick={(image) => void togglePick(image)}
                     onViewAll={() => openBoard(frame.id)}
+                    onViewHistory={() => openBoard(frame.id, true)}
                     onToggleSelect={() => setSelected((current) => {
                       const next = new Set(current);
                       if (next.has(frame.id)) next.delete(frame.id);
@@ -774,6 +828,15 @@ export function AgentStudio() {
         </div>
       ) : null}
 
+      {deriveSource && <DeriveContractDialog source={deriveSource} results={results?.id === deriveSource.id ? results : null}
+        onClose={() => setDeriveSource(null)}
+        onCreated={id => {
+          setDeriveSource(null);
+          setActiveId(id);
+          window.location.hash = frameHash(id, board ? "board" : "contract");
+          void loadList().catch(err => setError(errorMessage(err)));
+        }} />}
+
       {importBase ? (
         <div aria-label="导入帧内容" aria-modal="true" className="ct-modal" role="dialog">
           <div className="ct-modal-card">
@@ -815,15 +878,27 @@ export function AgentStudio() {
           const image = imageResults?.[index];
           const frame = image && detail?.frames.find(f => f.id === image.frame_id);
           if (!image || !frame || !detail || !openImages.frameHistory) return null;
-          return <ImageVersionDiff key={JSON.stringify([detail.id, image.run, image.path, image.prompt_hash])}
-            detail={detail} frame={frame} image={image} history={openImages.frameHistory} />;
+          return <>
+            {!!image.otherRecords?.length && <details className="ct-attempts">
+              <summary>此图的 {image.otherRecords.length + 1} 条生成记录</summary>
+              {[image, ...image.otherRecords].map((record, i) => <div key={record.record_id ?? i}>
+                {new Date(record.created_at * 1000).toLocaleString()} · {record.source_contract_id || "本契约"} · {record.run} · {record.artist}
+                {record.reused && " · 复用"}{record.source_picked && " · 来源已采用"}
+              </div>)}
+            </details>}
+            <ImageVersionDiff key={JSON.stringify([detail.id, image.run, image.path, image.prompt_hash])}
+              detail={detail} frame={frame} image={image} history={openImages.frameHistory} />
+          </>;
         }}
         renderImageAction={index => {
           const image = imageResults?.[index];
           if (!image || image.current) return null;
-          return <button type="button" className="btn-sm" disabled={!image.prompt_hash}
-            title={image.prompt_hash ? "预览此图与当前帧的提示词差异" : "此图缺少提示词版本记录"}
-            onClick={() => { setError(""); setOpenImages({ ...openImages, index, restoring: true }); }}>回退到此图提示词</button>;
+          const locked = detail?.frames.find(frame => frame.id === image.frame_id)?.locked;
+          return <button type="button" className="btn-sm" disabled={!image.prompt_hash || locked}
+            title={locked ? "此帧已锁定" : image.prompt_hash ? "预览此图与当前帧的提示词差异" : "此图缺少提示词版本记录"}
+            onClick={() => { setError(""); setOpenImages({ ...openImages, index, restoring: true }); }}>
+            {image.source_contract_id ? "把提示词用于本帧" : "回退到此图提示词"}
+          </button>;
         }}
       /> : null}
     </main>

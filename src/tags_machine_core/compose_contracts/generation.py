@@ -31,6 +31,7 @@ class ContractGenerationOptions(BaseModel):
     skip_duplicates: bool = True
     dry_run: bool = False
     allow_over_limit: bool = False
+    allow_locked: bool = False
     frame_interval: float | None = Field(default=None, ge=0.0)
     frame_interval_jitter: float | None = Field(default=None, ge=0.0)
 
@@ -73,6 +74,14 @@ def build_generation_batch(
     frames = select_frames(detail.get("frames") or [], settings.get("frames"))
     if not frames:
         raise ValueError("没有可生成的帧；先在契约里写出示例帧")
+    if not settings.get("allow_locked"):
+        locked_ids = [frame["id"] for frame in frames if frame.get("locked")]
+        if locked_ids:
+            raise ValueError(
+                "目标包含已锁定帧（locked: true）："
+                + ", ".join(locked_ids)
+                + "；请从范围中排除，或显式传 --allow-locked"
+            )
     selected = {frame["id"] for frame in frames}
     errors = [
         issue["message"]

@@ -42,6 +42,7 @@ from tags_machine_core.error_classification import (
 )
 from tags_machine_core.logging_config import get_logger
 from tags_machine_core.nodes.novelai_artist import NovelAIArtistRepository
+from tags_machine_core.novelai_seeds import RANDOM_SEED_MAX, novelai_seed, params_with_seed
 from tags_machine_core.renderers.comfyui_workflow import normalize_binding_paths
 from tags_machine_core.services.novelai_relays.registry import get_registry as get_novelai_relay_registry
 from tags_machine_core.services.novelai_usage import is_relay_base_url
@@ -545,8 +546,9 @@ def execute_novelai_generation(
         if seed is None:
             seed = request.seed
         if seed is None or int(seed) < 0:
-            seed = random.randrange(2**32 - _request_n_samples(request) + 1)
-        request = request.model_copy(update={"seed": int(seed), "params": {**request.params, "seed": int(seed)}})
+            seed = random.randint(0, RANDOM_SEED_MAX)
+        seed = novelai_seed(seed)
+        request = request.model_copy(update={"seed": seed, "params": params_with_seed(request.params, seed)})
     requests = split_novelai_samples(request)
 
     def generate_sample(sample: RenderRequest, index: int):
@@ -1289,11 +1291,18 @@ def _wait_for_novelai_request_slot(
 def split_novelai_samples(request: RenderRequest) -> list[RenderRequest]:
     """把 NovelAI 批量请求拆成多次单图请求，避免向 API 发送 n_samples > 1。"""
     count = _request_n_samples(request)
+    base = request.params.get("seed", request.seed)
+    if base is not None:
+        base = novelai_seed(base)
+        novelai_seed(base + count - 1)
     if count <= 1:
         return [request]
 
     logger.info("split NovelAI n_samples into single requests count=%s", count)
-    return [_single_novelai_sample_request(request, index, count) for index in range(count)]
+    return [
+        _single_novelai_sample_request(request, index, count, base)
+        for index in range(count)
+    ]
 
 
 def _request_n_samples(request: RenderRequest) -> int:
@@ -1311,12 +1320,11 @@ def _single_novelai_sample_request(
     request: RenderRequest,
     index: int,
     count: int,
+    base: int | None,
 ) -> RenderRequest:
-    params = dict(request.params)
-    seed = _offset_novelai_seed(params.get("seed", request.seed), index)
+    seed = base + index if base is not None else None
+    params = params_with_seed(request.params, seed) if seed is not None else dict(request.params)
     params["n_samples"] = 1
-    if seed is not None:
-        params["seed"] = seed
 
     meta = dict(request.meta)
     meta["split_batch"] = {
@@ -1332,19 +1340,6 @@ def _single_novelai_sample_request(
             "meta": meta,
         },
     )
-
-
-def _offset_novelai_seed(seed: Any, index: int) -> int | None:
-    if seed is None:
-        return None
-    try:
-        value = int(seed)
-    except (TypeError, ValueError):
-        raise ValueError(f"NovelAI parameter seed must be an integer, got {seed!r}") from None
-    value += index
-    if value > 4294967295:
-        raise ValueError(f"NovelAI parameter seed must be between 0 and 4294967295, got {value!r}")
-    return value
 
 
 def execute_render_request(

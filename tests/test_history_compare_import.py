@@ -8,12 +8,13 @@ from PIL.PngImagePlugin import PngInfo
 import pytest
 
 from tags_machine_core.web.services.compare_v2 import CompareV2Store
+from tags_machine_core.web.services.history_compare_catalog import case_id
 from tags_machine_core.web.services.history_compare_import import HistoryCompareImport
 
 
 def make_pair(output, run, seed=42):
     folder = output / run / "group_001"
-    folder.mkdir(parents=True)
+    folder.mkdir(parents=True, exist_ok=True)
     for name, word, reference in (("a", "red", b"first"), ("b", "blue", b"second")):
         text = PngInfo()
         text.add_text("artist", "test style")
@@ -70,6 +71,42 @@ def test_preview_commit_reimport_and_new_batch(tmp_path):
         assert exp["cells"][case][variant["id"]]["rating"] == "star"
         assert exp["cells"][case][variant["id"]]["note"] == "keep"
         assert service.listing()["pendingRuns"] == 0
+
+
+def test_retired_pairs_stay_out_of_import_without_hiding_new_samples(tmp_path):
+    output = tmp_path / "history"
+    store = CompareV2Store(tmp_path / "studio")
+    service = HistoryCompareImport(store, output)
+    make_pair(output, "compare_old")
+    service.catalog.scan()
+    key, = service.catalog.groups
+    pair, = service.catalog.group(key)["pairs"]
+    stale = service.preview(key)["token"]
+    index = store.get_index()
+    index["retiredHistoryCases"] = {key: {
+        case_id(pair): {"run": pair["run"], "stamps": sorted(pair["stamps"])},
+    }}
+    store._save_index_unlocked(index)
+    with patch.object(service.catalog, "refresh"):
+        assert not service.listing()["groups"]
+        assert service.listing()["pendingRuns"] == 0
+        with pytest.raises(ValueError, match="已废弃"):
+            service.preview(key)
+        with pytest.raises(ValueError, match="重新预览"):
+            service.commit(stale)
+
+        make_pair(output, "compare_new", seed=43)
+        service.catalog.scan()
+        assert service.listing()["pendingRuns"] == 1
+        plan = service.preview(key)
+        assert [row["run"] for row in plan["rows"]] == ["compare_new"]
+        assert service.commit(plan["token"])["added"] == 1
+        assert service.listing()["pendingRuns"] == 0
+
+        make_pair(output, "compare_old", seed=1042)
+        service.catalog.scan()
+        assert service.listing()["pendingRuns"] == 1
+        assert service.preview(key)["newRows"] == 1
 
 
 def test_one_bad_row_blocks_entire_group_and_stale_confirmation(tmp_path):

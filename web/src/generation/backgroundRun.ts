@@ -3,6 +3,7 @@ import type { GenerationImage, JobRecord } from "../api/types";
 import type { RandomSelectionRecord } from "../randomNodes/resolve";
 import type { ComposeRenderRequest } from "../workspace/requestBuilder";
 import type { RenderWorkspaceParams } from "../workspace/types";
+import type { Seed } from "./seed";
 
 /** 出图任务在 /api/jobs 里的名字（对应后端 /generate/batch）；所有出图都走这里，刷新网页、重启后端都不丢。 */
 export const BACKGROUND_BATCH_JOB = "generate-batch";
@@ -13,7 +14,7 @@ export type BackgroundItemStatus = "queued" | "running" | "succeeded" | "failed"
 export type BackgroundRequestItem = {
   label: string;
   group?: number;
-  seed?: number;
+  seed?: Seed;
   labels?: Record<string, string>;
   compose_request: ComposeRenderRequest;
   generate: {
@@ -35,7 +36,7 @@ export type BackgroundBatchItem = {
   index: number;
   label?: string;
   group?: number;
-  seed?: number;
+  seed?: Seed;
   labels?: Record<string, string>;
   status: BackgroundItemStatus;
   images: GenerationImage[];

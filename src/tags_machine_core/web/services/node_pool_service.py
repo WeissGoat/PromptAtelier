@@ -48,9 +48,17 @@ class NodePoolService:
         self._cache: dict[str, _CacheEntry] = {}
         self._lock = RLock()
         self._catalogs: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._pool_versions: dict[str, int] = {}
         self._background_catalog_version: str | None = None
         self._action_preview_version: tuple[int, ...] | None = None
         self._catalog_locks = {role: Lock() for role in VALID_ROLES}
+
+    def invalidate(self, role: str) -> None:
+        """刷新期间已开始的扫描仍可以完成，但不能填回新版本的缓存。"""
+        self._validate_role(role)
+        with self._catalog_locks[role]:
+            self._catalogs.pop(role, None)
+            self._pool_versions[role] = self._pool_versions.get(role, 0) + 1
 
     def collections(self, role: str) -> list[dict[str, Any]]:
         self._validate_role(role)
@@ -230,7 +238,7 @@ class NodePoolService:
             return entry.result
 
     def _cache_key(self, role: str, spec: NodePoolSpec) -> str:
-        version = None
+        version = self._pool_versions.get(role)
         if role == "background":
             data = background.catalog(self.workspace.design_root / "背景")
             version = data.version if data else None

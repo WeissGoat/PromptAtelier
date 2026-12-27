@@ -1,6 +1,8 @@
 import {
   ChevronLeft,
   ChevronRight,
+  Circle,
+  CircleCheck,
   FolderInput,
   FolderPlus,
   Layers,
@@ -29,6 +31,7 @@ type ArtistSidebarProps = {
   onDeleteArtist: (artistId: string) => Promise<void>;
   onCreateExperiment: (artistId: string, name: string) => Promise<void>;
   onDeleteExperiment: (expId: string) => Promise<void>;
+  onReviewExperiment: (expId: string, reviewed: boolean) => Promise<void>;
   onImportFolderNew: () => void;
 };
 
@@ -45,6 +48,7 @@ export function ArtistSidebar({
   onDeleteArtist,
   onCreateExperiment,
   onDeleteExperiment,
+  onReviewExperiment,
   onImportFolderNew,
 }: ArtistSidebarProps) {
   const [search, setSearch] = useState("");
@@ -54,6 +58,7 @@ export function ArtistSidebar({
   const [newExpName, setNewExpName] = useState("");
   const [editingArtistId, setEditingArtistId] = useState<string | null>(null);
   const [editingArtistName, setEditingArtistName] = useState("");
+  const [savingReview, setSavingReview] = useState<string | null>(null);
 
   const artists = index?.artists ?? [];
   const experiments = index?.experiments ?? [];
@@ -75,12 +80,15 @@ export function ArtistSidebar({
     return map;
   }, [experiments]);
 
+  const reviewedIds = useMemo(() => new Set(index?.reviewedExperimentIds), [index?.reviewedExperimentIds]);
   const activeArtistExps: CompareExperimentSummary[] = useMemo(
     () =>
       experiments
         .filter((e) => e.artistId === activeArtistId)
-        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)),
-    [activeArtistId, experiments],
+        .sort((a, b) =>
+          Number(reviewedIds.has(a.id)) - Number(reviewedIds.has(b.id)) || b.updatedAt.localeCompare(a.updatedAt),
+        ),
+    [activeArtistId, experiments, reviewedIds],
   );
 
   async function submitNewArtist() {
@@ -309,6 +317,8 @@ export function ArtistSidebar({
           <div className="cv2-exp-list">
             {activeArtistExps.map((exp) => {
               const active = exp.id === activeExperimentId;
+              const reviewed = reviewedIds.has(exp.id);
+              const reviewAction = reviewed ? "取消已审" : "标记为已审";
               return (
                 <div
                   className={`cv2-exp-item ${active ? "active" : ""}`}
@@ -319,16 +329,38 @@ export function ArtistSidebar({
                     <span className="cv2-exp-name" title={exp.name}>
                       {exp.name}
                     </span>
-                    {exp.experimentTags && (
-                      <div className="cv2-exp-tags" aria-label="实验标签">
-                        {exp.experimentTags.map((tag) => (
-                          <span className={`cv2-badge ${tag}`} key={tag}>{experimentTagLabels[tag]}</span>
-                        ))}
-                        {!exp.experimentTags.length && (
-                          <span className="cv2-badge muted">{exp.caseCount ? "无差异" : "待配置"}</span>
-                        )}
-                      </div>
-                    )}
+                    <div className="cv2-exp-meta">
+                      {exp.experimentTags && (
+                        <div className="cv2-exp-tags" aria-label="实验标签">
+                          {exp.experimentTags.map((tag) => (
+                            <span className={`cv2-badge ${tag}`} key={tag}>{experimentTagLabels[tag]}</span>
+                          ))}
+                          {!exp.experimentTags.length && (
+                            <span className="cv2-badge muted">{exp.caseCount ? "无差异" : "待配置"}</span>
+                          )}
+                        </div>
+                      )}
+                      <button
+                        type="button"
+                        className="cv2-exp-review"
+                        aria-pressed={reviewed}
+                        aria-label={`${reviewAction} · ${exp.name}`}
+                        title={reviewed ? "取消已审，移回未审列表" : "标记为已审，排到未审实验下方"}
+                        disabled={savingReview !== null}
+                        onClick={async (event) => {
+                          event.stopPropagation();
+                          setSavingReview(exp.id);
+                          try {
+                            await onReviewExperiment(exp.id, !reviewed);
+                          } finally {
+                            setSavingReview(null);
+                          }
+                        }}
+                      >
+                        {reviewed ? <CircleCheck size={13} /> : <Circle size={13} />}
+                        {savingReview === exp.id ? "保存中" : reviewed ? "已审" : "未审"}
+                      </button>
+                    </div>
                     <span className="cv2-exp-sub">
                       {exp.caseCount}图 × {exp.variantCount}变体 · 已出 {exp.succeededCount}/{exp.runnableCount}
                     </span>

@@ -5,15 +5,19 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import tempfile
 import threading
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
+from tags_machine_core.file_lock import file_lock
+
 from .history import ContractHistory
 from .models import ParsedContract
 from .parser import ContractParseError, parse_contract
-
 
 # 允许中日文等 Unicode 字母数字（动作组名常带中文，如 stn_铃兰x忍冬），不允许路径分隔符。
 CONTRACT_ID_RE = re.compile(r"^[^\W_][\w.\-]*$")
@@ -68,37 +72,73 @@ class ContractStore:
 
     def read(self, contract_id: str) -> ContractFile:
         path = self.path_for(contract_id)
-        if not path.is_file():
-            raise FileNotFoundError(f"契约不存在：{contract_id}")
-        text = path.read_text(encoding="utf-8")
-        return ContractFile(id=contract_id, path=path, text=text, mtime=path.stat().st_mtime)
+        deadline = time.monotonic() + 2
+        while True:
+            try:
+                with path.open(encoding="utf-8") as stream:
+                    return ContractFile(
+                        id=contract_id, path=path, text=stream.read(), mtime=os.fstat(stream.fileno()).st_mtime,
+                    )
+            except FileNotFoundError:
+                raise FileNotFoundError(f"契约不存在：{contract_id}") from None
+            except PermissionError:
+                if os.name != "nt" or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.01)
 
     def write(self, contract_id: str, text: str, *, expected_hash: str | None = None, create: bool = False) -> ContractFile:
+        return self._commit(contract_id, lambda _: text, expected_hash, create=create)
+
+    def update(self, contract_id: str, edit: Callable[[str], str], *, expected_hash: str | None = None) -> ContractFile:
+        """在锁内读取最新正文并应用局部编辑，避免不同帧之间互相覆盖。"""
+        return self._commit(contract_id, edit, expected_hash, must_exist=True)
+
+    def _commit(
+        self, contract_id: str, edit: Callable[[str], str], expected_hash: str | None,
+        *, create: bool = False, must_exist: bool = False,
+    ) -> ContractFile:
         path = self.path_for(contract_id)
-        with self.write_lock:
+        # 锁独立于被原子替换的文件，放在本机临时目录，避免污染动作库 Git。
+        key = hashlib.sha256(os.fsencode(os.path.normcase(path.resolve()))).hexdigest()
+        lock = Path(tempfile.gettempdir()) / "promptatelier-contract-locks" / f"{key}.lock"
+        with self.write_lock, file_lock(lock, timeout=15):
             if create and path.exists():
                 raise FileExistsError(f"契约已存在：{contract_id}")
             current = path.read_text(encoding="utf-8") if path.is_file() else None
+            if must_exist and current is None:
+                raise FileNotFoundError(f"契约不存在：{contract_id}")
             if expected_hash is not None and text_hash(current or "") != expected_hash:
                 raise ContractConflictError(contract_id, text_hash(current or ""))
+            if must_exist and current is not None and expected_hash is None:
+                expected_hash = text_hash(current)
+            text = edit(current or "")
             if self.history and current is not None:
                 self.history.record(contract_id, current, "external")
             path.parent.mkdir(parents=True, exist_ok=True)
             temp_path = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
             try:
                 temp_path.write_text(text, encoding="utf-8", newline="\n")
-                if create and path.exists():
-                    raise FileExistsError(f"契约已存在：{contract_id}")
-                if expected_hash is not None:
-                    latest = path.read_text(encoding="utf-8") if path.is_file() else ""
-                    if text_hash(latest) != expected_hash:
-                        raise ContractConflictError(contract_id, text_hash(latest))
-                os.replace(temp_path, path)
+                deadline = time.monotonic() + 2
+                while True:
+                    if create and path.exists():
+                        raise FileExistsError(f"契约已存在：{contract_id}")
+                    if expected_hash is not None:
+                        latest = path.read_text(encoding="utf-8") if path.is_file() else ""
+                        if text_hash(latest) != expected_hash:
+                            raise ContractConflictError(contract_id, text_hash(latest))
+                    try:
+                        os.replace(temp_path, path)
+                        break
+                    except PermissionError as exc:
+                        # Windows 上 Web 刷新或扫描历史时，读句柄可短暂阻止替换。
+                        if getattr(exc, "winerror", None) not in (5, 32) or time.monotonic() >= deadline:
+                            raise
+                        time.sleep(0.01)
             finally:
                 temp_path.unlink(missing_ok=True)
             if self.history:
                 self.history.record(contract_id, text, "web")
-        return self.read(contract_id)
+            return self.read(contract_id)
 
     def unique_id(self, base: str) -> str:
         base = re.sub(r"[^\w.\-]+", "_", base).strip("_.-") or "contract"
@@ -146,7 +186,7 @@ class ContractStore:
             if cached and cached.mtime_ns == stat.st_mtime_ns and cached.size == stat.st_size:
                 return cached.summary
         try:
-            contract = parse_contract(path.read_text(encoding="utf-8"))
+            contract = parse_contract(self.read(contract_id).text)
             summary = contract_summary(contract_id, contract, stat.st_mtime)
         except (ContractParseError, ValueError, OSError) as exc:
             summary = {
@@ -178,6 +218,7 @@ def contract_summary(contract_id: str, contract: ParsedContract, mtime: float) -
         "nodes": {
             "characters": {key: entry.ref for key, entry in nodes.characters.items()},
             "action_group": nodes.action_group.ref if nodes.action_group else None,
+            "action_groups": [entry.ref for entry in nodes.ordered_groups],
             "clothing": nodes.clothing.ref if nodes.clothing else None,
             "background": nodes.background.ref if nodes.background else None,
         },

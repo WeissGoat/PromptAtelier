@@ -1987,21 +1987,22 @@ def _acceptance_case_dir(output_dir: str | Path, case_id: str) -> Path:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Tags Machine Core CLI")
     subparsers = parser.add_subparsers(dest="command")
-    output_parent = argparse.ArgumentParser(add_help=False)
+    log_parent = argparse.ArgumentParser(add_help=False)
+    log_parent.add_argument(
+        "--log-level",
+        choices=("trace", "info", "warning", "error"),
+        help="Write diagnostic logs to stderr; defaults to TAGS_MACHINE_CORE_LOG_LEVEL or error",
+    )
+    output_parent = argparse.ArgumentParser(add_help=False, parents=[log_parent])
     output_parent.add_argument(
         "--full",
         action="store_true",
         help="Print full JSON without truncating long image/base64 fields",
     )
-    output_parent.add_argument(
-        "--log-level",
-        choices=("trace", "info", "warning", "error"),
-        help="Write diagnostic logs to stderr; defaults to TAGS_MACHINE_CORE_LOG_LEVEL or error",
-    )
 
     add_task_tools_subparser(subparsers, output_parent=output_parent)
     add_action_resolver_subparser(subparsers, output_parent=output_parent)
-    add_knowledge_base_subparser(subparsers, output_parent=output_parent)
+    add_knowledge_base_subparser(subparsers, output_parent=log_parent)
     add_contract_subparser(subparsers, output_parent=output_parent)
 
     compose = subparsers.add_parser("compose", parents=[output_parent], help="Build a PromptBundle")

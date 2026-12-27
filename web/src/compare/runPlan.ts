@@ -1,17 +1,16 @@
+import { checkSeedRange, jsonSeed, parseSeed, type Seed } from "../generation/seed";
 import type { CompareCombination } from "./matrix";
-
-const UINT32_SIZE = 0x1_0000_0000;
 
 export type CompareRunItem = {
   runId: string;
   groupIndex: number;
-  groupSeed: number;
+  groupSeed: Seed;
   combination: CompareCombination;
 };
 
 export type CompareGroupPlan = {
   groupIndex: number;
-  seed: number;
+  seed: Seed;
   items: CompareRunItem[];
 };
 
@@ -20,26 +19,22 @@ export type CompareRunPlan = {
   items: CompareRunItem[];
 };
 
-function normalizeSeed(value: number): number {
-  const integer = Number.isFinite(value) ? Math.trunc(value) : 0;
-  return ((integer % UINT32_SIZE) + UINT32_SIZE) % UINT32_SIZE;
-}
-
-function distinctSeedBlock(candidate: number, blockSize: number, used: Set<number>): number {
-  let seed = normalizeSeed(candidate);
-  const conflicts = (s: number) => {
+function distinctSeedBlock(candidate: bigint, blockSize: number, used: Set<bigint>): Seed {
+  let seed = candidate;
+  const conflicts = (s: bigint) => {
     for (let i = 0; i < blockSize; i += 1) {
-      if (used.has(normalizeSeed(s + i))) return true;
+      if (used.has(s + BigInt(i))) return true;
     }
     return false;
   };
   while (conflicts(seed)) {
-    seed = normalizeSeed(seed + blockSize);
+    seed += BigInt(blockSize);
   }
+  checkSeedRange(seed, blockSize);
   for (let i = 0; i < blockSize; i += 1) {
-    used.add(normalizeSeed(seed + i));
+    used.add(seed + BigInt(i));
   }
-  return seed;
+  return jsonSeed(seed);
 }
 
 export function buildCompareRunPlan(
@@ -51,13 +46,12 @@ export function buildCompareRunPlan(
   }
 
   const nt = Math.max(1, Math.trunc(options.nt ?? 1));
-  const parsedSeed = Number(options.seed);
-  const explicitSeed = Number.isInteger(parsedSeed) && parsedSeed >= 0;
-  const usedSeeds = new Set<number>();
+  const parsedSeed = parseSeed(options.seed);
+  const usedSeeds = new Set<bigint>();
   const groups = Array.from({ length: options.n }, (_, offset) => {
     const groupIndex = offset + 1;
     const seed = distinctSeedBlock(
-      explicitSeed ? parsedSeed + offset * nt : options.randomSeed(),
+      parsedSeed === null ? BigInt(options.randomSeed()) : parsedSeed + BigInt(offset * nt),
       nt,
       usedSeeds,
     );

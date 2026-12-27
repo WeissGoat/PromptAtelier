@@ -151,6 +151,28 @@ def test_frame_local_character_reaches_generation_with_paired_captions(setup, ca
     ]
 
 
+def test_frame_order_reaches_novelai_and_merged_prompts(setup):
+    body = TWO_CHARACTER_FRAME.replace("c1, c2", "c1, c3, c2").replace("2girls", "3girls")
+    body += "\n```positive c3\ngirl, green_hair\n```\n\n```negative c3\nhat\n```\n"
+    detail = setup.service.import_frames(setup.detail["id"], body)
+    response = setup.client.post(
+        f"/api/contracts/{detail['id']}/generate",
+        json={"artist": "test-style", "frames": "f01", "dry_run": True},
+    )
+    assert response.status_code == 200, response.text
+    params = response.json()["frames"][0]["render_request"]["params"]
+    positives = ["girl, char_a, black_hair", "girl, green_hair", "girl, char_b, pink_hair"]
+    assert [c["char_caption"] for c in params["v4_prompt"]["caption"]["char_captions"]] == positives
+    assert [c["char_caption"] for c in params["v4_negative_prompt"]["caption"]["char_captions"]] == [
+        "", "hat", "glasses",
+    ]
+    merged = build_generation_batch(detail, setup.artist, {"character_prompts": "off"})
+    assert merged["items"][0]["compose_request"]["compose"]["agent_result"] == {
+        "positive": ", ".join(["3girls, sitting, night", *positives]),
+        "negative": "hat, glasses",
+    }
+
+
 def test_frame_local_character_requires_positive_block_in_same_frame(setup):
     second_frame = """## f02 Solo
 source: custom
@@ -757,6 +779,32 @@ def test_cli_generate_forwards_frame_interval_options(setup, monkeypatch):
     assert payload["frame_interval"] == 0.0
     assert payload["retry_policy"] == {"mode": "fixed", "interval_seconds": 15, "max_attempts": 5}
     assert payload["frame_interval_jitter"] == 0.0
+
+
+def test_dry_run_sanitizes_large_vibe_base64_and_locked_frame_blocks_generate(setup):
+    # 在画风中注入模拟 50KB vibe base64，dry_run 应截断而不是原样回吐
+    big_b64 = "A" * 50000
+    setup.artist.renderers["novelai"]["params"]["reference_image_multiple"] = [big_b64]
+    url = f"/api/contracts/{setup.detail['id']}/generate"
+    preview = setup.client.post(
+        url, json={"artist": "test-style", "frames": "f01", "dry_run": True}
+    ).json()
+    raw_size = len(json.dumps(preview, ensure_ascii=False))
+    assert raw_size < 10000
+    ref_val = preview["frames"][0]["render_request"]["params"]["reference_image_multiple"][0]
+    assert "truncated, chars=50000" in ref_val
+    assert preview["frames"][0]["render_request"]["params"]["steps"] == 10
+
+    # 锁定 f01 后，默认生图被拒绝；传 allow_locked=True 放行
+    setup.service.set_frames_locked(setup.detail["id"], frames="f01", locked=True)
+    blocked = setup.client.post(url, json={"artist": "test-style", "frames": "f01", "dry_run": True})
+    assert blocked.status_code == 400
+    assert "已锁定帧" in blocked.text
+
+    allowed = setup.client.post(
+        url, json={"artist": "test-style", "frames": "f01", "dry_run": True, "allow_locked": True}
+    )
+    assert allowed.status_code == 200
 
 
 def test_job_wait_timeout_includes_still_running_hint(monkeypatch):

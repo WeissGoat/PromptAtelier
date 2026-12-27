@@ -10,6 +10,8 @@ import { NodePreviewImage } from "../components/NodePreviewImage";
 import { TileSizeToggle } from "../components/TileSizeToggle";
 import { tileSizes, type TileSize } from "../generation/tileSize";
 import { FrameNavigator } from "./FrameNavigator";
+import { FrameStage } from "./FrameStage";
+import { DeriveButton, displayResults, OriginSummary } from "./ContractHistory";
 import { frameHash } from "./storyboardLink";
 import { frameMember } from "./analysis";
 import type { ContractDetail, ContractFrame, ContractResultImage, ContractResults } from "./types";
@@ -38,7 +40,7 @@ export function groupRounds(images: ContractResultImage[]): ResultRound[] {
   const rounds = new Map<string, ResultRound>();
   for (const image of images) {
     const artist = image.artist ?? "";
-    const key = `${image.run}|${artist}`;
+    const key = `${image.source_contract_id ? image.source_contract_id + "|" : ""}${image.run}|${artist}`;
     const round = rounds.get(key) ?? { key, artist, run: image.run, startedAt: image.created_at, images: [] };
     round.startedAt = Math.min(round.startedAt, image.created_at);
     round.images.push(image);
@@ -58,7 +60,7 @@ export function boardArtists(results: ContractResults | null): Array<{ name: str
 }
 
 export function roundCount(images: ContractResultImage[]): number {
-  return new Set(images.map((image) => `${image.run}|${image.artist ?? ""}`)).size;
+  return groupRounds(images.flatMap(image => [image, ...(image.otherRecords ?? [])])).length;
 }
 
 function formatTime(seconds: number): string {
@@ -80,6 +82,7 @@ type Props = {
   tileSize: TileSize;
   /** 打开时滚到这一帧（从帧卡片的「查看全部」进来）。 */
   focusFrame: string | null;
+  expandHistory?: boolean;
   onFiltersChange(filters: BoardFilters): void;
   onTileSizeChange(size: TileSize): void;
   onFocusHandled(): void;
@@ -87,12 +90,15 @@ type Props = {
   onToggleFocus(): void;
   onBack(frame?: string): void;
   onGenerate(frameId: string): void;
+  onDerive?(): void;
   onOpenImage(frame: ContractFrame, images: ContractResultImage[], index: number): void;
   onTogglePick(image: ContractResultImage): void;
 };
 
 export function ContractStoryboard(props: Props) {
-  const { detail, results, tileSize, focusFrame, onFocusHandled } = props;
+  const { detail, tileSize, focusFrame, onFocusHandled } = props;
+  const results = useMemo(() => displayResults(props.results), [props.results]);
+  const [expanded, setExpanded] = useState(() => new Set(props.expandHistory && focusFrame ? [focusFrame] : []));
   const toolbarRef = useRef<HTMLDivElement>(null);
   const rowsRef = useRef<HTMLDivElement>(null);
   const filterAnchor = useRef<{ row: Element; offset: number } | null>(null);
@@ -113,6 +119,7 @@ export function ContractStoryboard(props: Props) {
   const filters = artists.some((item) => item.name === props.filters.artist) ? props.filters : { ...props.filters, artist: "" };
 
   function update(patch: Partial<BoardFilters>) {
+    setExpanded(new Set());
     const toolbar = toolbarRef.current;
     const rows = rowsRef.current;
     if (toolbar && rows) {
@@ -185,7 +192,9 @@ export function ContractStoryboard(props: Props) {
             {detail.frames.length} 帧 · {results ? `${framesWithImages} 帧有图 · 共 ${all.length} 张${pickedTotal ? ` · 已采用 ${pickedTotal}` : ""}` : props.resultMessage}
 
           </small>
+          <OriginSummary detail={detail} results={results} />
         </div>
+        {props.onDerive && <DeriveButton detail={detail} onOpen={props.onDerive} />}
       </header>
 
       <div className="ct-toolbar ct-board-toolbar" ref={toolbarRef}>
@@ -199,7 +208,7 @@ export function ContractStoryboard(props: Props) {
         }} type="button"><ArrowLeft size={13} /> 返回契约</button>
         <select aria-label="跳转到帧" value="" onChange={(event) => jumpToFrame(event.target.value)}>
           <option value="" disabled>跳转到帧</option>
-          {detail.frames.map((frame) => <option key={frame.id} value={frame.id}>{frame.id} · {frame.title}</option>)}
+          {detail.frames.map((frame, index) => <option key={frame.id} value={frame.id}>#{index + 1} · {frame.id} · {frame.title}{frame.stage && ` · ${frame.stage}`}</option>)}
         </select>
         <label className="ct-check">
           画风
@@ -226,10 +235,59 @@ export function ContractStoryboard(props: Props) {
 
       {missing && <p role="status">契约中找不到帧 {missing}，可以从上方选择其他帧。</p>}
       <div className="ct-board-rows" ref={rowsRef}>
-        {detail.frames.map((frame) => {
+        {detail.frames.map((frame, index) => {
           const images = results?.frames[frame.id] ?? [];
-          const shown = filterBoardImages(images, filters);
-          const rounds = groupRounds(shown);
+          const source = results?.linked;
+          const attempts = source?.attempts.filter(row => row.frame_id === frame.id && (!filters.artist || row.artist === filters.artist)) ?? [];
+          const linkedCount = images.filter(image => image.source_contract_id).length;
+          const matching = filterBoardImages(images, { ...filters, currentPromptOnly: false });
+          const hidden = filters.currentPromptOnly ? matching.filter(image => !image.current).length : 0;
+          const showOld = expanded.has(frame.id);
+          const shown = filters.currentPromptOnly && !showOld ? matching.filter(image => image.current) : matching;
+          const local = shown.filter(image => !image.source_contract_id);
+          const historical = shown.filter(image => image.source_contract_id);
+          const renderRounds = (items: ContractResultImage[]) => groupRounds(items).map((round) => (
+            <div className="ct-round" key={round.key}>
+              <div className="ct-round-head">
+                {round.images[0].source_contract_id && <span title={round.run}>{round.images[0].source_contract_id} · </span>}
+                <strong>{round.artist || "（未记录画风）"}</strong>
+                <span className="muted"> · {formatTime(round.startedAt)} · {round.images.length} 张</span>
+              </div>
+              <div className="ct-round-tiles">
+                {round.images.map((image) => (
+                  <figure className={`ct-result${image.current ? "" : " is-old"}${image.picked ? " is-picked" : ""}`} key={image.path}>
+                    <button
+                      aria-label={`查看 ${frame.id} ${round.artist} seed ${image.seed ?? "?"}`}
+                      className="ct-result-image ct-board-image"
+                      onClick={() => props.onOpenImage(frame, shown, shown.indexOf(image))}
+                      style={{ height: tileHeight, width: tile.column, maxWidth: "100%" }}
+                      title={`${round.artist}${image.seed !== undefined && image.seed !== null ? ` · seed ${image.seed}` : ""}${image.current ? "" : " · 提示词已改"}`}
+                      type="button"
+                    >
+                      <img alt="" loading="lazy" src={thumbUrl(image.path, tile.thumb)} />
+                    </button>
+                    <figcaption className="ct-board-caption">
+                      {image.source_picked && <span className="ct-source-tag">来源已采用</span>}
+                      {image.reused && <span>复用</span>}
+                      {!!image.otherRecords?.length && <span>{image.otherRecords.length + 1} 次记录</span>}
+                      <span className="mono">{image.seed ?? "—"}</span>
+                      {image.current ? null : <span className="ct-old-tag">{image.prompt_hash ? "提示词已改" : "版本未知"}</span>}
+                    </figcaption>
+                    <button
+                      aria-label={image.picked ? "取消采用" : image.source_contract_id ? "在本契约采用" : "采用"}
+                      aria-pressed={image.picked}
+                      className="ct-pick icon-button btn-sm"
+                      onClick={() => props.onTogglePick(image)}
+                      title={image.picked ? "取消采用" : "采用（每帧可采用多张）"}
+                      type="button"
+                    >
+                      <Star size={12} />
+                    </button>
+                  </figure>
+                ))}
+              </div>
+            </div>
+          ));
           const member = frameMember(frame, detail.sources);
           const reference = frame.inspired_by.map((ref) => detail.sources.references[ref]).find(Boolean) ?? null;
           const preview = member ?? reference;
@@ -246,26 +304,29 @@ export function ContractStoryboard(props: Props) {
                     <span className="node-preview node-preview-empty ct-frame-preview" />
                   )}
                   <div>
-                    <div>
+                    <div className="ct-board-frame-title">
+                      <span className="ct-frame-seq mono" title={`第 ${index + 1} / ${detail.frames.length} 帧`}>#{index + 1}</span>
                       <a className="ct-frame-link mono" href={frameHash(detail.id, "board", frame.id)} onClick={(event) => {
                         if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
                         event.preventDefault();
                         jumpToFrame(frame.id);
                       }} title="定位此帧，可右键复制链接">{frame.id} <Link2 size={12} /></a> <strong>{frame.title}</strong>
+                      <FrameStage stage={frame.stage} />
                     </div>
                     <div className="ct-row">
                       {frame.size ? <span className="chip">{SIZE_LABELS[frame.size] ?? frame.size}</span> : null}
                       {frame.characters.map((id) => <span className={`chip ct-char origin-${id}`} key={id}>{id}</span>)}
                     </div>
                     <small className="muted">
-                      {images.length ? `${images.length} 张 · ${roundCount(images)} 轮 · 当前 ${current}${picked ? ` · 已采用 ${picked}` : ""}` : props.resultMessage ?? "还没有出图"}
+                      {linkedCount ? `本契约 ${images.length - linkedCount} 张 · 关联 ${linkedCount} 张 · ` : null}
+                      {images.length ? `${linkedCount ? "" : images.length + " 张 · "}${roundCount(images)} 轮 · 当前 ${current}${picked ? ` · 已采用 ${picked}` : ""}` : props.resultMessage ?? "还没有出图"}
                     </small>
                   </div>
                 </div>
                 <p className="ct-board-prompt" title={positive}>{summary(positive) || "（没有正向提示词）"}</p>
                 <div className="ct-row">
                   <button className="btn-sm" onClick={() => props.onBack(frame.id)} type="button">查看此帧契约</button>
-                  <button className={images.length ? "btn-sm" : "btn-sm primary"} onClick={() => props.onGenerate(frame.id)} type="button">
+                  <button className={images.length > linkedCount ? "btn-sm" : "btn-sm primary"} onClick={() => props.onGenerate(frame.id)} type="button">
                     <Play size={13} /> 生成此帧
                   </button>
                 </div>
@@ -274,48 +335,30 @@ export function ContractStoryboard(props: Props) {
               <div className="ct-board-results">
                 {!images.length ? (
                   <p className="muted">{props.resultMessage ?? "还没有出图。"}</p>
-                ) : !shown.length ? (
+                ) : !shown.length && !hidden ? (
                   <p className="muted">没有符合筛选的图（共 {images.length} 张）。</p>
-                ) : (
-                  rounds.map((round) => (
-                    <div className="ct-round" key={round.key}>
-                      <div className="ct-round-head">
-                        <strong>{round.artist || "（未记录画风）"}</strong>
-                        <span className="muted"> · {formatTime(round.startedAt)} · {round.images.length} 张</span>
-                      </div>
-                      <div className="ct-round-tiles">
-                        {round.images.map((image) => (
-                          <figure className={`ct-result${image.current ? "" : " is-old"}${image.picked ? " is-picked" : ""}`} key={image.path}>
-                            <button
-                              aria-label={`查看 ${frame.id} ${round.artist} seed ${image.seed ?? "?"}`}
-                              className="ct-result-image ct-board-image"
-                              onClick={() => props.onOpenImage(frame, shown, shown.indexOf(image))}
-                              style={{ height: tileHeight, width: tile.column, maxWidth: "100%" }}
-                              title={`${round.artist}${image.seed !== undefined && image.seed !== null ? ` · seed ${image.seed}` : ""}${image.current ? "" : " · 提示词已改"}`}
-                              type="button"
-                            >
-                              <img alt="" loading="lazy" src={thumbUrl(image.path, tile.thumb)} />
-                            </button>
-                            <figcaption className="ct-board-caption">
-                              <span className="mono">{image.seed ?? "—"}</span>
-                              {image.current ? null : <span className="ct-old-tag">提示词已改</span>}
-                            </figcaption>
-                            <button
-                              aria-label={image.picked ? "取消采用" : "采用"}
-                              aria-pressed={image.picked}
-                              className="ct-pick icon-button btn-sm"
-                              onClick={() => props.onTogglePick(image)}
-                              title={image.picked ? "取消采用" : "采用（每帧可采用多张）"}
-                              type="button"
-                            >
-                              <Star size={12} />
-                            </button>
-                          </figure>
-                        ))}
-                      </div>
-                    </div>
-                  ))
+                ) : null}
+                {renderRounds(local)}
+                {source && historical.length > 0 && (
+                  <details className="ct-linked" open>
+                    <summary>来自 {source.source.title || source.source.contract_id} · {frame.id} · 关联 {historical.length} 张</summary>
+                    {source.source_available !== false && <a href={frameHash(source.source.contract_id, "board", frame.id)}>查看来源帧</a>}
+                    {renderRounds(historical)}
+                  </details>
                 )}
+                {hidden > 0 && <button type="button" className="btn-sm ct-show-old" aria-expanded={showOld}
+                  onClick={() => setExpanded(current => {
+                    const next = new Set(current);
+                    if (showOld) next.delete(frame.id);
+                    else next.add(frame.id);
+                    return next;
+                  })}>{showOld ? "收起" : "展开"} {hidden} 张旧版图</button>}
+                {attempts.length > 0 && <details className="ct-attempts">
+                  <summary>来源生成记录 · {attempts.length} 项失败或取消</summary>
+                  {attempts.map((event, i) => <div key={i} title={event.run}>
+                    {event.at ? formatTime(event.at) : "时间未知"} · {event.source_contract_id} · {event.artist || "未记录画风"} · {event.status === "failed" ? "失败" : "已取消"} {event.error}
+                  </div>)}
+                </details>}
               </div>
             </article>
           );

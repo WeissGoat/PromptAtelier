@@ -3,12 +3,13 @@ from __future__ import annotations
 import json
 import re
 from collections import Counter, defaultdict
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import yaml
-from pydantic import BaseModel, Field, field_validator
+from pydantic import AliasChoices, BaseModel, Field, field_validator
 
 from .catalog import (
     CATALOG_DB_FILENAME,
@@ -18,6 +19,10 @@ from .catalog import (
     is_boilerplate_description,
 )
 from .config import KnowledgeBaseConfig, _lexical_abspath
+from .folding import (
+    DEFAULT_FOLD_THRESHOLD, ActionPage, Group, TagSet, group_ranked, jaccard,
+    positive_text, prioritize_groups,
+)
 from .models import (
     COLLECTION_LIST_SCHEMA,
     COLLECTION_SHOW_SCHEMA,
@@ -52,8 +57,6 @@ _FACET_ORDER = (
     "clothing",
     "character_scope",
 )
-_PREVIEW_MAX_TERMS = 18
-_PREVIEW_MAX_CHARS = 240
 _STAR_RATING_RE = re.compile(r"(?<!\d)([1-5])\s*star(?![a-z0-9])", re.IGNORECASE)
 _STAR_QUALITY_WEIGHT = {5: 3, 4: 2, 3: 1, 0: 0, 2: -1, 1: -2}
 _SERIES_PREFIX_PATTERNS = (
@@ -61,38 +64,21 @@ _SERIES_PREFIX_PATTERNS = (
     re.compile(r"^(\d{8}_\d{4})_\d+_"),
     re.compile(r"^(\d{8}_\d+)_\d+_"),
 )
-_PREVIEW_NOISE_EXACT = frozenset(
-    {
-        "masterpiece",
-        "best quality",
-        "high quality",
-        "amazing quality",
-        "very aesthetic",
-        "aesthetic",
-        "absurdres",
-        "highres",
-        "ultra detailed",
-        "ultra-detailed",
-        "ultra detailed anime style",
-        "semi-realistic",
-        "semi realistic",
-        "anime style",
-        "anime",
-        "newest",
-        "recent",
-        "score 9",
-        "score 8 up",
-        "score 7 up",
-        "source anime",
-        "no text",
-        "english text",
-    }
-)
-_PREVIEW_YEAR_RE = re.compile(r"^year\s+\d{4}$")
 
 
 class ActionSearchFilters(BaseModel):
     source: list[str] = Field(default_factory=list)
+    collection: list[str] = Field(default_factory=list)
+    category: list[str] = Field(default_factory=list)
+    exclude_ref: str | None = None  # Implicit anchor for related --by.
+    exclude_refs: tuple[str, ...] = ()
+    seen_refs: frozenset[str] | None = None
+    full: bool = False
+    fold_threshold: float = Field(
+        default=DEFAULT_FOLD_THRESHOLD, gt=0, le=1,
+        validation_alias=AliasChoices("fold_threshold", "dedup_threshold"),
+    )
+    offset: int = Field(default=0, ge=0)
     phase: list[str] = Field(default_factory=list)
     species: list[str] = Field(default_factory=list)
     cast: list[str] = Field(default_factory=list)
@@ -105,7 +91,7 @@ class ActionSearchFilters(BaseModel):
     clothing: list[str] = Field(default_factory=list)
     character_scope: list[str] = Field(default_factory=list)
     text: str | None = None
-    limit: int = 10
+    limit: int | None = Field(default=10, ge=1)
     max_per_group: int | None = 2
     min_star: int | None = None
     has_classify: bool | None = None
@@ -132,6 +118,8 @@ class ActionSearchFilters(BaseModel):
 
     @field_validator(
         "source",
+        "collection",
+        "category",
         "phase",
         "species",
         "cast",
@@ -154,13 +142,6 @@ class ActionSearchFilters(BaseModel):
         for item in values:
             result.extend(part.strip() for part in str(item).split(",") if part.strip())
         return list(dict.fromkeys(result))
-
-    @field_validator("limit")
-    @classmethod
-    def validate_limit(cls, value: int) -> int:
-        if value < 1:
-            raise ValueError("search limit must be at least 1")
-        return value
 
 
 def _as_db(catalog: CatalogHandle) -> CatalogDatabase | None:
@@ -237,7 +218,6 @@ def build_facets(catalog: CatalogHandle) -> dict[str, Any]:
                 grouped[row["field"]][row["value"]] = row["cnt"]
         return {
             "schema": "tags-machine-core.action-facets/v1",
-            "catalog_hash": db.manifest.catalog_hash,
             "record_count": record_count,
             "collection_count": collection_count,
             "facets": grouped,
@@ -268,7 +248,6 @@ def build_facets(catalog: CatalogHandle) -> dict[str, Any]:
         _count(facets["character_scope"], item.action.character_scope)
     return {
         "schema": "tags-machine-core.action-facets/v1",
-        "catalog_hash": catalog.manifest.catalog_hash,
         "record_count": len(canonical),
         "collection_count": len(catalog.collections),
         "facets": {
@@ -290,8 +269,9 @@ def _search_actions_sqlite(db: CatalogDatabase, filters: ActionSearchFilters) ->
     where_clauses: list[str] = []
     params: list[Any] = []
 
-    if not filters.all_sources:
-        where_clauses.append("a.is_canonical = 1")
+    if filters.exclude_ref:
+        where_clauses.append("a.ref != ?")
+        params.append(filters.exclude_ref)
     if not filters.include_empty:
         where_clauses.append("a.has_positive = 1")
 
@@ -308,40 +288,7 @@ def _search_actions_sqlite(db: CatalogDatabase, filters: ActionSearchFilters) ->
             if filters.clean_only:
                 where_clauses.append("a.has_legacy_syntax = 0 AND a.has_style_noise = 0")
 
-        facet_fields = (
-            ("source", filters.source),
-            ("phase", filters.phase),
-            ("species", filters.species),
-            ("cast", filters.cast),
-            ("domain", filters.domain),
-            ("subtype", filters.subtype),
-            ("pose", filters.pose),
-            ("environment", filters.environment),
-            ("tone", filters.tone),
-            ("flags", filters.flags),
-            ("clothing", filters.clothing),
-            ("character_scope", filters.character_scope),
-        )
-        for field, requested in facet_fields:
-            if not requested:
-                continue
-            norms = [normalize_search_text(v) for v in requested if normalize_search_text(v)]
-            if not norms:
-                continue
-            placeholders = ", ".join("?" for _ in norms)
-            if field == "source":
-                where_clauses.append(
-                    f"EXISTS (SELECT 1 FROM action_facets f WHERE f.ref = a.ref "
-                    f"AND f.field IN ('source', 'source_root') AND f.value_norm IN ({placeholders}))"
-                )
-                params.extend(norms)
-            else:
-                where_clauses.append(
-                    f"EXISTS (SELECT 1 FROM action_facets f WHERE f.ref = a.ref "
-                    f"AND f.field = ? AND f.value_norm IN ({placeholders}))"
-                )
-                params.append(field)
-                params.extend(norms)
+        _filter_sql(filters, where_clauses, params)
 
         query_tokens = _split_query_tokens(filters.text)
         ascii_tokens = [tok for tok in query_tokens if not _CJK_RE.search(tok)]
@@ -361,8 +308,8 @@ def _search_actions_sqlite(db: CatalogDatabase, filters: ActionSearchFilters) ->
 
         select_cols = (
             "a.ref, a.id, a.source_tier, a.warning_count, a.collections_json, "
-            "a.name_search, a.positive_search, a.classify_search, a.item_json"
-            + (", a.star_rating, a.has_classify, a.has_legacy_syntax, a.has_style_noise" if has_v2 else "")
+            "a.name_search, a.positive_search, a.classify_search"
+            + (", a.star_rating" if has_v2 else "")
         )
         sql = f"SELECT {select_cols} FROM actions a"
         if where_clauses:
@@ -372,7 +319,7 @@ def _search_actions_sqlite(db: CatalogDatabase, filters: ActionSearchFilters) ->
         conn.close()
 
     phrase = clean_fts_text(filters.text)
-    ranked: list[tuple[int, int, int, int, str, str, str]] = []
+    ranked = []
     for row in rows:
         if not has_v2:
             star = extract_star_rating(row["id"])
@@ -392,34 +339,180 @@ def _search_actions_sqlite(db: CatalogDatabase, filters: ActionSearchFilters) ->
         quality = star_quality_rank(star)
         collections = json.loads(row["collections_json"])
         group_key = _diversity_group_key(row["ref"], row["id"], collections)
-        ranked.append((score, row["source_tier"], quality, row["warning_count"], row["ref"], group_key, row["item_json"]))
+        ranked.append(_Hit(row["ref"], score, row["source_tier"], quality, row["warning_count"], group_key))
 
-    ranked.sort(key=lambda entry: (-entry[0], entry[1], -entry[2], entry[3], entry[4]))
-    total = len(ranked)
-    selected = _select_diverse(
-        ranked,
-        limit=filters.limit,
-        max_per_group=_effective_max_per_group(filters),
-        group_key_fn=lambda entry: entry[5],
+    return _ranked_result(db, ranked, filters)
+
+
+class _Hit(NamedTuple):
+    ref: str
+    score: int
+    tier: int
+    quality: int
+    warnings: int
+    group: str
+
+
+def _filter_sql(filters: ActionSearchFilters, clauses: list[str], params: list) -> None:
+    # Directory names are exact identifiers, independent of normalized classify.yaml values.
+    for field in (*_FACET_ORDER, "category", "collection"):
+        requested = getattr(filters, field)
+        if not requested:
+            continue
+        if field in ("category", "collection"):
+            marks = ",".join("?" for _ in requested)
+            clauses.append(f"a.ref IN (SELECT ref FROM action_facets WHERE field=? AND value IN ({marks}))")
+            params.extend([field, *requested])
+        else:
+            norms = [normalize_search_text(v) for v in requested]
+            marks = ",".join("?" for _ in norms)
+            column = "field IN ('source', 'source_root')" if field == "source" else "field=?"
+            clauses.append(f"a.ref IN (SELECT ref FROM action_facets WHERE {column} AND value_norm IN ({marks}))")
+            if field != "source":
+                params.append(field)
+            params.extend(norms)
+
+
+def _lookup_items(catalog: CatalogHandle, refs: list[str]) -> dict[str, ActionCatalogItem]:
+    """Only deserialize rows needed on this page, even for broad full-text searches."""
+    db = _as_db(catalog)
+    if db is None:
+        wanted = set(refs)
+        return {item.ref: item for item in catalog.items if item.ref in wanted}
+    items = {}
+    with closing(db.connect()) as conn:
+        for start in range(0, len(refs), 500):
+            page = refs[start:start + 500]
+            marks = ",".join("?" for _ in page)
+            for row in conn.execute(f"SELECT item_json FROM actions WHERE ref IN ({marks})", page):
+                item = ActionCatalogItem.model_validate_json(row[0])
+                items[item.ref] = item
+    return items
+
+
+def _lookup_tags(catalog: CatalogHandle, refs: list[str]) -> dict[str, TagSet]:
+    db = _as_db(catalog)
+    if db is None or not db.manifest.relation_version:
+        return {
+            ref: set(item.normalized_tags or canonicalize_prompt_tags(positive_text(item)))
+            for ref, item in _lookup_items(catalog, refs).items()
+        }
+    tags = {}
+    with closing(db.connect()) as conn:
+        for start in range(0, len(refs), 500):
+            chunk = refs[start:start + 500]
+            marks = ",".join("?" for _ in chunk)
+            for key, data in conn.execute(
+                f"SELECT ref, normalized_tags_json FROM actions WHERE ref IN ({marks})", chunk
+            ):
+                tags[key] = set(json.loads(data))
+    return tags
+
+
+def _action_page(
+    catalog: CatalogHandle, refs: list[str | None], *, limit: int | None, offset: int,
+    full: bool, fold_threshold: float, tags: dict[str, TagSet] | None = None,
+    exclude_refs: tuple[str, ...] = (), seen_refs: frozenset[str] | None = None,
+    member_refs: list[str] | None = None,
+    group_keys: list[str] | None = None, max_per_group: int | None = None,
+) -> ActionPage:
+    if not 0 < fold_threshold <= 1:
+        raise ValueError("折叠阈值必须大于 0 且不超过 1")
+    if offset < 0 or (limit is not None and limit < 1):
+        raise ValueError("offset 不能为负，limit 必须是正整数")
+    # Keep original indices for collection positions, neighbor distances and scores.
+    # A missing position has no action ref, but its member path can still be paged.
+    manual = {_resolve_ref(catalog, ref) for ref in exclude_refs}
+    excluded_manual = excluded_seen = 0
+    distinct = set() if seen_refs is not None else None
+    eligible = []
+    for index, ref in enumerate(refs):
+        key = member_refs[index] if ref is None and member_refs is not None else ref
+        if key in manual:
+            excluded_manual += 1
+        elif seen_refs is not None and key in seen_refs:
+            excluded_seen += 1
+        else:
+            eligible.append(index)
+            if distinct is not None:
+                distinct.add(key)
+
+    if full:
+        groups = [Group(i) for i in eligible]
+    else:
+        if tags is None:
+            tags = _lookup_tags(catalog, list(dict.fromkeys(refs[i] for i in eligible if refs[i])))
+        groups = group_ranked(refs, tags, fold_threshold, indices=eligible)
+    if group_keys is not None and max_per_group:
+        groups = prioritize_groups(groups, group_keys, max_per_group)
+    selected = groups[offset:offset + limit if limit is not None else None]
+    indices = [g.index for g in selected]
+    indices.extend(i for g in selected for i, _ in g.variants)
+    keys = list(dict.fromkeys(refs[i] for i in indices if refs[i]))
+    return ActionPage(
+        refs=refs, groups=selected, items=_lookup_items(catalog, keys), group_count=len(groups),
+        offset=offset, threshold=None if full else fold_threshold,
+        excluded_manual=excluded_manual, excluded_seen=excluded_seen,
+        distinct_count=len(distinct) if distinct is not None else None,
     )
-    results = [
-        _search_summary(ActionCatalogItem.model_validate(json.loads(item_json)), score)
-        for score, _, _, _, _, _, item_json in selected
-    ]
+
+
+def _resolve_ref(catalog: CatalogHandle, ref: str) -> str:
+    ref = ref.replace("\\", "/").removeprefix("./")
+    db = _as_db(catalog)
+    if db is None:
+        return next((it.ref for it in catalog.items if ref in it.path_aliases), ref)
+    if db.manifest.relation_version:
+        with closing(db.connect()) as conn:
+            row = conn.execute("SELECT action_ref FROM action_aliases WHERE alias_ref=?", (ref,)).fetchone()
+            if row:
+                return row[0]
+    return ref
+
+
+def _group_order(catalog: CatalogHandle, group: str) -> dict[str, int]:
+    db = _as_db(catalog)
+    if db is not None:
+        with closing(db.connect()) as conn:
+            return dict(conn.execute(
+                "SELECT action_ref, MIN(item_order) FROM collection_items "
+                "WHERE collection_ref=? AND has_action GROUP BY action_ref", (group,)
+            ))
+    return {m.action_ref: m.order for c in catalog.collections if c.ref == group
+            for m in reversed(c.items) if m.action_ref}
+
+
+def _ranked_result(catalog: CatalogHandle, hits: list[_Hit], filters: ActionSearchFilters) -> dict:
+    # Group after filtering so an alias outside the requested scope cannot hide a hit.
+    if len(filters.collection) == 1:
+        order = _group_order(catalog, filters.collection[0])
+        hits.sort(key=lambda h: order[h.ref])
+    else:
+        hits.sort(key=lambda h: (-h.score, h.tier, -h.quality, h.warnings, h.ref))
+    page = _action_page(
+        catalog, [h.ref for h in hits], limit=filters.limit, offset=filters.offset,
+        full=filters.full or filters.all_sources, fold_threshold=filters.fold_threshold,
+        exclude_refs=filters.exclude_refs, seen_refs=filters.seen_refs,
+        group_keys=[h.group for h in hits],
+        max_per_group=None if len(filters.collection) == 1 else _effective_max_per_group(filters),
+    )
     return {
         "schema": SEARCH_RESULT_SCHEMA,
-        "catalog_hash": db.manifest.catalog_hash,
-        "total": total,
+        "total": len(hits),
+        **page.metadata,
         "limit": filters.limit,
-        "results": results,
+        "results": [
+            {**_action_result(page.items[hits[group.index].ref]), **page.fields(group)}
+            for group in page.groups
+        ],
     }
 
 
 def _search_actions_memory(catalog: LoadedCatalog, filters: ActionSearchFilters) -> dict[str, Any]:
-    candidates = catalog.items if filters.all_sources else _canonical_items(catalog.items)
+    candidates = catalog.items
     query_tokens = _split_query_tokens(filters.text)
     phrase = clean_fts_text(filters.text)
-    matches: list[tuple[int, int, int, int, str, str, ActionCatalogItem]] = []
+    matches = []
     for item in candidates:
         if not filters.include_empty and not item.action.positive_terms:
             continue
@@ -459,23 +552,16 @@ def _search_actions_memory(catalog: LoadedCatalog, filters: ActionSearchFilters)
             continue
         quality = _star_quality_rank(item.id)
         group_key = _diversity_group_key(item.ref, item.id, item.collections)
-        matches.append((score, item.source_tier, quality, len(item.warnings), item.ref, group_key, item))
-    matches.sort(key=lambda pair: (-pair[0], pair[1], -pair[2], pair[3], pair[4]))
-    total = len(matches)
-    selected = _select_diverse(
-        matches,
-        limit=filters.limit,
-        max_per_group=_effective_max_per_group(filters),
-        group_key_fn=lambda entry: entry[5],
-    )
-    results = [_search_summary(item, score) for score, _, _, _, _, _, item in selected]
-    return {
-        "schema": SEARCH_RESULT_SCHEMA,
-        "catalog_hash": catalog.manifest.catalog_hash,
-        "total": total,
-        "limit": filters.limit,
-        "results": results,
-    }
+        matches.append(_Hit(item.ref, score, item.source_tier, quality, len(item.warnings), group_key))
+    return _ranked_result(catalog, matches, filters)
+
+
+def _get_action(catalog: CatalogHandle, ref: str) -> ActionCatalogItem:
+    key = _resolve_ref(catalog, ref)
+    item = _lookup_items(catalog, [key]).get(key)
+    if item is None:
+        raise KeyError(f"action ref not found: {ref}")
+    return item
 
 
 def show_action(
@@ -484,68 +570,28 @@ def show_action(
     *,
     compact: bool = False,
 ) -> dict[str, Any]:
+    item = _get_action(catalog, ref)
+    if compact:
+        return {"schema": "tags-machine-core.action-show-result/v1", **_action_result(item)}
+
+    # Explicit raw inspection is kept separate from prompt selection.
+    ref = item.ref
+    manifest = catalog.manifest
     db = _as_db(catalog)
     if db is not None:
-        conn = db.connect()
-        try:
-            row = conn.execute("SELECT item_json FROM actions WHERE ref = ?", (ref,)).fetchone()
-            if row is None:
-                raise KeyError(f"action ref not found: {ref}")
-            item = ActionCatalogItem.model_validate(json.loads(row["item_json"]))
-            warn_rows = conn.execute(
-                "SELECT ref, file, code, message, details_json FROM warnings WHERE ref = ? ORDER BY id",
-                (ref,),
-            ).fetchall()
+        with closing(db.connect()) as conn:
             source_warnings = [
                 CatalogWarning(
-                    ref=w["ref"],
-                    file=w["file"],
-                    code=w["code"],
-                    message=w["message"],
+                    ref=w["ref"], file=w["file"], code=w["code"], message=w["message"],
                     details=json.loads(w["details_json"]),
                 )
-                for w in warn_rows
+                for w in conn.execute(
+                    "SELECT ref, file, code, message, details_json FROM warnings WHERE ref = ? ORDER BY id",
+                    (ref,),
+                )
             ]
-        finally:
-            conn.close()
-        manifest = db.manifest
     else:
-        assert isinstance(catalog, LoadedCatalog)
-        item = next((candidate for candidate in catalog.items if candidate.ref == ref), None)
-        if item is None:
-            raise KeyError(f"action ref not found: {ref}")
         source_warnings = [warning for warning in catalog.warnings if warning.ref == ref]
-        manifest = catalog.manifest
-
-    if compact:
-        description = None if is_boilerplate_description(item.action.description) else item.action.description
-        payload: dict[str, Any] = {
-            "schema": "tags-machine-core.action-show-result/v1",
-            "catalog_hash": manifest.catalog_hash,
-            "ref": item.ref,
-            "id": item.id,
-            "name": item.action.name,
-            "source_group": item.source.group,
-            "source_tier": "new" if item.source_tier == 0 else "legacy",
-            "tag_count": item.tag_count or len(item.action.positive_terms),
-            "classification": item.classification.model_dump(mode="json"),
-            "character_scope": item.action.character_scope,
-            "clothing_state": item.action.clothing_state,
-            "positive": item.action.positive_text or ", ".join(item.action.positive_terms),
-            "negative": item.action.negative_text,
-            "collections": item.collections,
-            "aliases": item.aliases,
-            "warnings": item.warnings,
-        }
-        star = item.star_rating or extract_star_rating(item.id)
-        if star:
-            payload["star_rating"] = star
-        hygiene = _hygiene_notes(item)
-        if hygiene:
-            payload["hygiene_notes"] = hygiene
-        if description:
-            payload["description"] = description
-        return payload
 
     action_root = _lexical_abspath(Path(manifest.action_root))
     dynamic_warnings: list[CatalogWarning] = []
@@ -578,6 +624,8 @@ def show_action(
         "meta": meta if isinstance(meta, dict) else {},
         "tags_text": tags_text,
         "collections": item.collections,
+        "categories": item.categories,
+        "memberships": [m.model_dump() for m in item.memberships],
         "warnings": [
             warning.model_dump(mode="json") for warning in [*source_warnings, *dynamic_warnings]
         ],
@@ -614,7 +662,6 @@ def list_collections(
         finally:
             conn.close()
         raw_cols = [(r["search_text"], CatalogCollection.model_validate(json.loads(r["collection_json"]))) for r in rows]
-        catalog_hash = db.manifest.catalog_hash
     else:
         assert isinstance(catalog, LoadedCatalog)
         raw_cols = [
@@ -625,7 +672,6 @@ def list_collections(
             for c in catalog.collections
             if (not kind or c.kind == kind.strip().casefold()) and (include_empty or c.indexed_member_count > 0)
         ]
-        catalog_hash = catalog.manifest.catalog_hash
 
     domain_norms = {normalize_search_text(v) for item in (domain or []) for v in str(item).split(",") if v.strip()}
     cast_norms = {normalize_search_text(v) for item in (cast or []) for v in str(item).split(",") if v.strip()}
@@ -669,11 +715,24 @@ def list_collections(
     ]
     return {
         "schema": COLLECTION_LIST_SCHEMA,
-        "catalog_hash": catalog_hash,
         "total": total,
         "limit": limit,
         "results": results,
     }
+
+
+def _read_collection(catalog: CatalogHandle, ref: str) -> CatalogCollection:
+    db = _as_db(catalog)
+    if db is not None:
+        with closing(db.connect()) as conn:
+            row = conn.execute("SELECT collection_json FROM collections WHERE ref = ?", (ref,)).fetchone()
+            if row is not None:
+                return CatalogCollection.model_validate_json(row["collection_json"])
+    else:
+        for collection in catalog.collections:
+            if collection.ref == ref:
+                return collection
+    raise KeyError(f"collection ref not found: {ref}")
 
 
 def show_collection(
@@ -682,267 +741,229 @@ def show_collection(
     *,
     limit: int | None = None,
     offset: int = 0,
+    full: bool = False,
+    fold_threshold: float = DEFAULT_FOLD_THRESHOLD,
+    exclude_refs: tuple[str, ...] = (),
+    seen_refs: frozenset[str] | None = None,
 ) -> dict[str, Any]:
-    if limit is not None and limit < 1:
-        raise ValueError("show-collection limit must be at least 1")
-    if offset < 0:
-        raise ValueError("show-collection offset cannot be negative")
-
-    db = _as_db(catalog)
-    if db is not None:
-        conn = db.connect()
-        try:
-            row = conn.execute("SELECT collection_json FROM collections WHERE ref = ?", (ref,)).fetchone()
-            if row is None:
-                raise KeyError(f"collection ref not found: {ref}")
-            col = CatalogCollection.model_validate(json.loads(row["collection_json"]))
-            selected = col.items[offset:] if limit is None else col.items[offset : offset + limit]
-            action_refs = [ci.action_ref for ci in selected if ci.action_ref]
-            previews: dict[str, str] = {}
-            if action_refs:
-                placeholders = ", ".join("?" for _ in action_refs)
-                for arow in conn.execute(
-                    f"SELECT ref, positive_text FROM actions WHERE ref IN ({placeholders})",
-                    action_refs,
-                ):
-                    previews[arow["ref"]] = _positive_preview_from_text(arow["positive_text"])
-        finally:
-            conn.close()
-        catalog_hash = db.manifest.catalog_hash
-    else:
-        assert isinstance(catalog, LoadedCatalog)
-        col = next((c for c in catalog.collections if c.ref == ref), None)
-        if col is None:
-            raise KeyError(f"collection ref not found: {ref}")
-        selected = col.items[offset:] if limit is None else col.items[offset : offset + limit]
-        item_map = {i.ref: i for i in catalog.items}
-        previews = {
-            ci.action_ref: _positive_preview(item_map[ci.action_ref])
-            for ci in selected
-            if ci.action_ref and ci.action_ref in item_map
-        }
-        catalog_hash = catalog.manifest.catalog_hash
-
-    total_items = len(col.items)
-    truncated = (offset + len(selected)) < total_items
+    col = _read_collection(catalog, ref)
+    page = _action_page(
+        catalog, [member.action_ref for member in col.items], limit=limit, offset=offset,
+        full=full, fold_threshold=fold_threshold,
+        exclude_refs=exclude_refs, seen_refs=seen_refs,
+        member_refs=[member.member_ref for member in col.items],
+    )
+    rows = []
+    for group in page.groups:
+        member = col.items[group.index]
+        row = member.model_dump(exclude={"name"})
+        if member.action_ref is not None:
+            action = _action_result(page.items[member.action_ref])
+            # The ordered member already exposes the original ref as action_ref.
+            del action["ref"]
+            row.update(action)
+            row.update(page.fields(group))
+        rows.append(row)
     return {
         "schema": COLLECTION_SHOW_SCHEMA,
-        "catalog_hash": catalog_hash,
         "ref": col.ref,
         "kind": col.kind,
         "member_count": col.member_count,
         "indexed_member_count": col.indexed_member_count,
-        "offset": offset,
+        **page.metadata,
         "limit": limit,
-        "returned_count": len(selected),
-        "truncated": truncated,
         "domains": col.domains,
         "casts": col.casts,
         "poses": col.poses,
         "tones": col.tones,
         "flags": col.flags,
-        "items": [
-            {
-                "order": ci.order,
-                "name": ci.name,
-                "member_ref": ci.member_ref,
-                "action_ref": ci.action_ref,
-                "has_action": ci.has_action,
-                **({"positive_preview": previews[ci.action_ref]} if ci.action_ref and ci.action_ref in previews else {}),
-            }
-            for ci in selected
-        ],
+        "items": rows,
     }
 
 
-def find_similar_actions(
-    catalog: CatalogHandle,
-    *,
-    ref: str | None = None,
-    tags: str | None = None,
-    min_sim: float = 0.40,
-    max_sim: float = 1.0,
-    limit: int = 10,
-    cross_collection: bool = False,
-    all_sources: bool = False,
+def list_categories(
+    catalog: CatalogHandle, *, source=None, cast=None, domain=None, collection=None,
+    text: str | None = None, limit: int = 30, offset: int = 0,
 ) -> dict[str, Any]:
-    """基于规范化去权排序 tag 集合的精确 Jaccard 相似度检索（替代构图查找 / 入库查重）。"""
+    """Count matching physical members, including nodes with identical prompts."""
+    filters = ActionSearchFilters(source=source, cast=cast, domain=domain, collection=collection,
+                                  limit=limit, offset=offset)
+    db = _as_db(catalog)
+    counts = Counter()
+    if db is not None:
+        conditions = ["f.field='category'", "a.has_positive=1"]
+        params: list = []
+        _filter_sql(filters, conditions, params)
+        with closing(db.connect()) as conn:
+            counts.update(dict(conn.execute(
+                "SELECT f.value,COUNT(*) FROM action_facets f JOIN actions a ON f.ref=a.ref "
+                "WHERE " + " AND ".join(conditions) + " GROUP BY f.value", params
+            )))
+    else:
+        for item in catalog.items:
+            if item.action.positive_terms and _matches_filters(item, filters):
+                counts.update(item.categories)
+    tokens = _split_query_tokens(text)
+    matches = [(ref, n) for ref, n in counts.items() if all(t in clean_fts_text(ref) for t in tokens)]
+    matches.sort(key=lambda kv: (-kv[1], kv[0]))
+    return {
+        "schema": "tags-machine-core.action-categories/v1",
+        "total": len(matches), "offset": offset, "limit": limit,
+        "results": [{"ref": ref, "member_count": n} for ref, n in matches[offset:offset + limit]],
+    }
+
+
+def related_actions(
+    catalog: CatalogHandle, ref: str, *, by: str | None = None, neighbors: int | None = None,
+    collection: str | None = None, limit: int | None = 10, offset: int = 0,
+    full: bool = False, fold_threshold: float = DEFAULT_FOLD_THRESHOLD,
+    exclude_refs: tuple[str, ...] = (), seen_refs: frozenset[str] | None = None,
+) -> dict[str, Any]:
+    if by not in (None, "collection", "category") or (not by and neighbors is None):
+        raise ValueError("related 请指定 --by category|collection 或 --neighbors N")
+    if neighbors is not None and (neighbors < 1 or by == "category"):
+        raise ValueError("--neighbors 必须为正整数，只能用于动作组")
+    target = _get_action(catalog, ref)
+    ref = target.ref
+    if collection and collection not in target.collections:
+        raise ValueError(f"{ref} 不在动作组 {collection} 中")
+    groups = [collection] if collection else target.collections
+    related = {
+        "schema": "tags-machine-core.action-related/v1",
+        "query_ref": ref, "by": by or "collection", "limit": limit,
+    }
+    if neighbors is None:
+        keys = target.categories if by == "category" else groups
+        if not keys:
+            empty = _action_page(
+                catalog, [], limit=limit, offset=offset, full=full, fold_threshold=fold_threshold,
+                exclude_refs=exclude_refs, seen_refs=seen_refs,
+            )
+            return {**related, **empty.metadata, "total": 0, "results": []}
+        filters = ActionSearchFilters(
+            category=keys if by == "category" else [],
+            collection=groups if by == "collection" or collection else [],
+            exclude_ref=ref, exclude_refs=exclude_refs, seen_refs=seen_refs, limit=limit,
+            offset=offset, full=full, fold_threshold=fold_threshold,
+        )
+        return {**search_actions(catalog, filters), **related}
+
+    # Compute each window against the original positions, including holes and repeated anchors.
+    windows = []
+    for name in groups:
+        members = _read_collection(catalog, name).items
+        for i, anchor in enumerate(members):
+            if anchor.action_ref != ref:
+                continue
+            for row in members[max(i - neighbors, 0):i + neighbors + 1]:
+                if row.order != anchor.order and row.has_action:
+                    windows.append((name, anchor.order, row))
+    page = _action_page(
+        catalog, [row.action_ref for _, _, row in windows], offset=offset, limit=limit,
+        full=full, fold_threshold=fold_threshold,
+        exclude_refs=exclude_refs, seen_refs=seen_refs,
+    )
+    results = []
+    for group in page.groups:
+        name, anchor, row = windows[group.index]
+        results.append({
+            **_action_result(page.items[row.action_ref]),
+            "collection": name, "anchor_position": anchor, "position": row.order,
+            "distance": row.order - anchor, "member_ref": row.member_ref,
+            **page.fields(group),
+        })
+    return {**related, **page.metadata, "total": len(windows), "results": results}
+
+
+class _SimilarHit(NamedTuple):
+    similarity: float
+    tier: int
+    quality: int
+    ref: str
+    tags: TagSet
+
+
+def _similar_candidates(catalog: CatalogHandle, filters: ActionSearchFilters):
+    db = _as_db(catalog)
+    if db is not None:
+        clauses = ["a.has_positive=1"]
+        params: list = []
+        _filter_sql(filters, clauses, params)
+        with closing(db.connect()) as conn:
+            v2 = _has_v2_columns(conn)
+            sql = (
+                "SELECT a.ref, a.id, a.source_tier, a.collections_json, "
+                + ("a.star_rating, a.normalized_tags_json" if v2 else "a.positive_text")
+                + " FROM actions a WHERE " + " AND ".join(clauses)
+            )
+            for row in conn.execute(sql, params):
+                tags = (json.loads(row["normalized_tags_json"]) if v2
+                        else canonicalize_prompt_tags(row["positive_text"]))
+                star = row["star_rating"] if v2 else extract_star_rating(row["id"])
+                yield row["ref"], row["source_tier"], star, json.loads(row["collections_json"]), set(tags)
+    else:
+        for item in catalog.items:
+            if not positive_text(item) or not _matches_filters(item, filters):
+                continue
+            tags = item.normalized_tags or canonicalize_prompt_tags(positive_text(item))
+            star = item.star_rating or extract_star_rating(item.id)
+            yield item.ref, item.source_tier, star, item.collections, set(tags)
+
+
+def find_similar_actions(
+    catalog: CatalogHandle, *, ref: str | None = None, tags: str | None = None,
+    min_sim: float | None = None, max_sim: float = 1.0, limit: int | None = 10,
+    cross_collection: bool = False, all_sources: bool = False, mode: str = "similar",
+    fold_threshold: float = DEFAULT_FOLD_THRESHOLD, offset: int = 0, full: bool = False,
+    exclude_refs: tuple[str, ...] = (), seen_refs: frozenset[str] | None = None,
+    source=None, collection=None, category=None,
+) -> dict[str, Any]:
+    """Score against the input first, then group the matching actions independently."""
     if bool(ref) == bool(tags):
         raise ValueError("similar 需要且仅能指定 <ref> 或 --tags 之一")
-    if not (0.0 <= min_sim <= 1.0) or not (0.0 <= max_sim <= 1.0) or min_sim > max_sim:
+    if mode not in ("similar", "diverse", "duplicate"):
+        raise ValueError("无效的相似检索模式")
+    if min_sim is None:
+        min_sim = 0.80 if mode == "duplicate" else 0.40
+    if not 0 <= min_sim <= max_sim <= 1:
         raise ValueError("min_sim / max_sim 需在 [0, 1] 之间且 min_sim <= max_sim")
-    if limit < 1:
-        raise ValueError("similar limit must be at least 1")
-
-    db = _as_db(catalog)
-    query_collections: set[str] = set()
-    query_tags: set[str]
-
-    if db is not None:
-        conn = db.connect()
-        try:
-            has_v2 = _has_v2_columns(conn)
-            if ref:
-                qrow = conn.execute(
-                    "SELECT positive_text, collections_json"
-                    + (", normalized_tags_json" if has_v2 else "")
-                    + " FROM actions WHERE ref = ?",
-                    (ref,),
-                ).fetchone()
-                if qrow is None:
-                    raise KeyError(f"action ref not found: {ref}")
-                query_collections = set(json.loads(qrow["collections_json"]))
-                if has_v2:
-                    query_tags = set(json.loads(qrow["normalized_tags_json"]))
-                else:
-                    query_tags = set(canonicalize_prompt_tags(qrow["positive_text"]))
-            else:
-                query_tags = set(canonicalize_prompt_tags(tags))
-
-            where = ["has_positive = 1"]
-            if not all_sources:
-                where.append("is_canonical = 1")
-            select_cols = (
-                "ref, id, name, source_group, source_tier, positive_text, collections_json"
-                + (", star_rating, tag_count, has_classify, has_legacy_syntax, has_style_noise, normalized_tags_json" if has_v2 else "")
-            )
-            rows = conn.execute(f"SELECT {select_cols} FROM actions WHERE " + " AND ".join(where)).fetchall()
-        finally:
-            conn.close()
-        catalog_hash = db.manifest.catalog_hash
-        candidates_iter = []
-        for r in rows:
-            if ref and r["ref"] == ref:
-                continue
-            cols = json.loads(r["collections_json"])
-            if cross_collection and query_collections and (query_collections & set(cols)):
-                continue
-            cand_tags = set(json.loads(r["normalized_tags_json"])) if has_v2 else set(canonicalize_prompt_tags(r["positive_text"]))
-            star = r["star_rating"] if has_v2 else extract_star_rating(r["id"])
-            hygiene: list[str] = []
-            if has_v2:
-                if r["has_legacy_syntax"]:
-                    hygiene.append("legacy_syntax")
-                if r["has_style_noise"]:
-                    hygiene.append("style_noise")
-                if not r["has_classify"]:
-                    hygiene.append("missing_classify")
-            candidates_iter.append(
-                (
-                    r["ref"],
-                    r["name"],
-                    r["source_group"],
-                    r["source_tier"],
-                    star,
-                    r["tag_count"] if has_v2 else len(cand_tags),
-                    hygiene,
-                    cols,
-                    r["positive_text"],
-                    cand_tags,
-                )
-            )
+    filters = ActionSearchFilters(source=source, collection=collection, category=category)
+    groups: set[str] = set()
+    if ref:
+        item = _get_action(catalog, ref)
+        ref = item.ref
+        groups = set(item.collections)
+        query_tags = set(item.normalized_tags or canonicalize_prompt_tags(positive_text(item)))
     else:
-        assert isinstance(catalog, LoadedCatalog)
-        catalog_hash = catalog.manifest.catalog_hash
-        if ref:
-            target = next((i for i in catalog.items if i.ref == ref), None)
-            if target is None:
-                raise KeyError(f"action ref not found: {ref}")
-            query_collections = set(target.collections)
-            query_tags = set(target.normalized_tags or canonicalize_prompt_tags(target.action.positive_text or target.action.positive_terms))
-        else:
-            query_tags = set(canonicalize_prompt_tags(tags))
-        pool = catalog.items if all_sources else _canonical_items(catalog.items)
-        candidates_iter = []
-        for item in pool:
-            if ref and item.ref == ref:
-                continue
-            if not item.action.positive_terms and not item.action.positive_text:
-                continue
-            if cross_collection and query_collections and (query_collections & set(item.collections)):
-                continue
-            cand_tags = set(item.normalized_tags or canonicalize_prompt_tags(item.action.positive_text or item.action.positive_terms))
-            candidates_iter.append(
-                (
-                    item.ref,
-                    item.action.name,
-                    item.source.group,
-                    item.source_tier,
-                    item.star_rating or extract_star_rating(item.id),
-                    item.tag_count or len(item.action.positive_terms),
-                    _hygiene_notes(item),
-                    item.collections,
-                    item.action.positive_text or ", ".join(item.action.positive_terms),
-                    cand_tags,
-                )
-            )
+        query_tags = set(canonicalize_prompt_tags(tags))
 
-    if not query_tags:
-        return {
-            "schema": SIMILAR_RESULT_SCHEMA,
-            "catalog_hash": catalog_hash,
-            "query_ref": ref,
-            "query_tag_count": 0,
-            "min_sim": min_sim,
-            "max_sim": max_sim,
-            "total": 0,
-            "limit": limit,
-            "results": [],
-        }
-
-    q_len = len(query_tags)
-    scored: list[tuple[float, int, int, str, dict[str, Any]]] = []
-    for (
-        cand_ref,
-        cand_name,
-        cand_group,
-        cand_tier,
-        cand_star,
-        cand_tag_count,
-        cand_hygiene,
-        cand_cols,
-        cand_pos_text,
-        cand_tags,
-    ) in candidates_iter:
-        if not cand_tags:
-            continue
-        inter_count = len(query_tags & cand_tags)
-        if inter_count == 0:
-            continue
-        union_count = q_len + len(cand_tags) - inter_count
-        sim = inter_count / union_count
-        if sim < min_sim - 1e-9 or sim > max_sim + 1e-9:
-            continue
-        entry: dict[str, Any] = {
-            "similarity": round(sim, 4),
-            "shared_count": inter_count,
-            "ref": cand_ref,
-            "name": cand_name,
-            "source_group": cand_group,
-            "tag_count": cand_tag_count,
-            "collections": cand_cols,
-            "positive_preview": _positive_preview_from_text(cand_pos_text),
-            "only_in_query": sorted(query_tags - cand_tags)[:6],
-            "only_in_candidate": sorted(cand_tags - query_tags)[:6],
-        }
-        if cand_star:
-            entry["star_rating"] = cand_star
-        if cand_hygiene:
-            entry["hygiene_notes"] = cand_hygiene
-        scored.append((sim, cand_tier, star_quality_rank(cand_star), cand_ref, entry))
-
-    scored.sort(key=lambda item: (-item[0], item[1], -item[2], item[3]))
-    total = len(scored)
+    scored: list[_SimilarHit] = []
+    if query_tags:
+        for key, tier, star, cols, candidate in _similar_candidates(catalog, filters):
+            if key == ref or (cross_collection and groups.intersection(cols)):
+                continue
+            sim = jaccard(query_tags, candidate)
+            if sim and min_sim - 1e-9 <= sim <= max_sim + 1e-9:
+                scored.append(_SimilarHit(sim, tier, star_quality_rank(star), key, candidate))
+    scored.sort(key=lambda r: (-r.similarity, r.tier, -r.quality, r.ref))
+    page = _action_page(
+        catalog, [row.ref for row in scored], limit=limit, offset=offset,
+        full=full or all_sources, fold_threshold=fold_threshold, tags={row.ref: row.tags for row in scored},
+        exclude_refs=exclude_refs, seen_refs=seen_refs,
+    )
+    results = []
+    for group in page.groups:
+        row = scored[group.index]
+        results.append({
+            **_action_result(page.items[row.ref]),
+            "similarity": round(row.similarity, 4),
+            **page.fields(group),
+        })
     return {
         "schema": SIMILAR_RESULT_SCHEMA,
-        "catalog_hash": catalog_hash,
-        "query_ref": ref,
-        "query_tag_count": q_len,
-        "min_sim": min_sim,
-        "max_sim": max_sim,
-        "total": total,
-        "limit": limit,
-        "results": [entry for _, _, _, _, entry in scored[:limit]],
+        "query_ref": ref, "query_tag_count": len(query_tags),
+        "min_sim": min_sim, "max_sim": max_sim, "total": len(scored),
+        "limit": limit, **page.metadata, "results": results,
     }
 
 
@@ -981,6 +1002,17 @@ def catalog_status(config: KnowledgeBaseConfig) -> dict[str, Any]:
             stats["new_count"] = conn.execute("SELECT COUNT(*) FROM actions WHERE source_group = 'new'").fetchone()[0]
             stats["legacy_st_count"] = conn.execute("SELECT COUNT(*) FROM actions WHERE source_group != 'new'").fetchone()[0]
             stats["canonical_count"] = conn.execute("SELECT COUNT(*) FROM actions WHERE is_canonical = 1").fetchone()[0]
+            stats["searchable_count"] = conn.execute(
+                "SELECT COUNT(*) FROM actions WHERE is_canonical AND has_positive"
+            ).fetchone()[0]
+            stats["legacy_count"] = conn.execute("SELECT COUNT(*) FROM actions WHERE source_group='legacy'").fetchone()[0]
+            if manifest.relation_version:
+                stats["category_count"] = conn.execute("SELECT COUNT(*) FROM categories").fetchone()[0]
+                stats["path_alias_count"] = conn.execute("SELECT COUNT(*) FROM action_aliases").fetchone()[0]
+                stats["story_count"] = conn.execute("SELECT COUNT(*) FROM collections WHERE kind='story'").fetchone()[0]
+                stats["unmapped_members"] = conn.execute(
+                    "SELECT COUNT(*) FROM collection_items WHERE NOT has_action"
+                ).fetchone()[0]
             stats["stn_indexed"] = conn.execute("SELECT COUNT(*) FROM collections WHERE kind = 'stn' AND indexed_member_count > 0").fetchone()[0]
             stats["stn_total"] = conn.execute("SELECT COUNT(*) FROM collections WHERE kind = 'stn'").fetchone()[0]
             stats["st_indexed"] = conn.execute("SELECT COUNT(*) FROM collections WHERE kind = 'st' AND indexed_member_count > 0").fetchone()[0]
@@ -1012,10 +1044,15 @@ def catalog_status(config: KnowledgeBaseConfig) -> dict[str, Any]:
         created_ts = None
 
     action_root = _lexical_abspath(config.action_root)
-    new_dir = action_root / "new"
-    manifest_view = action_root / "category_view_manifest.json"
+    if not manifest.relation_version or manifest.originals_only != config.originals_only:
+        stale_reasons.append("需重建动作来源和关系索引")
+    paths = {"new_dir": "new", "category_view_manifest": "category_view_manifest.json"}
+    if config.originals_only:
+        paths.update(legacy_dir="legacy", legacy_manifest="legacy_manifest.json",
+                     legacy_category_view_manifest="legacy_category_view_manifest.json")
     source_mtimes: dict[str, str] = {}
-    for label, path in (("new_dir", new_dir), ("category_view_manifest", manifest_view)):
+    for label, name in paths.items():
+        path = action_root / name
         if path.exists():
             mt = path.stat().st_mtime
             source_mtimes[label] = datetime.fromtimestamp(mt, tz=UTC).isoformat()
@@ -1030,6 +1067,9 @@ def catalog_status(config: KnowledgeBaseConfig) -> dict[str, Any]:
         "schema": KB_STATUS_SCHEMA,
         "exists": True,
         "storage_format": manifest.storage_format,
+        "relation_version": manifest.relation_version,
+        "originals_only": manifest.originals_only,
+        "skipped_unclassified": manifest.skipped_unclassified,
         "catalog_hash": manifest.catalog_hash,
         "created_at": manifest.created_at,
         "catalog_dir": str(store.catalog_dir),
@@ -1138,6 +1178,8 @@ def _effective_max_per_group(filters: ActionSearchFilters) -> int | None:
     if filters.max_per_group is None:
         return None
     if len(filters.source) == 1 and normalize_search_text(filters.source[0]) not in {
+        "legacy",
+        "action legacy",
         "new",
         "action new",
         "legacy action folders",
@@ -1146,101 +1188,36 @@ def _effective_max_per_group(filters: ActionSearchFilters) -> int | None:
     return filters.max_per_group
 
 
-def _select_diverse(
-    ranked: list[Any],
-    *,
-    limit: int,
-    max_per_group: int | None,
-    group_key_fn,
-) -> list[Any]:
-    if max_per_group is None:
-        return ranked[:limit]
-    primary: list[Any] = []
-    overflow: list[Any] = []
-    counts: Counter[str] = Counter()
-    for entry in ranked:
-        key = group_key_fn(entry)
-        if counts[key] < max_per_group:
-            counts[key] += 1
-            primary.append(entry)
-            if len(primary) >= limit:
-                return primary
-        else:
-            overflow.append(entry)
-    if len(primary) < limit and overflow:
-        primary.extend(overflow[: limit - len(primary)])
-    return primary
-
-
-def _is_preview_noise_tag(tag: str) -> bool:
-    norm = clean_fts_text(tag)
-    if not norm:
-        return True
-    if norm in _PREVIEW_NOISE_EXACT:
-        return True
-    if _PREVIEW_YEAR_RE.match(norm):
-        return True
-    return False
-
-
-def _format_preview_terms(terms: list[str]) -> str:
-    if not terms:
-        return ""
-    filtered = [t for t in terms if not _is_preview_noise_tag(t)]
-    chosen = filtered or terms
-    sliced = chosen[:_PREVIEW_MAX_TERMS]
-    text = ", ".join(sliced)
-    if len(chosen) > _PREVIEW_MAX_TERMS:
-        text += ", ..."
-    if len(text) > _PREVIEW_MAX_CHARS:
-        text = text[: _PREVIEW_MAX_CHARS - 3].rstrip(" ,") + "..."
-    return text
-
-
-def _positive_preview(item: ActionCatalogItem) -> str:
-    if item.action.positive_terms:
-        return _format_preview_terms(item.action.positive_terms)
-    return _positive_preview_from_text(item.action.positive_text)
-
-
-def _positive_preview_from_text(text: str) -> str:
-    if not text:
-        return ""
-    parts = [p.strip() for p in text.split(",") if p.strip()]
-    return _format_preview_terms(parts)
-
-
-def _search_summary(item: ActionCatalogItem, score: int) -> dict[str, Any]:
-    description = None if is_boilerplate_description(item.action.description) else item.action.description
-    summary: dict[str, Any] = {
-        "score": score,
+def _action_result(item: ActionCatalogItem) -> dict[str, Any]:
+    """The same public action fields for every query, independent of grouping."""
+    memberships = [
+        {"ref": m.ref, "position": m.position, "total": m.total}
+        for m in item.memberships
+    ]
+    result = {
         "ref": item.ref,
-        "id": item.id,
-        "name": item.action.name,
-        "description": description,
-        "source": item.source.model_dump(mode="json"),
-        "tag_count": item.tag_count or len(item.action.positive_terms),
+        "positive": positive_text(item),
         "classification": item.classification.model_dump(mode="json"),
         "character_scope": item.action.character_scope,
-        "positive_preview": _positive_preview(item),
-        "collections": item.collections,
-        "alias_group": item.alias_group,
-        "canonical_ref": item.canonical_ref,
-        "aliases": item.aliases,
-        "warnings": item.warnings,
+        "clothing_state": item.action.clothing_state,
+        "categories": item.categories,
+        # Catalogs built before position tracking only have the group names.
+        "memberships": memberships or [{"ref": name} for name in item.collections],
     }
-    star = item.star_rating or extract_star_rating(item.id)
-    if star:
-        summary["star_rating"] = star
-    hygiene = _hygiene_notes(item)
-    if hygiene:
-        summary["hygiene_notes"] = hygiene
-    if item.action.clothing_state:
-        summary["clothing_state"] = item.action.clothing_state
-    return summary
+    if star := item.star_rating or extract_star_rating(item.id):
+        result["star_rating"] = star
+    if notes := _hygiene_notes(item):
+        result["hygiene_notes"] = notes
+    return result
 
 
 def _matches_filters(item: ActionCatalogItem, filters: ActionSearchFilters) -> bool:
+    if filters.exclude_ref == item.ref:
+        return False
+    if filters.category and not set(filters.category).intersection(item.categories):
+        return False
+    if filters.collection and not set(filters.collection).intersection(item.collections):
+        return False
     subtype_values = list(item.classification.subtype)
     for values in item.classification.subtype.values():
         subtype_values.extend(values)

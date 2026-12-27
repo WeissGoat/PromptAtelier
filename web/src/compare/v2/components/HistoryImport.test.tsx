@@ -1,11 +1,12 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { apiPost } from "../../../api/client";
-import { type HistoryController } from "../useCustomHistory";
+import { apiGet, apiPost } from "../../../api/client";
+import { filterRetiredHistory, type HistoryController } from "../useCustomHistory";
 import { HistoryImport } from "./HistoryImport";
 
 vi.mock("../../../api/client", async importOriginal => ({
   ...(await importOriginal<typeof import("../../../api/client")>()),
+  apiGet: vi.fn(),
   apiPost: vi.fn(),
 }));
 
@@ -27,6 +28,21 @@ describe("Custom 历史预览", () => {
     Object.defineProperty(HTMLDialogElement.prototype, "close", { configurable: true, value() { this.open = false; } });
   });
   afterEach(() => { cleanup(); vi.clearAllMocks(); });
+
+  it("suppresses a fully retired reminder from an older server and keeps new groups visible", async () => {
+    const listing = history.listing!;
+    vi.mocked(apiGet).mockResolvedValue({ retiredHistoryCases: { x: { row: { run: "compare_test" } } } });
+    const current = { ...listing, retirementsApplied: true };
+    expect(await filterRetiredHistory(current)).toBe(current);
+    expect(apiGet).not.toHaveBeenCalled();
+    expect(await filterRetiredHistory(listing)).toMatchObject({ pendingRuns: 0, groups: [] });
+    const more = { ...listing, pendingRuns: 2, groups: [{ ...listing.groups[0], runs: 2, rows: 2, newRows: 2 }] };
+    expect(await filterRetiredHistory(more)).toBe(more);
+    const other = { ...listing, groups: [{ ...listing.groups[0], key: "different" }] };
+    expect(await filterRetiredHistory(other)).toBe(other);
+    vi.mocked(apiGet).mockRejectedValueOnce(new Error("index unavailable"));
+    expect(await filterRetiredHistory(listing)).toBe(listing);
+  });
 
   it("shows the validated direction and waits for confirmation before saving", async () => {
     vi.mocked(apiPost).mockResolvedValueOnce(preview).mockResolvedValueOnce({ artistId: "artist", experimentId: "exp" });

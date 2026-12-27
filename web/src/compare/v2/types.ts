@@ -71,6 +71,7 @@ export type CompareIndexV2 = {
   schema: string;
   artists: CompareArtist[];
   experiments: CompareExperimentSummary[];
+  reviewedExperimentIds?: string[];
   external_roots: string[];
   legacy_migrated: boolean;
   legacy_backup_path?: string | null;

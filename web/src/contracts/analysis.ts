@@ -127,27 +127,34 @@ export function parseBlockKey(key: string): BlockKey {
   return { kind: kind === "negative" ? "negative" : "positive", character: character || null };
 }
 
-/** 块的显示顺序：主提示词 → c1 → c2 …，每组正向在前、负面在后。 */
-export function orderBlockKeys(keys: string[], characterOrder: string[]): string[] {
-  const rank = (key: string) => {
-    const { kind, character } = parseBlockKey(key);
-    const group = character == null ? -1 : characterOrder.includes(character) ? characterOrder.indexOf(character) : characterOrder.length;
-    return [group, character ?? "", kind === "positive" ? 0 : 1] as const;
-  };
-  return [...keys].sort((a, b) => {
-    const [ga, ca, ka] = rank(a);
-    const [gb, cb, kb] = rank(b);
-    return ga - gb || ca.localeCompare(cb) || ka - kb;
-  });
+/** 与后端 frame_character_prompts 一致，帧头优先于顶层节点。 */
+export function frameCharacterOrder(frame: ContractFrame, sources: ContractSources): string[] {
+  return [...new Set([...frame.characters, ...Object.keys(sources.characters)])];
 }
 
-/** 本帧写了 ```positive cN 的角色，按契约角色顺序。 */
+function orderedCharacters(keys: string[], characterOrder: string[]): string[] {
+  const order = new Set(characterOrder);
+  for (const key of keys) {
+    const { kind, character } = parseBlockKey(key);
+    if (kind === "positive" && character) order.add(character);
+  }
+  return [...order];
+}
+
+/** 主提示词在前，未声明的角色按正向块出现顺序追加，每组正向在负面之前。 */
+export function orderBlockKeys(keys: string[], characterOrder: string[]): string[] {
+  const ranks = new Map(orderedCharacters(keys, characterOrder).map((id, index) => [id, index]));
+  const rank = (key: string) => {
+    const { kind, character } = parseBlockKey(key);
+    const group = character == null ? -1 : ranks.get(character) ?? ranks.size;
+    return group * 2 + (kind === "positive" ? 0 : 1);
+  };
+  return [...keys].sort((a, b) => rank(a) - rank(b));
+}
+
+/** 本帧写了 ```positive cN 的角色，按提交顺序。 */
 export function blockCharacters(prompts: Record<string, string>, characterOrder: string[]): string[] {
-  const ids = Object.keys(prompts)
-    .map(parseBlockKey)
-    .filter((block) => block.kind === "positive" && block.character)
-    .map((block) => block.character as string);
-  return orderBlockKeys(ids.map((id) => `positive ${id}`), characterOrder).map((key) => parseBlockKey(key).character as string);
+  return orderedCharacters(Object.keys(prompts), characterOrder).filter(id => `positive ${id}` in prompts);
 }
 
 // 多个角色常常共用的分区（同一部作品），不用来判断词属于哪个角色；与后端 character_blocks 校验器一致。

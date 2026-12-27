@@ -279,7 +279,7 @@ export function resolveCellEffective(
       : po.seed !== null && po.seed !== undefined
       ? po.seed
       : po.seedOffset && po.seedOffset !== 0 && baseSeed >= 0
-      ? ((baseSeed + po.seedOffset) >>> 0)
+      ? baseSeed + Math.trunc(po.seedOffset)
       : baseSeed;
   const effSmea = po.smea !== undefined ? po.smea : baseSmea;
   const effSmeaDyn = po.smea_dyn !== undefined ? po.smea_dyn : baseSmeaDyn;

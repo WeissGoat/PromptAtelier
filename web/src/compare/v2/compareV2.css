@@ -240,6 +240,7 @@
 
 .cv2-exp-list {
   overflow-y: auto;
+  overflow-anchor: none;
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -266,6 +267,7 @@
 .cv2-exp-main {
   display: flex;
   flex-direction: column;
+  flex: 1;
   min-width: 0;
 }
 
@@ -277,12 +279,37 @@
   text-overflow: ellipsis;
 }
 
-.cv2-exp-tags {
+.cv2-exp-meta, .cv2-exp-tags {
   display: flex;
+  align-items: center;
   flex-wrap: wrap;
   gap: 4px;
-  margin: 4px 0;
 }
+
+.cv2-exp-meta { margin: 3px 0; }
+
+.cv2-exp-review {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin-left: auto;
+  padding: 2px 5px;
+  border-radius: 5px;
+  border: 1px solid #cbd5e1;
+  background: white;
+  color: #475569;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.cv2-exp-review[aria-pressed="true"] {
+  border-color: #86efac;
+  background: #dcfce7;
+  color: #166534;
+}
+
+.cv2-exp-review:hover { border-color: #16a34a; color: #15803d; }
+.cv2-exp-review:disabled { cursor: wait; }
 
 .cv2-exp-tags .cv2-badge {
   line-height: 15px;

@@ -8,12 +8,21 @@ import os
 import sys
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
-from tags_machine_core.logging_config import get_logger
 from tags_machine_core.contracts import FixedRetryPolicy
+from tags_machine_core.logging_config import get_logger
 
 from .parser import ContractParseError
-from .review import load_explicit_images, pack_review_materials, results_report, review_contract
+from .review import (
+    load_explicit_images,
+    load_guidance_file,
+    pack_review_materials,
+    results_report,
+    review_contract,
+    unlock_review_materials,
+)
+from .selection import select_frames
 from .service import ContractService
 from .store import ContractConflictError
 
@@ -33,7 +42,7 @@ def add_contract_subparser(
 
     create = commands.add_parser("create", parents=parents, help="新建契约（等同 Web 的「新建并生成要求」）")
     _add_config(create)
-    create.add_argument("--action-group", help="可选：主动作组 ref（st_* / stn_*）；省略时新建无主动作组的自由 / 跨组契约")
+    create.add_argument("--action-group", action="append", help="动作组 ref（st_* / stn_*），可重复指定，按输入顺序拼接；省略时自由编排")
     create.add_argument("--slug", help="可选：契约 id 后缀（省略时用主动作组名或 custom）")
     create.add_argument("--character", action="append", required=True, help="角色节点 ref；多个角色重复写，依次为 c1、c2…")
     _add_request_options(create)
@@ -42,21 +51,34 @@ def add_contract_subparser(
     clone = commands.add_parser("clone", parents=parents, help="基于已有契约新建：复制请求部分，可替换定制要求和选项")
     _add_common(clone)
     clone_group = clone.add_mutually_exclusive_group()
-    clone_group.add_argument("--action-group", help="换一个主动作组")
+    clone_group.add_argument("--action-group", action="append", help="替换动作组，可重复指定")
     clone_group.add_argument("--no-action-group", action="store_true", help="去掉主动作组，改为自由 / 跨组编排")
     clone.add_argument("--slug", help="可选：契约 id 后缀")
     clone.add_argument("--character", action="append", help="换角色；写了就整组替换")
-    clone.add_argument("--with-frames", action="store_true", help="连已写的帧一起复制（在旧版上修改时用）")
+    clone.add_argument("--with-frames", action="store_true", help="复制计划和已写的帧，自动关联每帧已有生成记录")
+    clone.add_argument("--title", help="新契约标题")
+    clone.add_argument("--expected-hash", help="校验来源文件版本")
     _add_request_options(clone)
     clone.set_defaults(func=cmd_clone)
 
+    link = commands.add_parser("link-history", parents=parents, help="为旧派生契约补上已确认的同号帧历史")
+    _add_common(link)
+    link.add_argument("--source", required=True, help="直接来源契约 ID")
+    link.add_argument("--source-hash", required=True, help="来源契约的 file_hash")
+    link.add_argument("--expected-hash", required=True, help="目标契约的 file_hash")
+    link.add_argument("--frames", required=True, help="仍沿用的帧号，支持逗号列表和范围")
+    link.add_argument("--dry-run", action="store_true", help="只预览关联数量，不修改契约")
+    link.set_defaults(func=cmd_link_history)
+
     show = commands.add_parser("show", parents=parents, help="契约的请求部分、目标格式摘要和已写的帧")
     _add_common(show)
-    show.add_argument("--frames", help="只列这些帧，如 f01-f30、f01,f05,f10-f12")
+    _add_frame_filters(show)
     show.add_argument("--summary", action="store_true", help="每帧只给标题、来源、角色和 token 数，不给提示词")
     show.add_argument("--frames-only", action="store_true", help="只输出帧列表（省略 request、preamble、format），适合按帧翻看")
     show.set_defaults(
-        func=lambda args: _run(args, lambda svc: svc.show(args.id, frames=args.frames, summary=args.summary, frames_only=args.frames_only))
+        func=lambda args: _run(args, lambda svc: svc.show(
+            args.id, frames=args.frames, section=args.section, summary=args.summary, frames_only=args.frames_only,
+        ))
     )
 
     set_frame = commands.add_parser("set-frame", parents=parents, help="只替换指定一帧的提示词代码块，不动契约其余内容")
@@ -69,7 +91,35 @@ def add_contract_subparser(
     json_group.add_argument("--json", dest="prompts_json", help="JSON 对象，如 '{\"positive\": \"...\", \"positive c1\": \"...\"}'")
     json_group.add_argument("--json-file", type=Path, help="从 UTF-8 JSON 文件读取代码块映射（传 - 从 stdin 读取）")
     set_frame.add_argument("--expected-hash", help="可选：期望的文件 hash，防止并发覆写")
+    set_frame.add_argument("--unlock", action="store_true", help="允许修改已锁定帧（locked: true）")
     set_frame.set_defaults(func=cmd_set_frame)
+
+    batch_set = commands.add_parser("batch-set-frames", parents=parents, help="单事务批量替换多帧提示词代码块（从 JSON 文件或 stdin 读入，避免超长命令行参数）")
+    _add_common(batch_set)
+    batch_set.add_argument("--json-file", type=Path, required=True, help="UTF-8 JSON 文件路径（传 - 从 stdin 读入），格式为 {帧id: {代码块名: 文本}}")
+    batch_set.add_argument("--expected-hash", help="可选：期望的文件 hash，防止并发覆写")
+    batch_set.add_argument("--unlock", action="store_true", help="允许修改已锁定帧（locked: true）")
+    batch_set.set_defaults(func=cmd_batch_set_frames)
+
+    for lock_name, lock_help in (("lock", "锁定指定帧（写入 locked: true，默认禁止改词与重出）"), ("unlock", "解锁指定帧（移除 locked: true）")):
+        locker = commands.add_parser(lock_name, parents=parents, help=lock_help)
+        _add_common(locker)
+        _add_frame_filters(locker)
+        locker.add_argument("--expected-hash", help="可选：期望的文件 hash，防止并发覆写")
+        locker.set_defaults(func=cmd_set_locked)
+
+    for name, help_text in (("insert-frame", "在指定帧后插入一个或多个扩展帧"), ("replace-frame", "原位替换一帧，保留原 id")):
+        edit = commands.add_parser(name, parents=parents, help=help_text)
+        _add_common(edit)
+        if name == "insert-frame":
+            edit.add_argument("--after", dest="frame_id", required=True, help="插入位置，如 f21 或 f21a")
+        else:
+            edit.add_argument("frame_id", help="要替换的帧 id")
+            edit.add_argument("--unlock", action="store_true", help="允许替换已锁定帧（locked: true）")
+            edit.add_argument("--new-shot", action="store_true", help="旧编号用于新镜头，切断旧图关联")
+        edit.add_argument("--file", type=Path, required=True, help="只含完整帧的 UTF-8 Markdown 文件，传 - 从 stdin 读取")
+        edit.add_argument("--expected-hash", help="可选：期望的契约文件 hash")
+        edit.set_defaults(func=cmd_edit_frames)
 
     context = commands.add_parser("context", parents=parents, help="角色分区词表、动作组成员内容、服装、背景")
     _add_common(context)
@@ -107,7 +157,7 @@ def add_contract_subparser(
     generate = commands.add_parser("generate", parents=parents, help="按契约生图（需先询问用户指定画风；复用 Web 后台任务）")
     generate.add_argument("id", help="后台中的契约 id")
     generate.add_argument("--artist", required=True, help="用户指定的画风 ref（contract artists 可查）")
-    generate.add_argument("--frames", help="指定示例帧，如 f01,f05 或 f01-f03；省略时生成全部帧")
+    _add_frame_filters(generate)
     generate.add_argument("--nt", type=int, default=1, help="每帧张数")
     generate.add_argument("--seed", type=int, help="省略或负数表示随机")
     generate.add_argument("--size", choices=("contract", "random", "portrait", "landscape", "square", "custom"), default="contract")
@@ -122,6 +172,7 @@ def add_contract_subparser(
     generate.add_argument("--retry-every", type=float, metavar="SECONDS", help="NovelAI 单张失败后固定等待的秒数")
     generate.add_argument("--max-attempts", type=int, metavar="N", help="配合 --retry-every，每张最多尝试次数（含首发，默认不限）")
     generate.add_argument("--allow-over-limit", action="store_true", help="允许提交超出 token 上限的提示词")
+    generate.add_argument("--allow-locked", action="store_true", help="允许对已锁定帧（locked: true）重新生图")
     generate.add_argument(
         "--frame-interval",
         type=float,
@@ -147,7 +198,7 @@ def add_contract_subparser(
     _add_result_filters(results)
     results.add_argument("--all", action="store_true", help="列出每帧全部图片，而不只是最新一轮")
     results.set_defaults(func=lambda args: _run(args, lambda svc: results_report(
-        svc, args.id, frames=args.frames, artist=args.artist, current_only=args.current_only, all_images=args.all,
+        svc, args.id, frames=args.frames, section=args.section, artist=args.artist, current_only=args.current_only, all_images=args.all,
     )))
 
     review = commands.add_parser("review", parents=parents, help="出图复核：代表图、元数据检查、连续性问题、待办；--sheets 生成联系表")
@@ -157,7 +208,7 @@ def add_contract_subparser(
     review.add_argument("--out", type=Path, help="联系表目录；默认 <出图目录>/.contract_review/<id>")
     review.add_argument("--per-frame", type=int, default=8, help="每帧最多列几张候选（默认 8）")
     review.set_defaults(func=lambda args: _run(args, lambda svc: review_contract(
-        svc, args.id, frames=args.frames, artist=args.artist, current_only=args.current_only,
+        svc, args.id, frames=args.frames, section=args.section, artist=args.artist, current_only=args.current_only,
         sheets=args.sheets, out_dir=args.out, per_frame=max(1, args.per_frame),
     )))
 
@@ -165,23 +216,67 @@ def add_contract_subparser(
     _add_common(pack_review)
     pack_review.add_argument("--kind", choices=("prompt", "image"), default="prompt", help="打包类型：prompt（审词）或 image（审图）")
     _add_result_filters(pack_review)
+    pack_review.add_argument("--review-round", help="复核轮次标识；同轮相同材料复用，换轮后重新打包")
+    pack_review.add_argument("--force-new", action="store_true", help="明确要求重新独立复核时新建一包，保留旧快照")
     pack_review.add_argument("--image", action="append", default=[], help="显式指定要审的图片路径（可重复；支持逗号分隔）")
     pack_review.add_argument("--images-file", type=Path, help="从文件或 -（stdin）读取图片路径（支持每行一路径、JSON 列表、{frame_id: [...]} 或 contract job 输出 JSON）")
     pack_review.add_argument("--include-stale", action="store_true", help="image 模式未指定图片时默认只打包当前词版；加此参数则包含历史旧词版")
     pack_review.add_argument("--run", help="image 模式下只审指定 run 目录（如 contract_20261128_110032_e4aa6ac5）")
     pack_review.add_argument("--all-rounds", action="store_true", help="image 模式未指定图片或 --run 时，默认每帧只取最新 1 个 run；加此参数则合并同词版全部历史轮次")
     pack_review.add_argument("--context-frames", type=int, default=1, help="指定 --frames 时前后自动附带几帧衔接上下文（默认 1）")
+    pack_review.add_argument("--ref-frames", help="额外附带跨段对照帧（如首尾呼应的 f01 或基准帧，支持逗号/范围写法）")
     pack_review.add_argument("--sheets", action="store_true", help="image 模式下同步生成/刷新联系表")
     pack_review.add_argument("--per-frame", type=int, default=8, help="每帧最多列几张候选（默认 8）")
     pack_review.add_argument("--prev-report", type=Path, help="上一轮复核报告路径")
-    pack_review.add_argument("--out", type=Path, help="输出文件或目录；默认 <出图目录>/.contract_review/<id>/packs/")
-    pack_review.set_defaults(func=lambda args: _run(args, lambda svc: pack_review_materials(
-        svc, args.id, kind=args.kind, frames=args.frames, context_frames=max(0, args.context_frames),
-        artist=args.artist, current_only=args.current_only, include_stale=args.include_stale,
-        run=args.run, all_rounds=args.all_rounds,
-        images=load_explicit_images(args.image, args.images_file),
-        sheets=args.sheets, per_frame=max(1, args.per_frame), prev_report=args.prev_report, out=args.out,
+    pack_review.add_argument(
+        "--guidance-file",
+        type=Path,
+        help="主 Agent 核查引导 / 本轮改动摘要 UTF-8 文件路径（传 - 从 stdin 读取）；image 盲看模式下封存至阶段二解锁后呈现",
+    )
+    pack_review.add_argument("--out", type=Path, help="新文件或输出目录；默认按阶段和轮次分目录，已有文件不会覆盖")
+    pack_review.add_argument(
+        "--no-blind",
+        action="store_true",
+        help="image 模式下关闭默认两步门控盲看，直接输出单包（仅调试/人工查看用）",
+    )
+    pack_review.set_defaults(func=cmd_pack_review)
+
+    unlock_review = commands.add_parser(
+        "unlock-review",
+        parents=parents,
+        help="提交并锁定阶段一盲看记录，解锁阶段二图片复核契约上下文包",
+    )
+    unlock_review.add_argument("pack_path", type=Path, help="pack-review --kind image 生成的阶段一盲看材料包路径")
+    _add_config(unlock_review)
+    blind_input = unlock_review.add_mutually_exclusive_group(required=True)
+    blind_input.add_argument("--blind-file", type=Path, help="阶段一盲看记录文件路径（传 - 从 stdin 读取）")
+    blind_input.add_argument("--blind-text", help="直接传入阶段一盲看记录正文")
+    unlock_review.set_defaults(func=lambda args: _run(args, lambda svc: unlock_review_materials(
+        svc, args.pack_path, blind_text=args.blind_text, blind_file=args.blind_file,
     )))
+
+    for action in ("submit-review", "validate-review"):
+        publication = commands.add_parser(action, parents=parents, help="提交原始复核报告或验证报告及其回执")
+        publication.add_argument("pack_path", type=Path, help="pack-review 返回的原始 pack_path")
+        _add_config(publication)
+        publication.add_argument("--report-file", type=Path, required=action == "submit-review",
+                                 help="UTF-8 草稿或 -（stdin）。验证正式报告时省略")
+        publication.set_defaults(func=cmd_review_delivery, publish_review=action == "submit-review")
+
+
+def cmd_review_delivery(args: argparse.Namespace) -> int:
+    from .review_delivery import submit, validate
+
+    try:
+        raw = None
+        if args.report_file:
+            raw = sys.stdin.buffer.read() if str(args.report_file) == "-" else args.report_file.read_bytes()
+        result = submit(args.pack_path, raw) if args.publish_review else validate(args.pack_path, raw)
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        _write(json.dumps({"status": "invalid", "error": str(exc)}, ensure_ascii=False))
+        return 2
+    _write(json.dumps(result, ensure_ascii=False))
+    return 0
 
 
 def _add_config(parser: argparse.ArgumentParser) -> None:
@@ -220,10 +315,17 @@ def cmd_generate(args: argparse.Namespace) -> int:
     def operation(client):
         payload = {key: getattr(args, key) for key in (
             "artist", "frames", "nt", "seed", "size", "width", "height", "negative", "character_prompts",
-            "add_male_caption", "comfyui_target", "dry_run", "allow_over_limit",
+            "add_male_caption", "comfyui_target", "dry_run", "allow_over_limit", "allow_locked",
             "frame_interval", "frame_interval_jitter",
         )}
         payload["skip_duplicates"] = not args.force
+        if args.section is not None:
+            # 按后台实际契约展开，旧后台也只会收到明确帧列表，不会忽略新参数而整组出图。
+            detail = client.request("GET", f"/contracts/{quote(args.id, safe='')}")
+            if "parse_error" in detail:
+                raise ValueError(detail["parse_error"])
+            selected = select_frames(detail.get("frames", []), args.frames, section=args.section)
+            payload["frames"] = ",".join(f["id"] for f in selected)
         if args.retry_every is not None:
             payload["retry_policy"] = FixedRetryPolicy(
                 mode="fixed", interval_seconds=args.retry_every, max_attempts=args.max_attempts,
@@ -255,8 +357,13 @@ def _add_common(parser: argparse.ArgumentParser) -> None:
     _add_config(parser)
 
 
+def _add_frame_filters(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--frames", help="按原顺序选具体帧，如 f01,f05 或 f01-f03；可限定阶段内的子集")
+    parser.add_argument("--section", help="按原编号选阶段，如 f46-f48 或 f48。包含 f46c1b、f48_1 等扩展帧，端点可以只有扩展帧")
+
+
 def _add_result_filters(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--frames", help="只看这些帧，如 f01-f30")
+    _add_frame_filters(parser)
     parser.add_argument("--artist", help="只看这个画风（画风名，同 Web 故事板的画风筛选）")
     parser.add_argument("--current-only", action="store_true", help="只看用当前提示词出的图")
 
@@ -286,9 +393,9 @@ def _request_payload(args: argparse.Namespace) -> dict[str, Any]:
         for key, value in (("keep_order", args.keep_order), ("allow_new_frames", args.allow_new_frames), ("max_new_frames", args.max_new_frames))
         if value is not None
     }
-    action_group = "" if getattr(args, "no_action_group", False) else getattr(args, "action_group", None)
+    action_groups = [] if getattr(args, "no_action_group", False) else getattr(args, "action_group", None)
     payload: dict[str, Any] = {
-        "action_group": action_group,
+        "action_groups": action_groups,
         "slug": getattr(args, "slug", None),
         "characters": getattr(args, "character", None),
         "clothing": args.clothing,
@@ -310,6 +417,7 @@ def _created(svc: ContractService, detail: dict[str, Any]) -> dict[str, Any]:
         "target_format": detail["request"]["target_format"],
         "frame_count": len(detail["frames"]),
         "issue_counts": detail["issue_counts"],
+        **{key: detail[key] for key in ("derived_from", "linked_summary") if key in detail},
         "next": f"{svc.cli} contract prompt {detail['id']}{svc.config_arg}{svc.root_arg}",
     }
 
@@ -319,7 +427,22 @@ def cmd_create(args: argparse.Namespace) -> int:
 
 
 def cmd_clone(args: argparse.Namespace) -> int:
-    return _run(args, lambda svc: _created(svc, svc.clone(args.id, _request_payload(args), with_frames=args.with_frames)))
+    return _run(args, lambda svc: _created(svc, svc.clone(
+        args.id, {**_request_payload(args), "title": args.title}, with_frames=args.with_frames,
+        expected_hash=args.expected_hash,
+    )))
+
+
+def cmd_link_history(args: argparse.Namespace) -> int:
+    def operation(svc: ContractService) -> dict[str, Any]:
+        frames = select_frames(svc.detail(args.id)["frames"], args.frames)
+        result = svc.link_history(args.id, args.source, [f["id"] for f in frames],
+                                  expected_hash=args.expected_hash, source_hash=args.source_hash, dry_run=args.dry_run)
+        if args.dry_run:
+            return result
+        return {"id": args.id, "file_hash": result["file"]["hash"], "derived_from": result["derived_from"],
+                "linked_summary": result["linked_summary"]}
+    return _run(args, operation)
 
 
 def build_service(config_path: Path | None, root: Path | None = None) -> ContractService:
@@ -403,8 +526,82 @@ def cmd_set_frame(args: argparse.Namespace) -> int:
             args.frame_id,
             _frame_prompts_payload(args),
             expected_hash=args.expected_hash,
+            allow_locked=bool(getattr(args, "unlock", False)),
         ),
     )
+
+
+def cmd_batch_set_frames(args: argparse.Namespace) -> int:
+    def operation(svc: ContractService) -> dict[str, Any]:
+        raw = sys.stdin.read() if str(args.json_file) == "-" else args.json_file.read_text(encoding="utf-8-sig")
+        parsed = json.loads(raw)
+        if not isinstance(parsed, dict):
+            raise ValueError("批量更新 JSON 必须是 {帧id: {代码块名: 文本}} 映射")
+        return svc.batch_set_frames(
+            args.id,
+            parsed,
+            expected_hash=args.expected_hash,
+            allow_locked=bool(getattr(args, "unlock", False)),
+        )
+
+    return _run(args, operation)
+
+
+def cmd_set_locked(args: argparse.Namespace) -> int:
+    return _run(
+        args,
+        lambda svc: svc.set_frames_locked(
+            args.id,
+            frames=args.frames,
+            section=args.section,
+            locked=args.contract_command == "lock",
+            expected_hash=args.expected_hash,
+        ),
+    )
+
+
+def cmd_edit_frames(args: argparse.Namespace) -> int:
+    def operation(svc: ContractService) -> dict[str, Any]:
+        raw = sys.stdin.read() if str(args.file) == "-" else args.file.read_text(encoding="utf-8-sig")
+        return svc.edit_frames(
+            args.id, args.frame_id, raw, insert=args.contract_command == "insert-frame",
+            expected_hash=args.expected_hash,
+            allow_locked=bool(getattr(args, "unlock", False)),
+            new_shot=bool(getattr(args, "new_shot", False)),
+        )
+
+    return _run(args, operation)
+
+
+def cmd_pack_review(args: argparse.Namespace) -> int:
+    def operation(svc: ContractService) -> dict[str, Any]:
+        if args.images_file is not None and str(args.images_file) == "-" and args.guidance_file is not None and str(args.guidance_file) == "-":
+            raise ValueError("不能同时将 --images-file 和 --guidance-file 设为 -（stdin）")
+        return pack_review_materials(
+            svc,
+            args.id,
+            kind=args.kind,
+            frames=args.frames,
+            section=args.section,
+            context_frames=max(0, args.context_frames),
+            ref_frames=args.ref_frames,
+            artist=args.artist,
+            current_only=args.current_only,
+            include_stale=args.include_stale,
+            run=args.run,
+            all_rounds=args.all_rounds,
+            images=load_explicit_images(args.image, args.images_file),
+            sheets=args.sheets,
+            per_frame=max(1, args.per_frame),
+            prev_report=args.prev_report,
+            guidance=load_guidance_file(args.guidance_file),
+            out=args.out,
+            blind=False if args.no_blind else None,
+            review_round=args.review_round,
+            force_new=args.force_new,
+        )
+
+    return _run(args, operation)
 
 
 def _run(args: argparse.Namespace, operation) -> int:

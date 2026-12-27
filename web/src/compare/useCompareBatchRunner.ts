@@ -81,7 +81,7 @@ export function useCompareBatchRunner(options: RunnerOptions = {}) {
       const seed =
         variant.seedOverride !== null && variant.seedOverride !== undefined
           ? variant.seedOverride
-          : template.seed > 0
+          : template.seed >= 0
           ? template.seed
           : Math.floor(Math.random() * 0x1_0000_0000);
 

@@ -8,7 +8,8 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from functools import lru_cache
 
 from tags_machine_core.policies.tokens import canonicalize_tag
 
@@ -20,7 +21,7 @@ NAI_BRACE_STEP = 1.05
 SD_PAREN_STEP = 1.1
 
 
-@dataclass
+@dataclass(frozen=True, slots=True)
 class PromptTag:
     raw: str
     body: str
@@ -29,7 +30,7 @@ class PromptTag:
     start: int
     end: int
     line: int
-    syntaxes: set[str] = field(default_factory=set)
+    syntaxes: frozenset[str] = frozenset()
 
 
 def normalize_tag(body: str) -> str:
@@ -39,11 +40,17 @@ def normalize_tag(body: str) -> str:
 
 def tokenize_prompt(text: str, separator: str = ",") -> list[PromptTag]:
     """切分提示词。权重括号与数值权重可以跨多个 tag 生效（`{a, b}`、`1.2::a, b::`）。"""
+    # 多个校验器读取同一代码块。缓存不可变结果，调用方仍得到独立的列表。
+    return list(_tokens(str(text or ""), separator))
+
+
+@lru_cache(maxsize=2048)
+def _tokens(text: str, separator: str) -> tuple[PromptTag, ...]:
     tags: list[PromptTag] = []
     brace_depth = 0  # {} 为 +1，[] 为 -1（NovelAI）
     numeric: float | None = None
     offset = 0
-    for line_no, line in enumerate(str(text or "").split("\n")):
+    for line_no, line in enumerate(text.split("\n")):
         position = 0
         for part in line.split(separator):
             start = offset + position + (len(part) - len(part.lstrip()))
@@ -103,7 +110,7 @@ def tokenize_prompt(text: str, separator: str = ",") -> list[PromptTag]:
                         start=start,
                         end=start + len(raw),
                         line=line_no,
-                        syntaxes=syntaxes,
+                        syntaxes=frozenset(syntaxes),
                     )
                 )
             brace_depth = depth_here - closes.count("}") + closes.count("]")
@@ -112,7 +119,7 @@ def tokenize_prompt(text: str, separator: str = ",") -> list[PromptTag]:
             elif closes_numeric:
                 numeric = None
         offset += len(line) + 1
-    return tags
+    return tuple(tags)
 
 
 def tag_keys(text: str, separator: str = ",") -> list[str]:

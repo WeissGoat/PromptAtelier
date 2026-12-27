@@ -19,6 +19,7 @@ from typing import Any
 
 from tags_machine_core.clients.novelai import normalize_novelai_model
 from tags_machine_core.error_classification import fatal_generation_error_reason
+from tags_machine_core.novelai_seeds import RANDOM_SEED_MAX, novelai_seed, params_with_seed
 from tags_machine_core.style_lab.compare import image_similarity
 from tags_machine_core.verification.image_params import (
     is_png,
@@ -396,7 +397,7 @@ def resolve_cell_effective(
     elif overrides.get("seed") is not None:
         eff_seed = int(overrides["seed"])
     elif seed_offset is not None and int(seed_offset) != 0 and base_seed >= 0:
-        eff_seed = (base_seed + int(seed_offset)) % 0x1_0000_0000
+        eff_seed = novelai_seed(base_seed + int(seed_offset))
     else:
         eff_seed = base_seed
 
@@ -1751,6 +1752,9 @@ class CompareV2Store:
         return data
 
     def _save_index_unlocked(self, index: dict[str, Any]) -> None:
+        if index.get("reviewedExperimentIds"):
+            existing = {exp["id"] for exp in index["experiments"]}
+            index["reviewedExperimentIds"] = sorted(existing.intersection(index["reviewedExperimentIds"]))
         self._write_json(self.index_path, index)
 
     def _experiment_path(self, exp_id: str) -> Path:
@@ -2173,6 +2177,22 @@ class CompareV2Store:
                 "cells": payload.get("cells") if payload.get("cells") is not None else existing.get("cells") or {},
             }
             return self._save_experiment_unlocked(updated)
+
+    def set_experiment_reviewed(self, exp_id: str, reviewed: bool) -> None:
+        # Keep review state outside the experiment so autosaves cannot reset it or change its order.
+        with self._lock:
+            index = self._load_index_unlocked()
+            if not any(exp["id"] == exp_id for exp in index["experiments"]):
+                raise KeyError(exp_id)
+            ids = set(index.get("reviewedExperimentIds", []))
+            if reviewed == (exp_id in ids):
+                return
+            if reviewed:
+                ids.add(exp_id)
+            else:
+                ids.discard(exp_id)
+            index["reviewedExperimentIds"] = sorted(ids)
+            self._save_index_unlocked(index)
 
     def delete_experiment(self, exp_id: str) -> None:
         with self._lock:
@@ -3964,7 +3984,7 @@ class CompareV2Store:
         eff_p = resolved["effectiveParams"]
         seed = int(eff_p["seed"])
         if seed < 0:
-            seed = int(uuid.uuid4().int % 0x1_0000_0000)
+            seed = random.randint(0, RANDOM_SEED_MAX)
 
         eff_negative = resolved["effectiveNegative"]
         if isinstance(raw_params.get("v4_negative_prompt"), dict):
@@ -4019,8 +4039,7 @@ class CompareV2Store:
                 }
 
         params: dict[str, Any] = {
-            **raw_params,
-            "seed": seed,
+            **params_with_seed(raw_params, seed),
             "width": int(tpl.get("width") or 1024),
             "height": int(tpl.get("height") or 1024),
             "steps": int(eff_p["steps"]),

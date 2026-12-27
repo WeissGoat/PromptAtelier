@@ -20,6 +20,7 @@ from requests.adapters import HTTPAdapter, Retry
 
 from tags_machine_core.contracts import RenderRequest
 from tags_machine_core.json_tools import sanitize_json_for_display
+from tags_machine_core.novelai_seeds import novelai_seed
 
 
 
@@ -345,7 +346,9 @@ class NovelAIClient:
                 continue
             if key in EMPTY_OPTIONAL_PARAMETER_KEYS and value == []:
                 continue
-            parameters[key] = value
+            parameters[key] = novelai_seed(value, key) if key in {"seed", "extra_noise_seed"} else value
+        if "seed" not in parameters and request.seed is not None:
+            parameters["seed"] = novelai_seed(request.seed)
 
         model = normalize_novelai_model(request.model)
         negative = request.negative_prompt

@@ -11,6 +11,7 @@ import type { NodeRole } from "../nodes/types";
 import { listAllPoolNodes } from "../randomNodes/api";
 import { assertGroupHasSelection, hasRandomSlots, hasSequentialSlot, isSequentialSlot, resolvedSlot, resolveRandomItems } from "../randomNodes/resolve";
 import { planSequentialRun, SEQUENTIAL_ROLE_ORDER } from "../generation/sequentialPlan";
+import { checkSeedRange, jsonSeed, parseSeed } from "../generation/seed";
 import { findPromptBehaviorVariant } from "../workspace/promptBehavior";
 import { useCustomWorkspace } from "../workspace/CustomWorkspaceProvider";
 import { buildComposeRenderRequest } from "../workspace/requestBuilder";
@@ -44,13 +45,12 @@ function positiveInt(value: number | undefined, fallback = 1): number {
 function planSeeds(params: RenderWorkspaceParams) {
   const n = positiveInt(params.n);
   const nt = positiveInt(params.nt);
-  const parsed = Number(params.seed);
-  const explicit = Number.isInteger(parsed) && parsed >= 0;
+  const parsed = parseSeed(params.seed);
+  if (parsed !== null) checkSeedRange(parsed, n * nt);
   return {
     n,
     nt,
-    explicit,
-    seedAt: (index: number) => explicit ? (parsed + index * nt) % 0x1_0000_0000 : randomSeed(),
+    seedAt: (index: number) => parsed === null ? randomSeed() : jsonSeed(parsed + BigInt(index * nt)),
   };
 }
 

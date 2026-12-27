@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 
 import { ApiClientError, errorMessage } from "../api/client";
-import { orderBlockKeys } from "./analysis";
+import { frameCharacterOrder, orderBlockKeys } from "./analysis";
 import { contractsApi } from "./api";
 import { blockLabel } from "./FrameCard";
 import { RestorePromptDiff } from "./RestorePromptDiff";
@@ -51,7 +51,7 @@ export function ImageVersionDiff({ detail, frame, image, history }: {
 
   const [before, after] = pair ?? [];
   const keys = orderBlockKeys([...new Set([...Object.keys(before?.prompts ?? {}), ...Object.keys(after?.prompts ?? {})])],
-    Object.keys(detail.sources.characters)).filter(key => (before?.prompts[key] ?? "") !== (after?.prompts[key] ?? ""));
+    frameCharacterOrder(frame, detail.sources)).filter(key => (before?.prompts[key] ?? "") !== (after?.prompts[key] ?? ""));
   return <section className="ct-image-version-diff" aria-label="与上一版的提示词差异">
     <h3>与上一版的提示词差异</h3>
     {!image.prompt_hash ? <p>这张图缺少提示词版本记录。</p> : !previous ? <p>这一帧没有更早的出图版本可对照。</p> : <>
@@ -64,7 +64,7 @@ export function ImageVersionDiff({ detail, frame, image, history }: {
             <h4>{blockLabel(key, detail.sources)}</h4>
             <RestorePromptDiff before={before.prompts[key] ?? ""} after={after.prompts[key] ?? ""}
               profile={detail.profile} beforeLabel="上一版" afterLabel="这张图" />
-          </div>) : <p>两个版本的提示词一致。</p>}
+          </div>) : <p>两个版本的词块内容一致。角色提交顺序或画幅变化也会产生新版本。</p>}
         </>}
     </>}
   </section>;
