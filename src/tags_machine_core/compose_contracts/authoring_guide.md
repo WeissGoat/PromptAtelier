@@ -37,7 +37,7 @@
 
 ## 动作知识库检索（KB）
 
-动作知识库（`tm-core kb`，基于 SQLite + FTS5，免 `--config` 自动加载）收录了 `new/` 与 `st_*` 动作节点及 `stn_*` / `st_*` 动作组（`stn_*` 与 `new/` 自动映射去重，不重复收录）。
+`tm-core kb` 默认从 `new/` 和 `legacy/` 读取有 `classify.yaml` 的动作，按原始路径引用。`pn_*`、`pn_legacy_*` 表示分类目录，`stn_*`、`st_*`、`story*` 表示有序动作组。入口和示例见[动作知识库说明](../../../docs/knowledge_base_readme.md)。
 
 - **何时必须先查 KB**：
   1. **无主动作组（自由 / 跨组编排）契约**在头脑风暴与方案设计阶段；
@@ -45,9 +45,10 @@
   3. **审图后同帧构图/体位反复抽偏、准备换骨架重写**时（触发连续 3 轮出图熔断前，优先去库里找已验证的稳定动作骨架）。
   - 日常单帧局部微调（改表情、加气泡、调权重、修局部穿帮）**无需**每次查 KB，避免拖慢节奏。
 - **推荐检索路径**：
-  - 找单动作：`uv run tm-core kb facets`（查看受控字段值）→ `uv run tm-core kb search [--cast ...] [--domain ...] [--pose ...] [--character-scope ...] [--min-star 3] [--clean-only] [--text "..."]`（先用结构化字段缩物理范围，再配英文或中文关键词；结果已带 `positive_preview`、`hygiene_notes` 与所属 `collections`，默认 `new/` 优先且自动过滤空节点）→ `uv run tm-core kb show <ref>`（读取精简完整正负词与分类；若结果带 `hygiene_notes: ["legacy_syntax" / "style_noise"]`，复用骨架时须清洗旧权重和画风词残余）。
-  - 找替代构图 / 查重：`uv run tm-core kb similar <ref> --cross-collection --min-sim 0.45`（或 `--tags "..."`），快速找到同题材近似骨架。
-  - 找整组素材：`uv run tm-core kb collections [--kind stn|st] [--domain ...] [--cast ...] [--text "..."]` → `uv run tm-core kb show-collection <组ref> --limit 30` 或 `uv run tm-core contract action-group <组ref> --summary`。
+  - 找单动作先看 `uv run tm-core kb facets`，再用 `uv run tm-core kb search --compact --cast solo --pose standing --text "umbrella"`。可加 `--source new` 或 `--source legacy`。选中后用 `kb show <ref>` 读取完整词，检查 `hygiene_notes`，清理旧权重与画风词。
+  - 找替代构图用 `kb similar <ref> --mode diverse --cross-collection --compact`。结果不足再试 `--min-sim 0.35`，或去掉跨组限制。`--mode similar` 保留近似变体，`--mode duplicate` 查重。只有少量关键词时先用 `search`。
+  - 看 `kb categories --cast solo` 和 `kb collections` 找到合适的目录或组。用 `kb search --collection <组> --category <分类目录> --compact` 取交集，任一条件均可单独使用。目录名称可能包含合并分类，姿势、场景等按 `classification` 核实。
+  - 用 `kb related <ref> --by category --compact`、`--by collection --compact`、`--neighbors 2 --compact` 探索同类、同组或相邻位置。`memberships` 保留全部出现位置。需要逐位置核对时用 `kb show-collection <组> --all`，包含未收录位置与重复帧。契约主组仅支持 `st_*`、`stn_*`，实际序号以 `contract context <id> --summary` 为准。
 - **命中后的落盘方式**：直接采用库中某动作作为本帧骨架时，将节点 `ref` 写入 `source:`（照常按当前剧情改词、不改源节点、不挤占 `max_new_frames`）；融合多动作或大幅原创时写 `source: custom`，并在 `inspired_by:` 记录参考动作 `ref`。
 
 ## 写提示词前必读的 Skill
@@ -79,7 +80,7 @@
 - 每帧可在帧头用 `stage` 标注阶段或幕号，如 `stage: 序章`、`stage: 03` 或 `stage: 第二幕 · 重逢`。单行自由文本，供 Web 展示和搜索，没有就省略。
 - 多角色按目标格式用分角色代码块，动作中的人物对应以定制要求为准。按提交顺序写帧头，例如 `characters: c1, c3, c2` 将临时配角 `c3` 放在第二位。每人写非空的 `positive cN`，可选的 `negative cN` 用同一 ID。
 - 合并草稿时保留帧头顺序，建议按该顺序成对排列正负块，勿按编号排序。帧头遗漏的角色先按顶层节点顺序补齐，剩余角色再按正向块出现顺序追加。调整提交顺序要改帧头，具体站位仍需在提示词中表达。
-- 跨组借用其他 `st_*` / `stn_*` 或 `new/` 动作节点作为本帧骨架时，直接将该节点 `ref` 写入 `source:`（照常按当前剧情自由改写提示词，不改源节点；不计入 `custom` 新增帧，且享受来源存在性与人数校验）。纯原创帧或多动作融合帧写 `source: custom`，参考动作写入 `inspired_by`（主组或跨组帧若额外借鉴了第二个动作的局部细节，也可附 `inspired_by`）。帧 id 用于回挂结果，修改提示词时保持稳定。
+- 同一原始动作在主组或多组编排内重复出现时，用 `#序号` 或组内完整成员路径定位。跨组复用时，把 `kb show` 返回的原始 `new/...` 或 `legacy/...` 写入 `source:`（照常按当前剧情自由改写提示词，不改源节点；不计入 `custom` 新增帧，且享受来源存在性与人数校验）。纯原创帧或多动作融合帧写 `source: custom`，参考动作写入 `inspired_by`（主组或跨组帧若额外借鉴了第二个动作的局部细节，也可附 `inspired_by`）。帧 id 用于回挂结果，修改提示词时保持稳定。
 - 权重、语言和长度遵守目标格式。不要写画师名、质量前缀或生图参数；不要修改素材源节点或 front matter 的请求部分。
 - 负向按需精简（禁堆无诱因防线、禁误伤角色词）：`negative` 只屏蔽角色预设、画风或本帧 `positive` 确实会自然漂移出的干扰项与伴生瑕疵；**不要写入画面本来就不会出现的要素**（例如已从正词删去的旧场景/旧道具如 `checkerboard`、`pendulum`、`ornate chair`，纯白空间不会凭空出现的 `couch / sofa / bedroom / curtain / wooden wall`，或无正文诱因的男配肤色体型词 `dark-skinned male / muscular` 等）。删掉正词诱因即可消失的元素，禁止再塞入 `negative` 占权重或引发误伤。此外，需要部分脱衣或去配件时，**只封通用款式词**（如 `capelet, capelets, cape` 或 `wedding ring`），**禁止把角色强绑定的专属配色/特征词**（如 `purple_capelet`、`purple_skirt`、`ring`）写进 `negative`，避免压伤人物整体特征与衣身结构。
 - 每帧备注（notes）只描述当前画面的剧情定位、衔接理由与画面现况，**严禁写入改词历史、修复日志或排查过程**（如“修复了某某冲突 / 删除了某某旧词 / 防吞泡调试”等应留在本轮汇报而非写进契约正文）；须将以下 5 项精简状态**各自另起一行单独标注**（每行 10~25 字短语，不写长句），并与本帧 `size:` 及 `positive` / `negative` 严格一致：

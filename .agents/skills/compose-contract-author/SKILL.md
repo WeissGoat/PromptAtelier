@@ -56,14 +56,15 @@ description: >-
 | `uv run tm-core contract generate <id> --artist <ref> [--frames f01,f05] [--nt 1] [--dry-run] [--wait] [--allow-locked]` | 按契约帧出图；草稿可用。`--dry-run` 预检不花额度且已自动剥离 vibe base64；去掉 `--dry-run` 提交后台任务（同渲染后端自动 FIFO 排队，默认保护锁定帧） |
 | `uv run tm-core contract job <任务id> [--wait] [--timeout 1800]` | 查出图进度和结果；超时返回 `wait_timed_out/still_running`，切勿重提，也无需手写轮询脚本 |
 | `uv run tm-core contract results <id> [--frames f01] [--all]` / `contract review <id> --sheets` | `results` 的每帧 `linked` 另列来源图、原始轮次及失败或取消项。可直接查图，无需重新生成。换号、新增帧不继承。默认复核和本地状态只统计本契约，详见 `compose-contract-review` Skill |
-| `uv run tm-core kb facets` / `kb search [--cast …] [--domain …] [--pose …] [--character-scope …] [--text "词"] [--min-star 3] [--clean-only] [--limit 10] [--max-per-group 2]` / `kb show <ref>` | 检索动作知识库（SQLite + FTS5，免 `--config` 自动加载）：先用受控字段缩范围再配 `--text`，`search` 默认返回 10 条、同故事集最多 2 条防连拍刷屏、`new/` 与高星级优先、带 `hygiene_notes` 提示旧权重/画风残余与 `collections`；`show` 返回精简完整正负词（`--raw` 读源文件） |
-| `uv run tm-core kb similar <ref> [--cross-collection] [--min-sim 0.45]` / `kb similar --tags "…"` | 基于规范化标签精确 Jaccard 找近似动作骨架（抽卡不稳换同题材替代构图，或入库前查重） |
-| `uv run tm-core kb collections [--kind stn\|st] [--domain …] [--cast …] [--text "词"]` / `kb show-collection <组ref> [--limit 30] [--offset 0] [--all]` / `kb status` | 按主题发现 `stn_*` / `st_*` 动作组与分页成员（配合 `contract action-group` 取词）；`kb status` 查看索引新鲜度与健康统计 |
+| `uv run tm-core kb facets` / `kb search --compact [--source new] [--cast …] [--pose …] [--text "词"] [--limit 10]` / `kb show <ref>` | 先用结构化条件和短关键词取摘要，再对入选动作看完整正负词。省略 `--source` 同搜 `new`、`legacy`。`--clean-only` 可过滤旧语法及画风残留。 |
+| `uv run tm-core kb similar <ref> --mode diverse --compact [--cross-collection] [--min-sim 0.35]` | 换构图时折叠相互近似的候选。初查默认 0.40，跨组结果少可降到 0.35。找变体用 `--mode similar`，查重用 `--mode duplicate`。 |
+| `uv run tm-core kb categories` / `kb collections` / `kb search --collection <组> --category <分类目录> --compact` | 按组或分类找动作。两者同时指定取交集。要精确姿势再传 `--pose`，不能从目录名推断。 |
+| `uv run tm-core kb related <ref> --by category --compact` / `--by collection --compact` / `--neighbors 2 --compact` | 反查同分类、同组或相邻位置。跨组重复时用 `--collection <组>` 限定。`kb show-collection <组> --all` 逐位置看原顺序和空缺。 |
 
 `show`、`generate`、`results`、`review`、`pack-review` 支持 `--section f11-f20`。单独用 `--frames f11-f20` 仍会在 f20 处停止。三个局部写入命令可用 `--expected-hash` 校验普通 `show` 返回的整份契约 `file_hash`，其他段改动也会使它失效。
 
 `--config` 默认取 `$TAGS_MACHINE_CONFIG`，再找 `configs/local.yaml`、`configs/cloud.yaml`。契约文件在 `<design_root>/动作改2/contracts/<id>.md`。`tm-core kb` 命令无需手动传 `--config`，自动按 `$TAGS_MACHINE_KB_CONFIG` → `configs/knowledge_base.yaml` → `configs/local.yaml` 推导并查询本地 SQLite 索引（未构建或素材库大更新后运行一次 `uv run tm-core kb import`）。
-触发规则：在**无主动作组的自由/跨组编排**、**新增涉及新体位/道具/构图的 `custom` 帧**，或**审图后同帧构图/体位反复抽偏需大改骨架**时，先用 `kb search` / `kb collections` 检索现成稳定动作骨架（日常单帧局部小改词无需全搜）；直接复用骨架写 `source: <动作ref>`，融合改造写 `source: custom` + `inspired_by: <动作ref>`。
+在**自由或跨组编排**、**新增涉及新体位、道具、互动或构图的帧**、**审图后反复偏离，准备换构图**时先查 KB。局部修词无需全搜。`kb status` 可查索引状态。默认只收录 `new/`、`legacy/` 中存在 `classify.yaml` 的原始节点，动作组和分类由视图关联。用 `categories`、`memberships` 查看来源关系，按 `position` 找组内位置。跨组复用写 `source: new/...` 或 `source: legacy/...`，融合改造写 `source: custom` 并把原始 ref 列入 `inspired_by`。主组内同一动作多次出现时用 `contract context` 返回的 `#序号` 或成员路径。旧视图路径先用 `kb show` 换算，完整规则见[知识库说明](../../../docs/knowledge_base_readme.md)。
 命令输出统一是 UTF-8 的 JSON（要求 prompt 是 Markdown）；在 PowerShell 里中文乱码时先设 `$OutputEncoding = [Console]::OutputEncoding = [Text.UTF8Encoding]::new()`。
 
 `artists / generate / job` 使用正在运行的 PromptAtelier 后台，无需浏览器。自动读取 `runtime/dev_web.json`，也可用 `--server http://127.0.0.1:53211` 或 `$PROMPTATELIER_URL` 指定；使用**该后台**的配置和契约目录，不接受 `--config / --root`。其他本地契约命令仍按上面的配置规则。

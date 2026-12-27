@@ -60,6 +60,8 @@ class KnowledgeBaseConfig(BaseModel):
     catalog_dir: Path
     sources: list[KnowledgeBaseSourceConfig]
     config_path: Path
+    # Older, explicitly configured catalogs can still index standalone story directories.
+    originals_only: bool = False
 
     @model_validator(mode="after")
     def validate_config(self) -> KnowledgeBaseConfig:
@@ -71,6 +73,11 @@ class KnowledgeBaseConfig(BaseModel):
         ids = [source.id for source in self.sources]
         if len(ids) != len(set(ids)):
             raise ValueError("knowledge base source ids must be unique")
+        action_paths = {s.path for s in self.sources if s.enabled and s.kind == "action"}
+        if "originals_only" not in self.model_fields_set:
+            self.originals_only = bool(action_paths) and action_paths <= {"new", "legacy"}
+        if self.originals_only and not action_paths <= {"new", "legacy"}:
+            raise ValueError("originals_only 仅支持 new / legacy 作为动作来源")
         if not self.action_root.is_dir():
             raise ValueError(f"action_root does not exist or is not a directory: {self.action_root}")
         return self
@@ -215,33 +222,26 @@ def _derive_from_app_config(base: Path) -> KnowledgeBaseConfig:
     cache_dir = _resolve_config_path(cache_dir_raw, base, "runtime.cache_dir")
     catalog_dir = _lexical_abspath(cache_dir / "action_catalog")
 
-    sources = [
-        {"id": "action_new", "path": "new", "kind": "action", "enabled": True},
-        {
-            "id": "legacy_action_folders",
-            "pattern": "st_*",
-            "kind": "action",
-            "collection": True,
-            "enabled": True,
-        },
-        {
-            "id": "new_story_sets",
-            "pattern": "stn_*",
-            "kind": "collection",
-            "enabled": True,
-        },
-    ]
-    if (action_root / "legacy_category_view_manifest.json").is_file():
-        # Include labeled originals without an st_* entry. Keep the original
-        # collection reference when one source can also be reached via pn_legacy_*.
-        sources.append({"id": "legacy_categories", "pattern": "pn_legacy_*", "kind": "action", "enabled": True})
-        sources.append({"id": "legacy_stories", "pattern": "story*", "kind": "collection", "enabled": True})
+    sources = [{"id": "action_new", "path": "new"}]
+    # Only pre-migration installations have independent st_* folders and no legacy mount.
+    standalone = (
+        not os.path.lexists(action_root / "legacy")
+        and not (action_root / "legacy_manifest.json").exists()
+        and not (action_root / "legacy_category_view_manifest.json").exists()
+        and any(p.is_dir() for p in action_root.glob("st_*"))
+    )
+    if standalone:
+        sources.append({"id": "legacy_action_folders", "pattern": "st_*", "collection": True})
+        sources.append({"id": "new_story_sets", "pattern": "stn_*", "kind": "collection"})
+    else:
+        sources.append({"id": "action_legacy", "path": "legacy"})
     return KnowledgeBaseConfig.model_validate(
         {
             "schema": KNOWLEDGE_BASE_SCHEMA,
             "action_root": action_root,
             "catalog_dir": catalog_dir,
             "sources": sources,
+            "originals_only": not standalone,
             "config_path": _lexical_abspath(app_config_path),
         }
     )

@@ -1,6 +1,7 @@
 schema: tags-machine-core.knowledge-base/v1
 action_root: "F:/my_project/new/tags_machine/design/动作改2"
 catalog_dir: "../cache/action_catalog"
+originals_only: true
 
 sources:
   # 新动作节点唯一真源（跳过纯图片目录）
@@ -9,15 +10,8 @@ sources:
     kind: action
     enabled: true
 
-  # 旧动作组（独立物理目录，同时作为动作节点与动作组收录；与 new/ 重词时优先保留 new/）
-  - id: legacy_action_folders
-    pattern: st_*
+  # 旧库也只读取含 classify.yaml 的原始节点。动作组和分类由视图清单关联。
+  - id: action_legacy
+    path: legacy
     kind: action
-    collection: true
-    enabled: true
-
-  # 新版故事集（指向 new/ 的 Junction，仅作为动作组收录，绝不重复录入 actions 表）
-  - id: new_story_sets
-    pattern: stn_*
-    kind: collection
     enabled: true

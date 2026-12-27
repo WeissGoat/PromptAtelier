@@ -73,6 +73,8 @@ class ActionMember:
     classify: dict[str, Any] = field(default_factory=dict)
     # 成员链接指向的目录名（new/<id> 的 <id>），机器上没有 new/ 时也能按它找到成员。
     link_name: str | None = None
+    # Kept separately from the group position so existing contract hashes do not change.
+    original_ref: str | None = None
 
     @property
     def title(self) -> str:
@@ -107,6 +109,7 @@ class ActionMember:
             "title": self.title,
             "ref": self.ref,
             "group_ref": self.group_ref,
+            "original_ref": self.original_ref,
             "path": str(self.path),
             "positive": self.positive,
             "negative": self.negative,
@@ -154,6 +157,13 @@ class ActionGroup:
         if not value:
             return None
         key = _normalize_ref(value)
+        if key.startswith(("new/", "legacy/")):
+            original = [m for m in self.members if m.original_ref == key]
+            if original:
+                return original[0] if len(original) == 1 else None
+            # A same-named node in the other library is a cross-group action.
+            if any(m.original_ref and m.link_name == key.split("/", 1)[1] for m in self.members):
+                return None
         if self.groups:
             if key.removeprefix("#").isdecimal():
                 index = int(key.removeprefix("#"))
@@ -358,6 +368,11 @@ class ContractSources:
                 dirs.setdefault(_path_key(target), entry.name)
         return dirs
 
+    @cached_property
+    def _legacy_target(self) -> Path:
+        mount = self.action_root / "legacy"
+        return link_target(mount) or mount
+
     def canonical_action_ref(self, path: Path) -> str:
         """动作节点的 ref，与机器上用相对符号链接还是绝对链接 / junction 无关。
 
@@ -373,6 +388,9 @@ class ContractSources:
     def _load_member(self, entry: Path, group_dir: Path | None, target: Path | None, _signature: tuple) -> ActionMember:
         canonical = target or entry
         ref = self.canonical_action_ref(canonical)
+        original_ref = ref if ref.startswith(("new/", "legacy/")) else None
+        if target is not None and target.parent == self._legacy_target:
+            original_ref = f"legacy/{target.name}"
         if Path(ref).is_absolute() and group_dir is not None:
             ref = f"{group_dir.name}/{entry.name}"
         node = self.reader.read(entry)
@@ -389,6 +407,7 @@ class ContractSources:
             source_file=source_file,
             classify=_classify_summary(entry),
             link_name=target.name if target is not None else None,
+            original_ref=original_ref,
         )
 
     # ---- 角色 / 服装 / 背景 ----

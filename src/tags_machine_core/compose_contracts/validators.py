@@ -615,7 +615,7 @@ class SourceExists(_Base):
                     "error",
                     message,
                     frame,
-                    fix_hint="写主动作组成员 ref / #序号、跨组动作节点 ref（如 new/... 或 st_*/...），纯自定义帧写 source: custom",
+                    fix_hint="写主动作组成员 ref / #序号、跨组原始动作 ref（new/... 或 legacy/...），纯自定义帧写 source: custom",
                 ))
         for ref in frame.inspired_by:
             if ctx.references.get(ref) is None:

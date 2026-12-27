@@ -8,6 +8,8 @@ description: >-
 
 ## 主 Agent 准备材料与裁决
 
+**审后更换动作参考**。仅由负责修订的人在盲审结束后查询。用 `uv run tm-core kb show <ref>` 确认 `new/...` 或 `legacy/...` 原始动作与 `memberships`，用 `kb related <ref> --neighbors 2 --compact` 查看前后位置。构图反复偏离时用 `kb similar <ref> --mode diverse --compact --cross-collection`，候选少可降到 `--min-sim 0.35` 或查 `kb related <ref> --by category --compact`。按需用 `kb search --collection <组> --category <分类> --pose <姿势> --compact` 验证交集。动作库只提供素材，判断画面仍以实际图片为准。盲看阶段不提供任何检索结果。
+
 打包复用和重审规则适用于审词和审图。使用稳定的 `--review-round <轮次>` 时，整批重试沿用原标识。重复请求会返回 `reused=true` 和原材料路径。先查原负责人和报告，`report_exists=true` 仅表示文件存在。复核人按包尾命令用 `submit-review` 提交完整原文。负责人执行 `uv run tm-core contract validate-review "<原始 pack_path>"`，确认 `verified` 后核对内容与授权。`needs_check` 须核查，草稿通过不算正式提交。已有审查在跑时等待回报，不重复派发。若旧图已有报告且词版已变化，先核实是否传入旧任务文件，优先使用新版出图。仅在明确要求独立重审或已确认原包损坏时加 `--force-new`，保留原始报告和盲看快照。
 
 **多角色顺序核查**。主 Agent 在预检或解锁后的复核中，对照帧头与实际提交词。例如 `characters: c1, c3, c2` 要求临时配角 `c3` 第二个提交。只计有正向块的角色，漏列的按顶层节点顺序、再按正向块出现顺序补齐。NovelAI 显式分角色时，按 `--dry-run` 或对应 PNG 元数据中的正负 `char_captions` 逐项核对。提交顺序不保证画面站位，实际位置由盲审确认。有效顺序改变会更新 `prompt_hash`，不要用旧词版图片验证新顺序。

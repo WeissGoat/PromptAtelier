@@ -71,6 +71,10 @@ def _item_facet_rows(item: ActionCatalogItem) -> list[tuple[str, str, str]]:
     cls = item.classification
     add("source", item.source.group)
     add("source_root", item.source.root_id)
+    for category in item.categories:
+        add("category", category)
+    for collection in item.collections:
+        add("collection", collection)
     add("phase", cls.phase)
     add("species", cls.species)
     add("cast", cls.cast)
@@ -313,6 +317,15 @@ def _write_sqlite_catalog(
                 has_action INTEGER NOT NULL
             );
 
+            CREATE TABLE action_aliases (
+                alias_ref TEXT PRIMARY KEY,
+                action_ref TEXT NOT NULL REFERENCES actions(ref)
+            );
+            CREATE VIEW category_items AS
+                SELECT value AS category_ref, ref AS action_ref FROM action_facets WHERE field = 'category';
+            CREATE VIEW categories AS
+                SELECT category_ref AS ref, COUNT(*) AS member_count FROM category_items GROUP BY category_ref;
+
             CREATE TABLE warnings (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 ref TEXT NOT NULL,
@@ -409,6 +422,10 @@ def _write_sqlite_catalog(
             facet_rows,
         )
         conn.executemany(
+            "INSERT INTO action_aliases (alias_ref, action_ref) VALUES (?, ?)",
+            ((alias, item.ref) for item in items for alias in item.path_aliases),
+        )
+        conn.executemany(
             "INSERT INTO actions_fts (ref, name_text, positive_text, classify_text) VALUES (?, ?, ?, ?)",
             fts_rows,
         )
@@ -494,6 +511,8 @@ def _write_sqlite_catalog(
             CREATE INDEX idx_actions_alias ON actions (alias_group);
             CREATE INDEX idx_facets_field_norm ON action_facets (field, value_norm, ref);
             CREATE INDEX idx_facets_ref ON action_facets (ref);
+            CREATE INDEX idx_view_members ON action_facets (field, value, ref)
+                WHERE field IN ('collection', 'category');
             CREATE INDEX idx_collection_items_col ON collection_items (collection_ref, item_order);
             CREATE INDEX idx_collection_items_act ON collection_items (action_ref);
             CREATE INDEX idx_warnings_ref ON warnings (ref);

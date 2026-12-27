@@ -10,7 +10,9 @@ from unittest.mock import patch
 
 from tags_machine_core.batch.models import SelectorSpec
 from tags_machine_core.batch.selectors import SelectorContext, expand_selector, matching_directories
+from tags_machine_core.compose_contracts.sources import ActionGroup, ContractSources
 from tags_machine_core.knowledge_base.importer import _discover_node_dirs
+from tags_machine_core.knowledge_base import CatalogStore, import_catalog, load_default_knowledge_base_config, show_action
 from tags_machine_core.node_pools.models import NodePoolSource
 from tags_machine_core.node_pools.selectors import NodePoolSelectorContext, expand_node_pool_source
 from tags_machine_core.nodes.action_legacy import discovery_dirs, discovery_glob, is_legacy_source
@@ -80,6 +82,41 @@ class ActionLegacyTest(TestCase):
         result = expand_selector(role="action", spec=SelectorSpec(**kwargs),
                                  context=SelectorContext(base_dir=self.root, collections={}))
         return {Path(p) for p in result}
+
+    def test_contract_resolves_same_named_originals_by_mount_and_preserves_group_positions(self):
+        new = node(self.root / "new" / self.raw.name)
+        for group, target in (("st_old", self.raw), ("stn_new", new), ("st_another", self.raw)):
+            folder = self.root / group
+            folder.mkdir()
+            link(folder / "01_scene", target)
+        sources = ContractSources(self.root.parent)
+        old = sources.load_action_group("st_old")
+        current = sources.load_action_group("stn_new")
+        combined = ActionGroup.combine([old, current])
+        self.assertEqual(combined.find_member("legacy/original-name").index, 1)
+        self.assertEqual(combined.find_member("new/original-name").index, 2)
+        self.assertIsNone(old.find_member("new/original-name"))
+        repeated = ActionGroup.combine([old, sources.load_action_group("st_another")])
+        self.assertIsNone(repeated.find_member("legacy/original-name"))
+        self.assertEqual(repeated.find_member("st_another/01_scene").index, 2)
+
+    def test_kb_originals_without_manifests_use_junctions_only_as_relations(self):
+        self.manifest.unlink()
+        (self.base / "configs").mkdir()
+        (self.base / "configs/local.yaml").write_text("legacy: {design_root: design}", encoding="utf-8")
+        for directory in (self.new, self.raw):
+            (directory / "classify.yaml").write_text("cast: solo", encoding="utf-8")
+        group = self.root / "st_shared"
+        group.mkdir()
+        link(group / "01_original", self.raw)
+        with patch.dict(os.environ, {"TAGS_MACHINE_CONFIG": "", "TAGS_MACHINE_KB_CONFIG": ""}):
+            cfg = load_default_knowledge_base_config(cwd=self.base)
+        summary = import_catalog(cfg)
+        self.assertEqual(summary.record_count, 2)
+        db = CatalogStore.from_config(cfg).open_current()
+        self.assertEqual(show_action(db, "st_shared/01_original", compact=True)["ref"], "legacy/original-name")
+        self.assertEqual(show_action(db, "new/renamed", compact=True)["categories"], ["pn_pose"])
+        self.assertEqual(show_action(db, "pn_pose/renamed", compact=True)["collections"], ["stn_queue"])
 
     def test_registered_collection_and_category_links_keep_their_identity(self):
         from tags_machine_core.knowledge_base.legacy_identity import matches_legacy_id

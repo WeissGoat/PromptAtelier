@@ -4,6 +4,8 @@
 
 ### 分级评审
 
+在盲看结束、负责人决定更换构图时，用 `uv run tm-core kb similar <ref> --mode diverse --compact --cross-collection` 找替代动作。候选少可放宽到 `--min-sim 0.35`，或用 `kb related <ref> --by category --compact` 换角度查找。用 `kb related <ref> --neighbors 2 --compact` 检查组内衔接。先按 `kb show <ref>` 核对实际属性和完整提示词，按[编写规范](authoring_guide.md#动作知识库检索kb)登记原始来源。检索内容不要传给阶段一盲审人。
+
 按改动影响选择评审深度，避免局部微调触发全组重审：
 
 - **完整复核**：首次编写且有状态变化规划、或跨帧状态链大改时，走独立子 Agent 逐帧审查 + 整组纵向回看 + 主 Agent 裁决；修补后需复核最终版。

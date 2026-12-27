@@ -20,7 +20,7 @@
 | 角色适配 | 不耦合 `selected_keys` 或预设规则，由 Agent 自己判断 |
 | 第一期执行方式 | Web 生成「要求 prompt」，用户复制给任意外部 agent 处理 |
 | 动作组 | `st_*` 与 `stn_*` |
-| 契约粒度 | 一份契约对应一个动作组；新增帧可以参考任意动作 |
+| 契约粒度 | 支持自由编排、单组或按输入顺序拼接多组。每帧都可以附加参考动作 |
 | 多角色 | 选了多个角色且要求中有说明时，Agent 可以把角色分配到动作中的不同人物；否则保留动作原词 |
 | 动作内容读取 | 使用统一 `NodeReader`：有 `tags.txt` 时正负面都从文本读取（正向排除注释、type 和扩展指令；负面解析 uc / origin_uc / after_uc / negative_prompt / after_negative_prompt）；没有文本时才读取 YAML 提示词。meta.yaml 中其余结构化元数据仍保留，tags.compiled.txt 不隐式优先 |
 | 采用 | 每帧可采用多张，记录存在 PromptAtelier 出图目录，不写进契约 |
@@ -32,7 +32,7 @@
 | 已有能力 | 位置 | 用途 |
 |---|---|---|
 | AgentComposer：`composer: agent` + `agent_result` → PromptBundle，画风由 renderer 叠加 | `composers/agent.py`、`services/json_api.py` | **生图通道直接复用**：每帧的 positive/negative 作为 `agent_result` 提交，artist 仍由脚本控制 |
-| 动作知识库 Catalog（`tm-core kb facets/search/show/similar/collections/status`，SQLite + FTS5） | `src/tags_machine_core/knowledge_base/`（唯一入口，`动作改2/tools/knowledge_base` 已废弃） | Agent 新增/改写场景时免配置检索参考动作与近似骨架 |
+| [动作知识库](knowledge_base_readme.md) | `src/tags_machine_core/knowledge_base/`，SQLite + FTS5 | 按原始动作、组名、分类目录、属性和前后位置找参考 |
 | 契约与提示词 Skill：`compose-contract-author`、`nai45-prompt` / `nai5-prompting` | `.agents/skills/`、全局提示词 Skill | 检索流程内联在 `compose-contract-author` 中，不再依赖旧 `action-kb-search` |
 | 节点信息：角色分区、`character_scope`、`clothing.state`、`classify.yaml` | 节点 `meta.yaml` / `classify.yaml` | 作为 Agent 判断的信息 |
 | tag 归一化、去重、冲突规则 | `policies/rules/` | 校验器复用；Web 解析的归一化规则与之保持一致 |
@@ -89,7 +89,7 @@ PromptAtelier/cache/contract_index.json   # 可重建索引：按节点筛选、
 - 文件名即 `id`：Web 创建时按「创建时间 + 动作组 ref」生成，重名时加短后缀。保留中日文等字母数字（如 `20261104-0238_stn_铃兰x忍冬`），空格、斜杠等其他字符换成 `_`。人可读的名称放在 `title` 中，由 Agent 选填。
 - 一个任务一个文件，请求信息和产物在同一个文件里；「要求 prompt」由 Web 按需生成，不落盘。
 - 历史与回滚依赖动作库仓库（`tags_machine_node_story`）的 git。
-- 不影响现有工具：KB 将 `new/` 与 `st_*` 录入动作表、`stn_*` 仅作为动作组外键关联 `new/`（不重复收录动作），分类视图只管理 `pn_*` / `stn_*`。
+- KB 默认只收录 `new/` 和 `legacy/` 中有 `classify.yaml` 的原始动作。`pn_*`、`pn_legacy_*` 是分类关系，`stn_*`、`st_*`、`story*` 是动作组关系。目录名不保证每个成员的属性，精确属性要核对 `classification`。契约主组仍选 `st_*` 或 `stn_*`，可从 `story*` 借用单个原始动作。
 
 ---
 
@@ -161,8 +161,8 @@ looking back, standing, by window, night, classroom
 - front matter：YAML，由 Web 创建；Agent 只填 `title`、`author`，以及完成后把 `status` 改为 `done`。
 - 帧：每个 `## <帧id> <标题>` 开始一帧。帧 id 用于回挂出图结果，修改提示词时保持不变。
 - 帧元数据：标题下方 `key: value` 行，目前有：
-  - `source`：动作 ref，或 `custom`
-  - `inspired_by`：可选，多个用逗号分隔
+  - `source` 使用主组成员路径、`#序号`、跨组原始 ref（`new/...` 或 `legacy/...`）或 `custom`。同一节点在组内多次出现时，使用契约上下文给出的成员路径或序号定位
+  - `inspired_by` 可在任意帧列出其他参考动作，多个用逗号分隔
   - `stage` 可选，阶段或幕号。单行自由文本，如 `序章`、`03`、`第二幕 · 重逢`。帧卡和故事板显示标签，帧目录可搜索。省略或清空时隐藏，不继承前一帧，也不影响提示词和出图关联。
   - `characters`：本帧出现的角色，按分角色提示词的提交顺序列出，如 `c1, c3, c2`（见 §4.4）
   - `size`：可选，本帧分辨率方向，取 `portrait`（竖）/ `landscape`（横）/ `square`（方）。只写方向，具体像素由所选画风的尺寸预设决定（与 Custom 的尺寸选项一致）；不写表示由生图时决定
@@ -220,7 +220,7 @@ looking back, standing, by window, night, classroom
 | 角色 c1/c2… | 角色节点各分区的词（记下 section） |
 | 动作 | 本帧 `source` 动作 node 的正向 / 负面词 |
 | 服装 / 背景 | 选中的服装、背景节点 |
-| 参考 | `inspired_by` 中的动作（仅自定义帧） |
+| 参考 | `inspired_by` 中的动作 |
 
 归一化规则：去权重、下划线↔空格、大小写、转义括号；与 `policies/rules/tag_normalize.py` 保持一致。
 
@@ -324,7 +324,7 @@ class ContractValidator(Protocol):
 | `duplicate_tags` / `tag_conflict` | 复用现有 policies 规则 |
 | `character_count` | `1girl/2girls/1boy` 与 `characters`、动作 `cast` 一致（主提示词没写人数 tag 时按各角色块加总） |
 | `character_blocks` | 分角色（§4.4）：`characters` 中的角色都有 cN 块；行内 `::character X:` 与 cN 块混用（error）；cN 块里写了其他角色的词、分角色时角色词留在主提示词（warn）。作品名、role 分区不参与判断 |
-| `source_exists` | `source` 属于本动作组；`inspired_by` 存在 |
+| `source_exists` | 非自定义帧的来源须为可定位的组成员或可读取的动作节点。来源缺失报错，辅助参考缺失告警 |
 | `coverage` | 动作组中没有被任何帧使用的成员（warn） |
 | `identity_anchor` | 帧的 `characters` 里有某角色，但提示词（有 cN 块时看 cN 块）里没有这个角色的任何身份词（角色节点的 character / hair / eyes 等分区），特写最常见，出图会换人（warn） |
 | `frame_novelty` | 相邻两帧去掉全组共用的词（出现在 60% 以上帧里的身份、服装、场景词）后只差一个词或完全相同（warn）；换了画幅或出场人物的不比较 |
@@ -346,7 +346,9 @@ class ContractValidator(Protocol):
 | `contract check <id>` | 解析 + 校验，输出 issues（JSON） |
 | `contract results <id> [--frames] [--artist] [--current-only] [--all]` | 每帧出图状态（有图 / 缺图 / 只有旧图 / 最近一次失败 / 排队）、最新一轮的图、轮次、失败原因 |
 | `contract review <id> [--sheets]` | 出图复核：代表图、PNG 元数据检查、连续性校验结果、待办；`--sheets` 生成联系表 |
-| `kb facets/search/show/similar/collections/status` | 免 `--config` 检索参考动作、近似骨架与 `stn_*`/`st_*` 动作组 |
+| `kb search --compact`、`kb show <ref>` | 用 `--source`、`--collection`、`--category` 和真实分类属性组合搜索，再读完整动作 |
+| `kb categories`、`kb collections`、`kb show-collection <组> --all` | 发现分类和动作组，完整查看有序位置 |
+| `kb related <ref> --neighbors 2`、`kb similar <ref> --mode diverse --compact` | 查看相邻动作或寻找不同构图，按需用 `--by category` 或 `--by collection` 反查关系 |
 
 `--section` 按原编号选择整段，保留契约顺序。范围两端可以只有扩展帧。例如 `--section f46-f48` 包含 `f46c1b` 和 `f48_1`，即使没有 `f46` 或 `f48`。单独用 `--section f48` 会选中该编号的全部帧。如果某个端点连扩展帧也没有，命令会报错。搭配 `--frames` 时只选段内指定的实际帧 ID 或位置范围，越界会报错。帧头的 `stage` 仅供展示。
 
@@ -411,7 +413,7 @@ Agent 直接编辑契约文件，不需要额外的写入命令。命令输出�
 - 每帧三种视图（顶部切换）：
   - **标记**：保留 Agent 的换行排版，tag 按 §5.2 着色，悬停显示来源与原文。
   - **原文**：代码块原文，可复制。
-  - **来源原文**：来源动作 node 的原始正向 / 负面提示词，标明读取自哪个文件（`meta.yaml` 或 `tags.txt`）；`st_*` 动作的负面为空。自定义帧显示参考动作的原始提示词。
+  - **来源原文** 显示来源或参考动作的正负提示词及文件名。有 `tags.txt` 时按文本读取，无文本时回退 YAML。
 - Diff 不单独占视图，显示在每帧内容下方（§5.3，只含改写 / 删除 / 新增）；顶部「显示 Diff」开关控制，默认打开。
 - 翻译：顶部提供「翻译来源」（谷歌翻译 / AI 翻译）和「译文 开/关」，打开后在标记视图和 Diff 中每个 tag 后显示〔中文〕。直接复用画风工坊的翻译能力：后端 `POST /translate`（`llm/translate.py`、`google_translate`，带缓存），前端 `styleLab/translations.ts` 的 `translationStore` / `useTranslations`（请求合并、失败不重复请求）。实现时把这两个前端模块从 `styleLab/` 挪到公共目录，供两个页面共用。
 - 校验问题标在对应 tag 或帧上。
@@ -492,7 +494,7 @@ Agent 直接编辑契约文件，不需要额外的写入命令。命令输出�
 | 部分 | 位置 | 说明 |
 |---|---|---|
 | 契约解析 / 写回 / 创建 / 索引 | `src/tags_machine_core/compose_contracts/`（`parser.py`、`store.py`、`service.py`） | 包名用 `compose_contracts`，因为 `contracts.py` 已是 PromptBundle 等数据模型 |
-| 动作组与来源节点 | `compose_contracts/sources.py` | 沿用 `NodeReader`；成员 ref 取链接指向的 `new/<id>`：Linux 是相对符号链接 `../new/<id>`，Windows 上成员和 `new` 都是指向同一外部目录（如 `G:/GoogleDrive/action`）的 junction，按 `new` 的指向换算，两边得到同样的 ref 和组 hash。也接受 `stn_x/01_...`、成员目录名、`#N`；本机换算不出 `new/` 时按最后一段（链接目标目录名）匹配 |
+| 动作组与来源节点 | `compose_contracts/sources.py` | `NodeReader` 按实际路径读素材。`original_ref` 识别 `new/<id>` 和 `legacy/<id>`，保留已有组成员 ref 与哈希。重名或重复位置优先写成员路径或 `#N`。KB 的 `position` 对应导出清单，契约按实际可加载的组成员编号。 |
 | 格式 profile | `configs/prompt_formats/`（nai-v3、nai-v4、nai-v4.5、nai-v5、nai-v5-curated、sdxl-danbooru） | `contract.formats_dir` 可改目录 |
 | 校验器 | `compose_contracts/validators.py` | §7 的 11 个全部实现，另加 `character_blocks`（§4.4）、`identity_anchor`、`frame_novelty`；`token_length` 用真实分词器，见 §12.1 |
 | token 计数 | `src/tags_machine_core/prompt_tokens.py` | 契约帧、`contract check` 的 `tokens`、`/compose-preview` 的 `token_usage` 共用 |

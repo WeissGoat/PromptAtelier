@@ -78,6 +78,13 @@ class CatalogActionSummary(BaseModel):
     negative_hash: str
 
 
+class Membership(BaseModel):
+    ref: str
+    position: int
+    total: int
+    member_ref: str
+
+
 class ActionCatalogItem(BaseModel):
     schema_id: str = Field(default=CATALOG_ITEM_SCHEMA, alias="schema")
     ref: str
@@ -98,6 +105,9 @@ class ActionCatalogItem(BaseModel):
     canonical_ref: str
     aliases: list[str] = Field(default_factory=list)
     collections: list[str] = Field(default_factory=list)
+    categories: list[str] = Field(default_factory=list)
+    memberships: list[Membership] = Field(default_factory=list)
+    path_aliases: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
 
     model_config = ConfigDict(populate_by_name=True)
@@ -113,7 +123,7 @@ class CatalogCollectionItem(BaseModel):
 
 class CatalogCollection(BaseModel):
     ref: str
-    kind: Literal["stn", "st", "collection"] = "collection"
+    kind: Literal["stn", "st", "story", "collection"] = "collection"
     source_root_id: str
     member_count: int = 0
     indexed_member_count: int = 0
@@ -141,6 +151,9 @@ class KnowledgeBaseImportResult(BaseModel):
 class CatalogManifest(BaseModel):
     schema_id: str = Field(default="tags-machine-core.action-catalog-manifest/v1", alias="schema")
     storage_format: str = "sqlite/v2"
+    relation_version: int = 0
+    originals_only: bool = False
+    skipped_unclassified: dict[str, int] = Field(default_factory=dict)
     catalog_hash: str
     created_at: str
     action_root: str

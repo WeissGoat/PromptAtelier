@@ -20,7 +20,9 @@ from .query import (
     build_facets,
     catalog_status,
     find_similar_actions,
+    list_categories,
     list_collections,
+    related_actions,
     search_actions,
     show_action,
     show_collection,
@@ -54,6 +56,8 @@ def add_knowledge_base_subparser(
     _add_common(search_parser)
     for field in (
         "source",
+        "collection",
+        "category",
         "phase",
         "species",
         "cast",
@@ -69,6 +73,9 @@ def add_knowledge_base_subparser(
         search_parser.add_argument(f"--{field}", action="append")
     search_parser.add_argument("--text")
     search_parser.add_argument("--limit", type=int, default=10)
+    search_parser.add_argument("--offset", type=int, default=0)
+    search_parser.add_argument("--all", dest="show_all", action="store_true", help="显示全部匹配动作")
+    search_parser.add_argument("--compact", action="store_true", help="只返回动作摘要和关系")
     search_parser.add_argument(
         "--max-per-group",
         type=int,
@@ -97,12 +104,31 @@ def add_knowledge_base_subparser(
     )
     _add_common(collections_parser)
     collections_parser.add_argument("--text")
-    collections_parser.add_argument("--kind", choices=("stn", "st"))
+    collections_parser.add_argument("--kind", choices=("stn", "st", "story"))
     collections_parser.add_argument("--domain", action="append")
     collections_parser.add_argument("--cast", action="append")
     collections_parser.add_argument("--limit", type=int, default=30)
     collections_parser.add_argument("--include-empty", action="store_true")
     collections_parser.set_defaults(func=cmd_collections)
+
+    categories = commands.add_parser("categories", parents=parents, help="按来源和动作属性查询分类目录及成员数")
+    _add_common(categories)
+    for field in ("source", "cast", "domain", "collection"):
+        categories.add_argument(f"--{field}", action="append")
+    categories.add_argument("--text", help="分类目录名关键词")
+    categories.add_argument("--limit", type=int, default=30)
+    categories.add_argument("--offset", type=int, default=0)
+    categories.set_defaults(func=cmd_categories)
+
+    related = commands.add_parser("related", parents=parents, help="查同分类、同动作组或相邻成员")
+    _add_common(related)
+    related.add_argument("ref")
+    related.add_argument("--by", choices=("category", "collection"))
+    related.add_argument("--collection", help="限定到其中一个动作组")
+    related.add_argument("--neighbors", type=int, help="每次出现位置前后各 N 个成员")
+    related.add_argument("--limit", type=int, default=10)
+    related.add_argument("--compact", action="store_true")
+    related.set_defaults(func=cmd_related)
 
     show_col_parser = commands.add_parser(
         "show-collection",
@@ -124,7 +150,12 @@ def add_knowledge_base_subparser(
     _add_common(similar_parser)
     similar_parser.add_argument("ref", nargs="?", default=None, help="已有动作节点 ref（与 --tags 二选一）")
     similar_parser.add_argument("--tags", default=None, help="直接传一段正向标签文本查重/找相似动作（与 ref 二选一）")
-    similar_parser.add_argument("--min-sim", type=float, default=0.40, help="最低 Jaccard 相似度（默认 0.40）")
+    similar_parser.add_argument("--min-sim", type=float, help="最低相似度（默认 0.40，查重 0.80）")
+    similar_parser.add_argument("--mode", choices=("similar", "diverse", "duplicate"), default="similar")
+    similar_parser.add_argument("--dedup-threshold", type=float, default=0.8, help="diverse 模式的结果间去重阈值")
+    similar_parser.add_argument("--compact", action="store_true")
+    for field in ("source", "collection", "category"):
+        similar_parser.add_argument(f"--{field}", action="append")
     similar_parser.add_argument("--max-sim", type=float, default=1.0, help="最高 Jaccard 相似度（默认 1.0）")
     similar_parser.add_argument("--limit", type=int, default=10, help="最多返回条数（默认 10）")
     similar_parser.add_argument("--cross-collection", action="store_true", help="排除与目标 ref 同属一个动作组的连拍帧")
@@ -154,9 +185,14 @@ def cmd_facets(args: argparse.Namespace) -> int:
 
 def cmd_search(args: argparse.Namespace) -> int:
     def execute(config):
+        catalog = CatalogStore.from_config(config).open_current()
         has_classify = False if args.missing_classify else (True if args.classified_only else None)
         filters = ActionSearchFilters(
             source=args.source,
+            collection=args.collection,
+            category=args.category,
+            compact=args.compact,
+            offset=args.offset,
             phase=args.phase,
             species=args.species,
             cast=args.cast,
@@ -169,7 +205,7 @@ def cmd_search(args: argparse.Namespace) -> int:
             clothing=args.clothing,
             character_scope=args.character_scope,
             text=args.text,
-            limit=args.limit,
+            limit=max(1, catalog.manifest.record_count) if args.show_all else args.limit,
             max_per_group=args.max_per_group,
             min_star=args.min_star,
             has_classify=has_classify,
@@ -177,7 +213,7 @@ def cmd_search(args: argparse.Namespace) -> int:
             all_sources=args.all_sources,
             include_empty=args.include_empty,
         )
-        return search_actions(CatalogStore.from_config(config).open_current(), filters)
+        return search_actions(catalog, filters)
 
     return _run(args, execute)
 
@@ -191,6 +227,20 @@ def cmd_show(args: argparse.Namespace) -> int:
             compact=not args.raw,
         ),
     )
+
+
+def cmd_categories(args: argparse.Namespace) -> int:
+    return _run(args, lambda config: list_categories(
+        CatalogStore.from_config(config).open_current(), source=args.source, cast=args.cast,
+        collection=args.collection, domain=args.domain, text=args.text, limit=args.limit, offset=args.offset,
+    ))
+
+
+def cmd_related(args: argparse.Namespace) -> int:
+    return _run(args, lambda config: related_actions(
+        CatalogStore.from_config(config).open_current(), args.ref, by=args.by,
+        collection=args.collection, neighbors=args.neighbors, limit=args.limit, compact=args.compact,
+    ))
 
 
 def cmd_collections(args: argparse.Namespace) -> int:
@@ -229,6 +279,12 @@ def cmd_similar(args: argparse.Namespace) -> int:
             tags=args.tags,
             min_sim=args.min_sim,
             max_sim=args.max_sim,
+            mode=args.mode,
+            dedup_threshold=args.dedup_threshold,
+            source=args.source,
+            collection=args.collection,
+            category=args.category,
+            compact=args.compact,
             limit=args.limit,
             cross_collection=args.cross_collection,
             all_sources=args.all_sources,
@@ -254,7 +310,7 @@ def _run(args: argparse.Namespace, operation) -> int:
     try:
         config = load_default_knowledge_base_config(args.config)
         payload = operation(config)
-        _print_payload(payload, args.format)
+        _print_payload(payload, args.format, compact=getattr(args, "compact", False))
         return 0
     except (FileNotFoundError, KeyError, TypeError, ValueError, ValidationError, OSError) as exc:
         logger.error("knowledge base command failed: %s", exc)
@@ -262,9 +318,11 @@ def _run(args: argparse.Namespace, operation) -> int:
         return 2
 
 
-def _print_payload(payload: dict[str, Any], output_format: str) -> None:
+def _print_payload(payload: dict[str, Any], output_format: str, *, compact: bool = False) -> None:
     if output_format == "yaml":
         text = yaml.safe_dump(payload, allow_unicode=True, sort_keys=False)
+    elif compact:
+        text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     else:
         text = json.dumps(payload, ensure_ascii=False, indent=2)
     try:

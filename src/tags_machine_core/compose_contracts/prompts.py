@@ -12,7 +12,7 @@ FRAME_FORMAT_GUIDE = """\
 每帧一个二级标题小节，帧 id 用 f01、f02…，新增帧可用 f02b 这样插在中间：
 
 ## f01 帧标题（简短中文）
-source: <动作节点 ref>             # 主组成员 ref / #序号，或跨组动作节点 ref（new/...、st_*/...）；纯自定义帧写 source: custom
+source: <动作节点 ref>             # 主组成员 ref / #序号，或跨组原始动作 ref（new/...、legacy/...）；纯自定义帧写 source: custom
 inspired_by: <参考动作 ref>        # 可选，辅助参考动作 ref（主组/跨组/custom 帧均可写）；多个用逗号分隔
 characters: c1                     # 按分角色提示词的提交顺序列出本帧角色
 size: portrait                     # 可选：portrait / landscape / square
@@ -205,7 +205,7 @@ def render_tools_prompt(
             f"1. 先读 Skill：{skill_path}；首次编写/写词前再读 `src/tags_machine_core/compose_contracts/authoring_guide.md`（写初稿阶段无需预读复核规范）。",
             f"2. `{cli} contract show {contract_id}{config_arg}` 看请求和已写的帧；`{cli} contract context {contract_id} --summary{config_arg}` 看角色/素材与主动作组结构，"
             f"再用 `--members 1-20` 分段取提示词（避免一次取全组被截断）。需要跨组借用其他 `st_*` / `stn_*` 动作组时用 `{cli} contract action-group <组ref> --summary{config_arg}` 与 `--members` 分段查阅。已写的帧多时用 `--summary` / `--frames f01-f30` 分段看。",
-            f"3. 在对话中提出创作方案并等待用户确认（遇到自由/跨组编排、新增含新体位/道具/构图的 `custom` 帧，或大改骨架时，先用 `{cli} kb search` / `{cli} kb show` / `{cli} kb collections` 免配置检索已验证动作骨架；跨组直接采用的动作写入 `source: <动作节点ref>`，纯原创或融合多动作写 `source: custom` 并在 `inspired_by` 列参考）。确认后写计划区，并按目标格式读完对应提示词 Skill（`nai45-prompt` / `nai5-prompting`）再逐帧拼词。",
+            f"3. 在对话中提出创作方案并等待用户确认（遇到自由/跨组编排、新增含新体位/道具/构图的 `custom` 帧，或大改骨架时，先用 `{cli} kb search --compact` 查动作，`{cli} kb categories` 和 `{cli} kb collections` 找目录和组，按需交叉指定 `--category` 和 `--collection`。用 `{cli} kb related <ref> --neighbors 2` 看相邻动作，`{cli} kb show <ref>` 核对完整词。跨组采用 `new/...` 或 `legacy/...` 原始 ref，主组重复位置写 `#序号` 或成员路径，纯原创或融合多动作写 `source: custom` 并在 `inspired_by` 列参考）。确认后写计划区，并按目标格式读完对应提示词 Skill（`nai45-prompt` / `nai5-prompting`）再逐帧拼词。",
             f"4. `{cli} contract check {contract_id}{config_arg}` 修到无 error 并逐条审阅 warn。有状态变化规划或进入修订时，再按需阅读 `src/tags_machine_core/compose_contracts/review_guide.md` 安排独立复核与裁决，复核报告落盘到 `<出图目录>/.contract_review/{contract_id}/reports/`，完成后将 `status: pending` 改为 `status: done`。",
             f"5. 试画或出图前先询问用户指定画风，用 `{cli} contract artists --query <搜索词>` 查 ref；先 `--dry-run` 预检再去掉 `--dry-run` 提交（`{cli} contract generate` / `contract job <任务id> --wait`）。出图后用 `{cli} contract review {contract_id} --sheets{config_arg}` 准备材料并按 `compose-contract-review` Skill 安排图片复核。",
             "",
@@ -269,7 +269,7 @@ def render_standalone_prompt(detail: dict[str, Any], profile: FormatProfile | No
             "## 帧格式",
             FRAME_FORMAT_GUIDE,
             "",
-            "source 写上面动作组成员的 ref，或跨组动作节点 ref（如 new/...、st_*/...）；纯原创帧写 source: custom（纯对话模式没有工具检索参考动作时，inspired_by 可省略）。",
+            "source 写上面动作组成员的 ref，或跨组动作节点 ref（new/...、legacy/...）。纯原创帧写 source: custom（纯对话模式没有工具检索参考动作时，inspired_by 可省略）。",
             "",
             *existing_plan(detail),
             writing_guide(),

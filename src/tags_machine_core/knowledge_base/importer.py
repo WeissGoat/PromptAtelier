@@ -28,7 +28,9 @@ from .models import (
     CatalogSource,
     CatalogWarning,
     KnowledgeBaseImportResult,
+    Membership,
 )
+from .views import read_views, retain_aliases
 from .normalization import (
     canonicalize_prompt_tags,
     detect_hygiene_flags,
@@ -43,6 +45,28 @@ logger = get_logger(__name__)
 NODE_FILENAMES = ("tags.txt", "classify.yaml", "meta.yaml")
 _NODE_FILENAME_SET = frozenset(NODE_FILENAMES)
 _LEADING_NUMBER_RE = re.compile(r"^(\d+)[_\-\s]*")
+
+
+def _original_status(node: Path) -> tuple[Path, bool | None]:
+    """A view export cannot turn an unclassified source into a searchable action."""
+    if (node / "classify.yaml").is_file():
+        return node, True
+    if (node / "tags.txt").is_file() or (node / "meta.yaml").is_file():
+        return node, False
+    return node, None
+
+
+def _original_nodes(root: Path):
+    # Stat the entries once. Windows directory listings already carry reparse attributes.
+    with os.scandir(root) as entries:
+        for entry in entries:
+            if entry.name.startswith(".") or entry.name in {"new_repeat", "repeat", "_views"}:
+                continue
+            if not entry.is_dir(follow_symlinks=False):
+                continue
+            if os.name == "nt" and entry.stat(follow_symlinks=False).st_file_attributes & 0x400:
+                continue
+            yield Path(entry.path)
 
 
 def import_catalog(config: KnowledgeBaseConfig) -> KnowledgeBaseImportResult:
@@ -77,19 +101,35 @@ def import_catalog(config: KnowledgeBaseConfig) -> KnowledgeBaseImportResult:
         )
 
     discovered: list[tuple[str, Path]] = []
+    skipped: Counter[str] = Counter()
     for source_root in source_roots:
+        if config.originals_only:
+            with ThreadPoolExecutor() as pool:
+                for node, classified in pool.map(_original_status, _original_nodes(source_root.path)):
+                    if classified:
+                        discovered.append((source_root.root_id, node))
+                    elif classified is False:
+                        skipped[source_root.path.name] += 1
+            continue
         for node_dir in _discover_node_dirs(source_root.path):
             discovered.append((source_root.root_id, node_dir))
     discovered.sort(key=lambda value: value[1].relative_to(logical_action_root).as_posix())
     logger.info("knowledge base discovered action nodes=%d", len(discovered))
+    if config.originals_only and not discovered and source_issues:
+        raise ValueError("没有可读的动作来源，未切换知识库索引")
 
     # 物理目录去重（若不同 action 来源通过 Junction 指向同一物理目录，优先保留 new/）。
     deduped_discovered: list[tuple[str, Path, str]] = []
     realpath_owner: dict[str, tuple[int, str, int]] = {}
+    resolved_roots = {s.path: s.path.resolve() for s in source_roots} if config.originals_only else {}
     for root_id, node_dir in discovered:
         ref = node_dir.relative_to(logical_action_root).as_posix()
         tier = _source_tier(ref)
-        rp = os.path.normcase(os.path.realpath(node_dir))
+        # Original children cannot themselves be junctions. Resolve each mount just once.
+        if config.originals_only:
+            rp = os.path.normcase(str(resolved_roots[node_dir.parent] / node_dir.name))
+        else:
+            rp = os.path.normcase(os.path.realpath(node_dir))
         existing = realpath_owner.get(rp)
         if existing is not None:
             prev_tier, prev_ref, prev_idx = existing
@@ -118,6 +158,8 @@ def import_catalog(config: KnowledgeBaseConfig) -> KnowledgeBaseImportResult:
     with ThreadPoolExecutor() as executor:
         parsed_items = executor.map(read_discovered, deduped_discovered)
         for item, current_warnings, prompt_key, rp in parsed_items:
+            if config.originals_only and not item.has_classify:
+                raise ValueError(f"{item.ref} 的 classify.yaml 在导入期间被移除，请重新导入")
             items.append(item)
             item_warnings[item.ref].extend(current_warnings)
             item_prompt_keys[item.ref] = prompt_key
@@ -125,17 +167,23 @@ def import_catalog(config: KnowledgeBaseConfig) -> KnowledgeBaseImportResult:
             logger.trace("knowledge base imported ref=%s hash=%s", item.ref, item.files.content_hash)
 
     item_by_ref = {item.ref: item for item in items}
+    groups = {}
+    if config.originals_only:
+        groups, claimed = read_views(logical_action_root, realpath_to_ref, item_by_ref)
+        retain_aliases(config, item_by_ref, claimed)
     collections = _build_collections(
         logical_action_root=logical_action_root,
         collection_roots=collection_roots,
         realpath_to_ref=realpath_to_ref,
         item_by_ref=item_by_ref,
+        groups=groups,
     )
 
     _apply_aliases(items, item_warnings, item_prompt_keys)
     _detect_duplicate_prompts(items, item_warnings)
     for item in items:
         item.collections = sorted(set(item.collections))
+        item.path_aliases.sort()
         item.warnings = _dedupe_preserve([warning.code for warning in item_warnings[item.ref]])
         warnings.extend(item_warnings[item.ref])
     warnings.sort(key=lambda warning: (warning.ref, warning.file or "", warning.code, warning.message))
@@ -144,6 +192,10 @@ def import_catalog(config: KnowledgeBaseConfig) -> KnowledgeBaseImportResult:
 
     catalog_payload = {
         "storage_format": "sqlite/v2",
+        "relation_version": 1,
+        "originals_only": config.originals_only,
+        "action_root": str(logical_action_root),
+        "skipped_unclassified": dict(skipped),
         "items": [item.model_dump(by_alias=True, mode="json") for item in items],
         "collections": [col.model_dump(mode="json") for col in collections],
         "warnings": [warning.model_dump(mode="json") for warning in warnings],
@@ -152,6 +204,9 @@ def import_catalog(config: KnowledgeBaseConfig) -> KnowledgeBaseImportResult:
     alias_group_count = len({item.alias_group for item in items})
     manifest = CatalogManifest(
         storage_format="sqlite/v2",
+        relation_version=1,
+        originals_only=config.originals_only,
+        skipped_unclassified=dict(skipped),
         catalog_hash=catalog_hash,
         created_at=datetime.now(UTC).isoformat(),
         action_root=str(logical_action_root),
@@ -249,12 +304,16 @@ def _build_collections(
     collection_roots: list[ResolvedSourceRoot],
     realpath_to_ref: dict[str, str],
     item_by_ref: dict[str, ActionCatalogItem],
+    groups: dict[str, dict[str, str | None]],
 ) -> list[CatalogCollection]:
     collections: list[CatalogCollection] = []
+    root_ids = {}
     for root in collection_roots:
         col_dir = root.path
         col_ref = col_dir.relative_to(logical_action_root).as_posix()
-        col_kind = "stn" if col_dir.name.startswith("stn_") else ("st" if col_dir.name.startswith("st_") else "collection")
+        if col_ref in groups:
+            continue
+        root_ids[col_ref] = root.root_id
 
         child_dirs: list[Path] = []
         try:
@@ -264,8 +323,15 @@ def _build_collections(
                         child_dirs.append(col_dir / entry.name)
         except OSError:
             continue
-        child_dirs.sort(key=lambda path: _natural_key(path.name))
+        groups[col_ref] = {
+            child.name: realpath_to_ref.get(os.path.normcase(os.path.realpath(child)))
+            for child in child_dirs
+        }
 
+    for col_ref, members in sorted(groups.items()):
+        col_kind = next((kind for kind in ("stn", "st") if col_ref.startswith(kind + "_")), "collection")
+        if col_ref.startswith("story"):
+            col_kind = "story"
         col_items: list[CatalogCollectionItem] = []
         domains: Counter[str] = Counter()
         casts: Counter[str] = Counter()
@@ -274,15 +340,19 @@ def _build_collections(
         flags: Counter[str] = Counter()
         indexed_count = 0
 
-        for idx, child in enumerate(child_dirs, start=1):
-            member_ref = child.relative_to(logical_action_root).as_posix()
-            rp = os.path.normcase(os.path.realpath(child))
-            action_ref = realpath_to_ref.get(rp)
+        for idx, name in enumerate(sorted(members, key=_natural_key), start=1):
+            member_ref = f"{col_ref}/{name}"
+            action_ref = members[name] if members[name] in item_by_ref else None
             has_action = action_ref is not None
             if has_action and action_ref is not None:
                 indexed_count += 1
                 action_item = item_by_ref[action_ref]
                 action_item.collections.append(col_ref)
+                action_item.memberships.append(
+                    Membership(ref=col_ref, position=idx, total=len(members), member_ref=member_ref)
+                )
+                if member_ref != action_ref and member_ref not in action_item.path_aliases:
+                    action_item.path_aliases.append(member_ref)
                 for value in action_item.classification.domain:
                     domains[value] += 1
                 if action_item.classification.cast:
@@ -296,7 +366,7 @@ def _build_collections(
             col_items.append(
                 CatalogCollectionItem(
                     order=idx,
-                    name=child.name,
+                    name=name,
                     member_ref=member_ref,
                     action_ref=action_ref,
                     has_action=has_action,
@@ -307,7 +377,7 @@ def _build_collections(
             CatalogCollection(
                 ref=col_ref,
                 kind=col_kind,
-                source_root_id=root.root_id,
+                source_root_id=root_ids.get(col_ref, "action_new" if col_kind == "stn" else "action_legacy"),
                 member_count=len(col_items),
                 indexed_member_count=indexed_count,
                 domains=[k for k, _ in domains.most_common()],
@@ -343,6 +413,9 @@ def _read_catalog_item(
             file_exists[filename] = False
             file_bytes[filename] = None
             file_hashes[filename] = None
+            if filename == "meta.yaml" and ref.startswith("legacy/"):
+                # Legacy actions store prompt and classification without optional node metadata.
+                continue
             warnings.append(
                 CatalogWarning(
                     ref=ref,

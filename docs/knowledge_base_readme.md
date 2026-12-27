@@ -1,85 +1,83 @@
 # 动作知识库使用说明
 
-Action Knowledge Base 将 `design/动作改2` 的动作节点与动作组构建为单文件 SQLite + FTS5 Catalog，供契约 Agent、Batch 和图集编排高速查询。它不参与提示词拼接和生图，也不会修改源节点。
+在 PromptAtelier 仓库根目录执行 `uv run tm-core kb …`。命令默认返回 UTF-8 JSON，也可用 `--format yaml`。索引只读取动作素材，契约保存最终逐帧提示词，重建 KB 不会改写源节点或已有契约。
 
-## 数据范围与防重复规则
-
-配置示例见 `configs/knowledge_base.example.yaml`；日常无需单独传 `--config`，`tm-core kb` 会按 `$TAGS_MACHINE_KB_CONFIG` → `configs/knowledge_base.yaml` → `configs/local.yaml`（自动推导 `<design_root>/动作改2` 与 `cache/action_catalog`）加载：
-
-- `new/`（`kind: action`）：新动作节点的唯一物理真源（跳过仅含图片、无 prompt/分类文件的目录）。
-- `st_*/`（`kind: action`, `collection: true`）：旧动作组，既是独立动作节点也是动作组；与 `new/` 提示词完全重复时归入同一 `alias_group` 且默认以 `new/` 为规范代表。
-- `stn_*/`（`kind: collection`）：从 `new/` 编排出的新版有序动作组（Junction 指向 `new/`）。**绝不重复录入 `actions` 表**，仅作为 `collections` 收录并按真实目标外键映射到 `new/<id>`。
-- `pn_*`（分类视图）、`story_*`：默认不导入。
-
-## 导入
-
-```powershell
-uv run tm-core kb import --log-level info
-```
-
-Catalog 默认写入 `cache/action_catalog/`：
-
-```text
-cache/action_catalog/
-  current.json
-  builds/
-    sha256-<hash>/
-      manifest.json
-      catalog.sqlite
-```
-
-`catalog.sqlite`（`sqlite/v2`）内置 `actions`（含 `star_rating`、`tag_count`、`has_classify`、`has_legacy_syntax`、`has_style_noise`、`normalized_tags_json`）、`action_facets`、`actions_fts`（FTS5 全文索引）、`collections`、`collection_items` 与 `warnings` 表；发布新 build 后自动只保留最近 2 个历史 build 目录。`sync_action_windows.ps1` 末尾已自动衔接 `kb import`（可传 `-SkipKb` 跳过）。
-
-## 查询
-
-查看索引状态与新鲜度：
+## 建库与检查
 
 ```powershell
 uv run tm-core kb status
-```
-
-查看受控分类及计数：
-
-```powershell
-uv run tm-core kb facets
-```
-
-按结构化条件 + 关键词筛选（不同字段 AND，同字段逗号分隔 OR；`--text` 支持多词 AND、英文词边界匹配与中文子串匹配；支持 `--min-star 1..5`、`--clean-only`、`--missing-classify`；默认 `--limit 10`、`--max-per-group 2` 防连拍刷屏）：
-
-```powershell
-uv run tm-core kb search --cast 1boy1girl --domain mouth --min-star 3 --text "跪姿" --limit 10
-```
-
-查找近似动作骨架或入库前查重（基于去权去符号排序标签的精确 Jaccard）：
-
-```powershell
-uv run tm-core kb similar "new/20260504_传教士强制按压强奸_5star" --cross-collection --min-sim 0.45
-uv run tm-core kb similar --tags "1girl, 1boy, missionary, bed, grab" --min-sim 0.70
-```
-
-查看单动作（默认直接读 SQLite 返回精简正负词、分类、所属动作组与别名；加 `--raw` 从磁盘读取原始 YAML 与 `tags.txt`）：
-
-```powershell
-uv run tm-core kb show "new/20260922_0028_01_俯身吐舌露乳牛仔短裤"
-```
-
-按主题/分类发现整组动作（`stn_*` / `st_*`）并查看有序成员：
-
-```powershell
-uv run tm-core kb collections --kind stn --domain sex --limit 20
-uv run tm-core kb show-collection stn_20260922_0028 --limit 30 --offset 0
-```
-
-查看构建 warning 审计：
-
-```powershell
+uv run tm-core kb import --log-level info
 uv run tm-core kb audit
 ```
 
-## 单真源与历史分叉收口
+配置按 `--config`、`TAGS_MACHINE_KB_CONFIG`、`configs/knowledge_base.yaml`、应用配置（通常是 `configs/local.yaml`）的顺序查找。默认动作根为 `<design_root>/动作改2`，索引在 `cache/action_catalog`。导入构建 SQLite + FTS5，成功后原子切换 `current.json`，保留当前及上一份构建。相同内容可复用。日常查询只读当前索引，`show --raw` 额外读取磁盘文件。
 
-- **正负提示词真源**：各动作节点目录下的 `tags.txt`（KB 导入与 Web 编辑均以 `tags.txt` 为准）。
-- **分类真源**：各动作节点目录下的 `classify.yaml`。
-- **节点元数据真源**：`meta.yaml`（存放 `character_scope`、`clothing.state` 与人工编写的有效 `description`；不再写入无意义的迁移模板 `description`）。
-- **知识库唯一入口与产物位置**：仅以 `refactor` 下的 `uv run tm-core kb ...`（索引落盘于 `refactor/cache/action_catalog/`）为准；`design/动作改2/tools/knowledge_base`、`design/动作改2/kb/` 以及旧 `action-kb-search` / `action-kb-maintainer` Skill 均已标记 `DEPRECATED` 并重定向至此。
+使用自定义 KB 配置的旧项目可参照 [配置示例](../configs/knowledge_base.example.yaml) 将动作源调整为 `new` 和 `legacy`，设置 `originals_only: true` 后运行 `kb import`。仍显式指定独立实体动作组目录的旧配置保留原扫描规则。没有挂载 legacy、也没有旧库清单的独立旧项目，支持原来的实体 `st_*` 目录。
+
+### 收录与引用
+
+- 默认按两个源目录的直接子目录发现动作。有 `classify.yaml` 就收录，不要求已导出视图。缺分类的节点不进入动作表，`status.skipped_unclassified` 分源统计有提示词文件或元数据但缺分类的目录。补齐文件后重新导入即可。空正向保留以供审计，搜索默认过滤。旧配置仍可用 `--missing-classify` 查未分类记录。
+- 正负词优先读取 `tags.txt`，没有文本时回退到 `meta.yaml`。旧库允许没有 `meta.yaml`。分类属性来自 `classify.yaml`。有文件但内容异常时查看 `kb audit`。
+- 原始动作 ref 为 `new/<目录名>` 或 `legacy/<目录名>`。内容相同的节点共用 `alias_group`，保留各自的原始 ref。路径别名 `path_aliases` 与内容别名 `aliases` 是两件事。
+- `category_view_manifest.json` 提供新版 `pn_*` 分类和 `stn_*` 批次。旧版分类来自 `legacy_category_view_manifest.json`，`st_*`、`story*` 组成员来自 `legacy_manifest.json`。清单只建立关系，未挂接到视图的已分类节点仍能搜索。所需清单缺失时，可按现有联接的实际目标建立关系，视图中的实体副本不会增加原始动作。
+- `categories` 是所属分类目录，`collections` 是动作组名列表，`memberships` 逐次记录组名、从 1 开始的 `position` 和 `total`。完整结果还带组内路径 `member_ref`。一个节点可以多次出现在同组或不同组。清单中缺失或未分类的成员保留原位并显示 `has_action: false`。
+- `kb show`、`kb similar`、`kb related` 支持用视图路径查询原始节点。后续重建会继承同一动作库上版索引中仍可解析的历史路径，当前映射优先。删除索引后从零构建只能恢复当前关系。契约读取实际素材，旧路径失效时先用 `kb show <旧路径>` 找原始 ref，再核对契约。
+
+`status` 的 `relation_version` 应为 1，`originals_only` 应为 true。关注 `stats.searchable_count`、`category_count`、`unmapped_members` 和 `path_alias_count`。新鲜度只比较根目录和清单修改时间，在原目录里直接改词或补分类后仍应主动导入。需更新分类目录或组关系时先同步视图清单，再导入 KB。
+
+## 找动作
+
+```powershell
+uv run tm-core kb facets
+uv run tm-core kb search --source new --cast solo --pose standing --text umbrella --compact
+uv run tm-core kb search --source legacy --cast solo --limit 5 --compact
+uv run tm-core kb show "new/雨中撑伞校服回头"
+uv run tm-core kb show "new/雨中撑伞校服回头" --raw
+```
+
+省略来源时查两个库。不同字段取交集，同字段重复指定或用逗号分隔取并集。英文按词匹配，中文按子串匹配，空格分词后所有词都要命中。可用 `--min-star 3`、`--clean-only`、`--character-scope` 等缩小范围。命中后检查 `hygiene_notes` 中的旧语法和画风残留。
+
+`search` 默认返回 10 条，用 `--limit`、`--offset` 分页或用 `--all` 取消数量限制。先在满足条件的节点内选同词代表，`--all-sources` 保留不同原始路径的同词节点。一般搜索默认优先取每组 2 条，候选不足再补回，`--max-per-group 0` 可关闭。脚本先用 `--compact` 读取精简字段，再对入选 ref 执行 `show`。
+
+## 按目录和动作组查询
+
+```powershell
+uv run tm-core kb categories --source new --cast solo --text sfw
+uv run tm-core kb collections --kind stn --cast solo
+uv run tm-core kb collections --kind story
+$group = 'stn_20261005_4'
+$category = 'pn_human_solo_sfw_upper_body_standing_misc_02'
+uv run tm-core kb categories --collection $group
+uv run tm-core kb search --collection $group --compact
+uv run tm-core kb search --category $category --compact
+uv run tm-core kb search --collection $group --category $category --pose standing --compact
+uv run tm-core kb show-collection $group --all
+```
+
+`categories` 返回分类目录及符合条件的有正向词的原始成员数，计数保留同词节点。目录可能合并小分类，不能从目录名推断姿势。需要精确属性时另加 `--pose`、`--domain` 等。指定一个组时 `search` 按首次出现顺序列动作，仍会折叠同词结果。完整浏览用 `show-collection`，保留所有位置，默认每页 30 条，`--offset` 从 0 开始。
+
+## 反查关系、换构图和查重
+
+```powershell
+$ref = 'new/20261005_4_01_狐面和服持扇夜立'
+uv run tm-core kb related $ref --by category --compact
+uv run tm-core kb related $ref --by collection --compact
+uv run tm-core kb related $ref --collection stn_20261005_4 --neighbors 2 --compact
+uv run tm-core kb similar $ref --mode diverse --cross-collection --min-sim 0.35 --compact
+uv run tm-core kb similar $ref --mode similar --source new
+uv run tm-core kb similar $ref --mode duplicate
+uv run tm-core kb similar --tags "solo, standing, umbrella, rain" --mode duplicate
+```
+
+`related --by` 排除原节点，未归组或未归类时返回空列表。`--neighbors N` 从每次出现的位置向前后各取 N 个位置，跳过空缺，不跨组补位。用 `anchor_position`、`position`、带正负号的 `distance` 辨别顺序。默认最多显示 10 条，多组命中时可加 `--collection` 和 `--limit`。
+
+相似度按去权重、统一大小写和下划线后的正向标签集合计算 Jaccard。可用 `--source`、`--category`、`--collection` 限制候选。`--cross-collection` 排除与输入 ref 共享任一动作组的候选，只传标签时无法判断同组。
+
+| 模式 | 用法 |
+|---|---|
+| `similar` | 默认模式。保留相似变体，最低相似度默认 0.40 |
+| `diverse` | 依相似度排序，与任一已选结果相似度达到 `--dedup-threshold`（默认 0.80）就跳过并继续补位 |
+| `duplicate` | 默认最低相似度 0.80，包含同词别名，排除输入节点自身 |
+
+`total` 为候选数，`folded` 是挑选本次结果时因候选彼此过近而跳过的数量。少量标签容易低于门槛，先做关键词搜索。契约落盘规则见[编写规范](../src/tags_machine_core/compose_contracts/authoring_guide.md#动作知识库检索kb)。
 
