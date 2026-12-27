@@ -224,7 +224,7 @@ collections:
           names:
             - "*_st_bad"
 
-    # 与 action_new 同源，仅额外排除 sfw 分类视图（pn_*sfw*），供每日定时批次使用。
+    # 每日定时批次只取 new 的分类视图，暂时排除同样匹配 pn_* 的旧动作分类。
     action_new_nsfw:
       - selector: folder
         root: *action_root
@@ -235,6 +235,7 @@ collections:
           names:
             - "*_st_bad"
             - "pn_*sfw*"
+            - "pn_legacy_*"
 
     action_body:
       - collection: action_body_show
