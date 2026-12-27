@@ -4,20 +4,21 @@
 独立服装节点（schema ``tags-machine.clothing/v1``），正是 refactor 里 ``role=clothing``
 池的数据源（见 ``nodes/role_paths.py`` 的 ``"clothing": ("服装", ...)``）。
 
-这里只做**本地增量生成**：不 pull、不提交、不改动任何 git 状态。导出脚本本身幂等
-（实测重跑 465 个节点全部 skip），所以启动时先比时间戳——动作库没有新的 tags.txt /
-classify.yaml 就跳过，一秒内返回；有变化才重跑（约 9s）。
+只增量生成缺失的服装节点。成功后在本地导出目录记录已检查的输入，即使没有新增
+meta.yaml，下一次启动也不必再次运行导出脚本。原有的服装编辑不被覆盖。
 
-生成失败只告警，不阻塞 Web 启动；锁用独立文件，不复用分类视图锁（两者互不依赖）。
+生成失败只告警，不中止 Web 启动。分类视图补链完成后才开始检查服装。
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -32,10 +33,7 @@ from tags_machine_core.web.category_view import (
 CLOTHING_DIR_NAME = "服装"
 EXPORTER_REL = ("tools", "extract_action_clothes.py")
 LOCK_NAME = ".clothing_pool.lock"
-# 判定「动作库是否有新内容」只看这三类源文件：tags.txt 是标签主体，classify.yaml 决定
-# 是否能被识别为服装候选，meta.yaml 只用于 action_outfit 判定。
-SOURCE_NAMES = ("tags.txt", "classify.yaml", "meta.yaml")
-SKIP_DIR_PREFIXES = ("pn_", "stn_")
+STATE_NAME = ".clothing-pool.json"
 EXPORT_TIMEOUT = 300.0
 LOCK_TIMEOUT = 120.0
 DEFAULT_MIN_TAGS = 4
@@ -49,30 +47,53 @@ _STAT_PATTERNS = {
 }
 
 
-def _newest_source_mtime(root: Path) -> float:
-    """动作库源文件的最新修改时间；跟随链接（``new`` 是动作库的联接）。"""
+def _source_snapshot(root: Path) -> tuple[float, str]:
+    """与提取器一致，只检查 tags.txt。云盘补传的文件可能早于库里最新的文件。"""
     newest = 0.0
     visited: set[str] = set()
+    digest = hashlib.sha256()
     for dirpath, dirnames, filenames in os.walk(root, followlinks=True):
         real = os.path.normcase(os.path.realpath(dirpath))
         if real in visited:  # 链接成环 / 同一真实目录被走两遍时剪掉
             dirnames[:] = []
             continue
         visited.add(real)
-        dirnames[:] = [
-            name
-            for name in dirnames
-            if not name.startswith(SKIP_DIR_PREFIXES) and not name.startswith(".")
-            and not is_legacy_source(Path(dirpath) / name)
-        ]
-        for name in filenames:
-            if name not in SOURCE_NAMES:
-                continue
-            try:
-                newest = max(newest, os.stat(os.path.join(dirpath, name)).st_mtime)
-            except OSError:
-                continue
-    return newest
+        # new 已覆盖 pn_*/stn_*。有些旧动作只出现在 pn_legacy_*，并不属于 st_*。
+        dirnames[:] = sorted(
+            (name for name in dirnames
+             if (not name.startswith((".", "pn_", "stn_")) or name.startswith("pn_legacy_"))
+             and not is_legacy_source(Path(dirpath) / name)),
+            key=lambda name: (name.startswith("pn_"), name),
+        )
+        if "tags.txt" not in filenames:
+            continue
+        info = os.stat(os.path.join(dirpath, "tags.txt"))
+        newest = max(newest, info.st_mtime)
+        digest.update(os.fsencode(dirpath) + b"\0" + os.fsencode(real) + b"\0")
+        digest.update(f"{info.st_size}:{info.st_mtime_ns}\n".encode())
+    return newest, digest.hexdigest()
+
+
+def _newest_source_mtime(root: Path) -> float:
+    return _source_snapshot(root)[0]
+
+
+def _read_state(path: Path) -> dict[str, Any]:
+    try:
+        value = json.loads(path.read_bytes())
+    except (OSError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _write_state(path: Path, state: dict[str, Any]) -> None:
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
+        temp = Path(handle.name)
+        handle.write(json.dumps(state).encode())
+    try:
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 def _scan_exports(export_root: Path) -> tuple[float, int]:
@@ -145,8 +166,15 @@ def refresh_clothing_pool(
         return report
     try:
         with file_lock(root / LOCK_NAME, timeout=LOCK_TIMEOUT):
-            source_mtime = _newest_source_mtime(root)
+            source_mtime, signature = _source_snapshot(root)
             export_mtime, node_count = _scan_exports(target)
+            state_path = target / STATE_NAME
+            state = {
+                "tags": signature,
+                "exporter": exporter.stat().st_mtime_ns,
+                "min_tags": min_tags,
+                "nodes": node_count,
+            }
             report.update(
                 {
                     "nodes": node_count,
@@ -154,7 +182,7 @@ def refresh_clothing_pool(
                     "export_mtime": int(export_mtime),
                 }
             )
-            if not force and node_count > 0 and export_mtime >= source_mtime:
+            if not force and node_count > 0 and _read_state(state_path) == state:
                 report.update({"ok": True, "skipped": "up to date"})
                 report["seconds"] = round(time.monotonic() - started, 1)
                 return report
@@ -178,9 +206,17 @@ def refresh_clothing_pool(
                 report["error"] = _error_headline(raw) or f"exporter exited with {proc.returncode}"
                 report["error_detail"] = raw[-1500:]
                 report["stalled"] = "partial; 服装库可能是旧版本"
-            elif report["stats"].get("exported") == 0 and node_count == 0:
-                report["ok"] = False
-                report["error"] = "exporter 退出 0 但没有任何产出（源库可能为空）"
+            else:
+                _, state["nodes"] = _scan_exports(target)
+                report["nodes"] = state["nodes"]
+                if not state["nodes"]:
+                    report["ok"] = False
+                    report["error"] = "exporter 退出 0 但没有任何产出（源库可能为空）"
+                else:
+                    try:
+                        _write_state(state_path, state)
+                    except OSError as exc:
+                        report["warning"] = f"服装库已刷新，但未能保存检查记录: {exc}"
     except (OSError, subprocess.SubprocessError, TimeoutError) as exc:
         report["error"] = f"{type(exc).__name__}: {exc}"[:600]
     report["seconds"] = round(time.monotonic() - started, 1)

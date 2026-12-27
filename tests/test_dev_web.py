@@ -10,6 +10,17 @@ from scripts import dev_web
 
 
 class DevWebProcessManagementTest(TestCase):
+    def test_windows_launcher_refresh_modes(self):
+        for options, expected in [
+            (["--no-reload-backend"], ["--refresh-category-view", "--background-refresh"]),
+            (["--no-reload-backend", "--wait-for-refresh"], ["--refresh-category-view"]),
+            (["--no-reload-backend", "--skip-category-view"], []),
+            (["--reload-backend"], ["--refresh-category-view"]),
+        ]:
+            with self.subTest(options=options):
+                args = dev_web.build_parser().parse_args(options)
+                self.assertEqual(dev_web._refresh_args(args), expected)
+
     def test_cleanup_stops_recorded_process_trees_and_removes_state(self):
         with tempfile.TemporaryDirectory() as tmp:
             state_path = Path(tmp) / "dev_web.json"

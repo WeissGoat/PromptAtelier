@@ -32,8 +32,18 @@ def build_parser() -> argparse.ArgumentParser:
     reload_group.add_argument("--no-reload-backend", dest="reload_backend", action="store_false", help="关闭后端 uvicorn reload")
     parser.set_defaults(reload_backend=True)
     parser.add_argument("--no-install", action="store_true", help="跳过 node_modules 自动安装检查")
-    parser.add_argument("--skip-category-view", action="store_true", help="仅重启服务，跳过动作拉取和服装导出")
+    refresh = parser.add_mutually_exclusive_group()
+    refresh.add_argument("--skip-category-view", action="store_true", help="仅重启服务，跳过动作拉取和服装导出")
+    refresh.add_argument("--wait-for-refresh", action="store_true", help="等待动作和服装刷新完成后再启动后端")
     return parser
+
+
+def _refresh_args(args: argparse.Namespace) -> list[str]:
+    if args.skip_category_view:
+        return []
+    if args.wait_for_refresh or args.reload_backend:
+        return ["--refresh-category-view"]
+    return ["--refresh-category-view", "--background-refresh"]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -65,9 +75,8 @@ def main(argv: list[str] | None = None) -> int:
         args.host,
         "--port",
         str(args.backend_port),
+        *_refresh_args(args),
     ]
-    if not args.skip_category_view:
-        backend_cmd.append("--refresh-category-view")
     if args.config:
         backend_cmd.extend(["--config", args.config])
     if args.reload_backend:

@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import argparse
+from functools import partial
 import json
 import os
 from pathlib import Path
 import sys
+from threading import Thread
+
+from fastapi import FastAPI
 
 if sys.platform == "win32":
     import asyncio
@@ -15,8 +19,8 @@ import uvicorn
 
 def _refresh_category_view(
     args: argparse.Namespace, config_path: str | Path | None
-) -> None:
-    """启动前刷新分类视图；失败只告警，不阻止 Web 启动。"""
+) -> bool:
+    """返回分类视图是否可能有变动，供 Web 判断是否需要清除缓存。"""
     from tags_machine_core.web.category_view import refresh_category_view_at_startup
 
     try:
@@ -27,23 +31,31 @@ def _refresh_category_view(
             pull=not args.skip_category_view_pull,
         )
     except Exception as exc:  # noqa: BLE001 - 刷新失败不应该让 Web 起不来
+        if args.category_view_strict:
+            raise SystemExit(f"[category-view] refresh failed (strict): {exc}") from exc
         print(f"[category-view] refresh failed: {type(exc).__name__}: {exc}", flush=True)
-        return
+        return True
     print("[category-view] " + json.dumps(report, ensure_ascii=False), flush=True)
     if not report.get("ok"):
         detail = report.get("error") or report.get("skipped") or "see report above"
         if args.category_view_strict:
             raise SystemExit(f"[category-view] refresh failed (strict): {detail}")
         print(
-            f"[category-view] view may be stale; web will start anyway: {detail}",
+            f"[category-view] view may be stale: {detail}",
             flush=True,
         )
+    stats = report.get("stats") or {}
+    return bool(
+        not report.get("ok") or stats.get("linked") or stats.get("stale_removed")
+        or report.get("pull_design_repo", {}).get("pulled")
+        or report.get("pull_action_repo", {}).get("pulled")
+    )
 
 
 def _refresh_clothing_pool(
     args: argparse.Namespace, config_path: str | Path | None
-) -> None:
-    """启动前本地生成服装节点库（design/服装）；失败只告警，不阻止 Web 启动。"""
+) -> bool:
+    """增量生成服装节点库，返回是否可能有变动。"""
     from tags_machine_core.web.clothing_pool import refresh_clothing_pool_at_startup
 
     try:
@@ -55,14 +67,77 @@ def _refresh_clothing_pool(
         )
     except Exception as exc:  # noqa: BLE001 - 派生库生成失败不应该让 Web 起不来
         print(f"[clothing-pool] refresh failed: {type(exc).__name__}: {exc}", flush=True)
-        return
+        return True
     print("[clothing-pool] " + json.dumps(report, ensure_ascii=False), flush=True)
     if not report.get("ok"):
         detail = report.get("error") or report.get("skipped") or "see report above"
         print(
-            f"[clothing-pool] pool may be stale; web will start anyway: {detail}",
+            f"[clothing-pool] pool may be stale: {detail}",
             flush=True,
         )
+    return bool(not report.get("ok") or report.get("stats", {}).get("exported"))
+
+
+def _can_refresh_in_background(args: argparse.Namespace, config_path: str | Path | None) -> bool:
+    if (
+        not args.background_refresh or args.reload or args.refresh_category_view != "relink"
+        or args.category_view_strict or args.refresh_clothing_pool
+    ):
+        return False
+
+    from .category_view import load_design_root, resolve_category_view_root
+    from .clothing_pool import CLOTHING_DIR_NAME
+
+    try:
+        design_root = load_design_root(config_path) if config_path else None
+        root = resolve_category_view_root(design_root, args.category_view_root)
+        # A fresh checkout has manifests but no usable links. Do not serve empty pools.
+        if root is None or not any(p.is_file() for p in root.glob("pn_*/*/tags.txt")):
+            return False
+        if args.skip_clothing_pool:
+            return True
+        pool = (
+            Path(args.clothing_pool_dir).expanduser()
+            if args.clothing_pool_dir else root.parent / CLOTHING_DIR_NAME
+        )
+        return any(p.is_file() for p in pool.rglob("meta.yaml"))
+    except OSError:
+        return False
+
+
+def _refresh_materials(
+    args: argparse.Namespace, config_path: str | Path | None, app: FastAPI | None = None
+) -> None:
+    def invalidate(role: str) -> None:
+        if app is not None:
+            app.state.node_pool_service.invalidate(role)
+            index = getattr(app.state, "node_library_index", None)
+            if index is not None:
+                index.invalidate(role)
+
+    # Clothing discovery must see the finished action views, even in background mode.
+    if _refresh_category_view(args, config_path):
+        invalidate("action")
+    if args.skip_clothing_pool:
+        print('[clothing-pool] {"ok": true, "skipped": "--skip-clothing-pool"}', flush=True)
+    elif _refresh_clothing_pool(args, config_path):
+        invalidate("clothing")
+
+
+def _app_with_refresh(args: argparse.Namespace, config_path: str | Path | None) -> FastAPI:
+    from .app import create_app
+
+    app = create_app(config_path=config_path)
+
+    def start_refresh() -> None:
+        print("[startup] 使用现有素材，正在后台刷新素材库", flush=True)
+        Thread(
+            target=_refresh_materials, args=(args, config_path, app),
+            name="web-material-refresh", daemon=True,
+        ).start()
+
+    app.router.on_startup.append(start_refresh)
+    return app
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -91,6 +166,11 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--background-refresh",
+        action="store_true",
+        help="本机已有可用视图和服装库时在后台补链、更新服装，首次初始化仍同步执行",
+    )
+    parser.add_argument(
         "--category-view-root",
         help="动作改2 仓库根目录；默认由配置文件 legacy.design_root 推断",
     )
@@ -112,7 +192,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--refresh-clothing-pool",
         action="store_true",
-        help="忽略时间戳判断，强制重跑服装节点库生成",
+        help="忽略上次检查记录，强制重跑服装节点库生成",
     )
     parser.add_argument(
         "--clothing-pool-dir",
@@ -128,6 +208,7 @@ def main(argv: list[str] | None = None) -> None:
     if args.static_dir:
         os.environ["PROMPTATELIER_STATIC_DIR"] = args.static_dir
     src_dir = str(Path(__file__).resolve().parents[2])
+    factory = "tags_machine_core.web:create_app"
     if args.refresh_category_view:
         from tags_machine_core.web.app import resolve_web_config_path
 
@@ -136,17 +217,13 @@ def main(argv: list[str] | None = None) -> None:
         except Exception as exc:  # noqa: BLE001 - 定位不到配置就各自降级
             print(f"[startup] config not resolved: {type(exc).__name__}: {exc}", flush=True)
             config_path = None
-        _refresh_category_view(args, config_path)
-        if args.skip_clothing_pool:
-            print(
-                "[clothing-pool] " + json.dumps({"ok": True, "skipped": "--skip-clothing-pool"}),
-                flush=True,
-            )
+        if _can_refresh_in_background(args, config_path):
+            factory = partial(_app_with_refresh, args, config_path)
         else:
-            _refresh_clothing_pool(args, config_path)
+            _refresh_materials(args, config_path)
     loop_opt = "asyncio:SelectorEventLoop" if sys.platform == "win32" else "auto"
     uvicorn.run(
-        "tags_machine_core.web:create_app",
+        factory,
         factory=True,
         host=args.host,
         port=args.port,

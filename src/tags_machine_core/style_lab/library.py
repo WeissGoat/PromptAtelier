@@ -94,6 +94,10 @@ class LibraryIndex:
         self._dirs: dict[str, _DirInfo] | None = None
         self._entries: dict[str, tuple[float, list[LibraryEntry]]] = {}
 
+    def invalidate(self, role: str) -> None:
+        with self._lock:
+            self._entries.pop(role, None)
+
     def entries(self, role: str, *, refresh: bool = False) -> list[LibraryEntry]:
         with self._lock:
             cached = self._entries.get(role)
