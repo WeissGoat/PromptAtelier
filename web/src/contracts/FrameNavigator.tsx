@@ -35,12 +35,17 @@ export function FrameNavigator({ frames, view, results, onJump }: Props) {
   const focusOnOpen = useRef(false);
   const focusOption = useRef(false);
   const active = frames[Math.min(activeIndex, frames.length - 1)];
+  const ordered = useMemo(() => frames.map((frame, index) => ({ frame, order: index + 1 })), [frames]);
   const filtered = useMemo(() => {
     const keyword = query.trim().toLowerCase();
-    return keyword ? frames.filter(frame => (frame.id + " " + frame.title).toLowerCase().includes(keyword)) : frames;
-  }, [frames, query]);
-  const previewIndex = Math.max(0, filtered.findIndex(frame => frame.id === previewId));
-  const preview = filtered[previewIndex];
+    if (!keyword) return ordered;
+    return ordered.filter(({ frame, order }) =>
+      `#${order} ${order} ${frame.id} ${frame.title} ${frame.stage ?? ""}`.toLowerCase().includes(keyword),
+    );
+  }, [ordered, query]);
+  const previewIndex = Math.max(0, filtered.findIndex(({ frame }) => frame.id === previewId));
+  const previewEntry = filtered[previewIndex];
+  const preview = previewEntry?.frame;
   const images = (view === "board" && preview && results?.frames[preview.id]) || [];
   const image = images.find(item => item.current && item.picked) ?? images.find(item => item.current)
     ?? images.find(item => item.picked) ?? images[0];
@@ -181,10 +186,11 @@ export function FrameNavigator({ frames, view, results, onJump }: Props) {
     if (index === previewIndex) button?.focus({ preventScroll: true });
     reveal.current = "nearest";
     focusOption.current = true;
-    setPreviewId(filtered[index].id);
+    setPreviewId(filtered[index].frame.id);
   }
 
   if (!active) return null;
+  const activeOrder = Math.min(activeIndex, frames.length - 1) + 1;
   const count = Math.min(maxTicks, frames.length);
   const activeTick = Math.round((count - 1) * activeIndex / Math.max(1, frames.length - 1));
   return (
@@ -197,18 +203,18 @@ export function FrameNavigator({ frames, view, results, onJump }: Props) {
           if (event.relatedTarget instanceof Node && !root.current?.contains(event.relatedTarget)) close();
         }}>
         <button aria-label="帧目录" aria-controls={panelId} aria-expanded={open} aria-haspopup="dialog"
-          className="ct-frame-nav-trigger" ref={trigger} title={`帧目录 · 当前 ${active.id}`} type="button"
+          className="ct-frame-nav-trigger" ref={trigger} title={`帧目录 · 当前 #${activeOrder} ${active.id}`} type="button"
           onClick={event => toggle(event.detail === 0)} onPointerEnter={skim} onPointerMove={skim}>
           <span className="ct-frame-nav-ticks" ref={ticks} aria-hidden="true">
             {Array.from({ length: count }, (_, i) => <i key={i} className={i === activeTick ? "is-current" : undefined} />)}
           </span>
-          <span className="ct-frame-nav-compact" aria-hidden="true"><List size={14} />{active.id}</span>
+          <span className="ct-frame-nav-compact" aria-hidden="true"><List size={14} />#{activeOrder}<span>{active.id}</span></span>
         </button>
         {open && <section id={panelId} role="dialog" aria-label="选择帧" className="ct-frame-nav-panel"
           onFocus={() => { pinned.current = true; cancelClose(); }} onKeyDown={handleKeys}>
           <div className="ct-frame-nav-head">
             <Search size={14} aria-hidden="true" />
-            <input aria-label="搜索帧" ref={search} type="search" placeholder="搜索帧号或标题" value={query}
+            <input aria-label="搜索帧" ref={search} type="search" placeholder="搜索序号、帧号、标题或阶段" value={query}
               onChange={event => {
                 setQuery(event.target.value);
                 setPreviewId("");
@@ -218,20 +224,22 @@ export function FrameNavigator({ frames, view, results, onJump }: Props) {
               onClick={() => { close(); trigger.current?.focus({ preventScroll: true }); }}><X size={14} /></button>
           </div>
           <div className="ct-frame-nav-list" ref={list}>
-            {filtered.map(frame => (
+            {filtered.map(({ frame, order }) => (
               <button key={frame.id} className={`ct-frame-nav-option${preview?.id === frame.id ? " is-preview" : ""}`}
                 aria-current={frame.id === active.id ? "location" : undefined} tabIndex={frame.id === preview?.id ? 0 : -1}
                 onFocus={() => setPreviewId(frame.id)} onPointerMove={event => {
                   if (event.pointerType !== "touch") setPreviewId(frame.id);
                 }} onClick={() => jump(frame)} type="button">
+                <small className="ct-frame-nav-seq">#{order}</small>
                 <code>{frame.id}</code><span>{frame.title}</span>
+                {frame.stage && <span className="ct-frame-nav-stage" title={frame.stage}>{frame.stage}</span>}
               </button>
             ))}
             {!filtered.length && <p className="muted" role="status">没有匹配的帧</p>}
           </div>
-          {preview && <div className="ct-frame-nav-preview">
+          {preview && previewEntry && <div className="ct-frame-nav-preview">
             {image && <img alt={`${preview.id} 预览`} src={thumbUrl(image.path, 160)} />}
-            <strong>{preview.id} · {preview.title}</strong>
+            <strong>#{previewEntry.order} · {preview.id} · {preview.title}{preview.stage && ` · ${preview.stage}`}</strong>
             {view === "contract" && preview.notes && <p>{preview.notes}</p>}
           </div>}
         </section>}

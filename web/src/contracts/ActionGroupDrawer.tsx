@@ -1,5 +1,5 @@
 import { Copy, Crosshair, X } from "lucide-react";
-import { useEffect, useState } from "react";
+import { Fragment, useEffect, useState } from "react";
 
 import { NodePreviewImage } from "../components/NodePreviewImage";
 import type { ActionMember, ContractDetail } from "./types";
@@ -74,7 +74,7 @@ export function ActionGroupDrawer({ detail, onClose, onLocate }: { detail: Contr
       <header className="ct-drawer-head">
         <div>
           <h2>{group ? "动作组参考" : "引用动作参考"}</h2>
-          <small className="mono">
+          <small className="mono ct-wrap">
             {group ? `${group.name} · ${group.member_count} 个动作` : `自由 / 跨组编排 · ${references.length} 个动作`}
           </small>
         </div>
@@ -93,17 +93,23 @@ export function ActionGroupDrawer({ detail, onClose, onLocate }: { detail: Contr
         </div>
       ) : null}
       <div className="ct-drawer-body">
-        {members.map((member) => (
-          <MemberCard
-            frames={used[member.ref] ?? []}
-            key={member.ref}
-            member={member}
-            onLocate={(frameId) => {
-              onLocate(frameId);
-              onClose();
-            }}
-          />
-        ))}
+        {members.map((member, index) => {
+          const groupName = member.group_ref?.split("/").slice(0, -1).join("/");
+          const previous = members[index - 1]?.group_ref?.split("/").slice(0, -1).join("/");
+          return (
+            <Fragment key={member.ref}>
+              {group?.groups && groupName !== previous && <h3 className="ct-subhead ct-wrap">{groupName}</h3>}
+              <MemberCard
+                frames={used[member.ref] ?? []}
+                member={member}
+                onLocate={(frameId) => {
+                  onLocate(frameId);
+                  onClose();
+                }}
+              />
+            </Fragment>
+          );
+        })}
         {externalRefs.length ? <h3 className="ct-subhead">{group ? "跨组借用的动作" : "本契约引用的动作"}</h3> : null}
         {externalRefs.map(([ref, member]) => (
           <MemberCard

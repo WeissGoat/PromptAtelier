@@ -1,6 +1,8 @@
 import unittest
 
+from tags_machine_core.clients.novelai import NovelAIClient
 from tags_machine_core.composers import ScriptComposer
+from tags_machine_core.execution import split_novelai_samples
 from tags_machine_core.renderers import NovelAIRenderAdapter
 
 
@@ -72,6 +74,39 @@ class NovelAIValidationTest(unittest.TestCase):
         self.assertEqual(request.seed, 123)
         self.assertEqual(request.params["seed"], 123)
         self.assertEqual(request.params["extra_noise_seed"], 123)
+
+    def test_v5_payload_preserves_uint64_and_independent_noise_seed(self):
+        for model in ("nai-diffusion-5-full", "nai-diffusion-5-curated"):
+            with self.subTest(model=model):
+                request = self.adapter.build_request(
+                    self.bundle, model=model,
+                    params={"seed": "6193685524", "extra_noise_seed": 2**64 - 1, "n_samples": 2},
+                )
+                self.assertEqual(request.seed, 6_193_685_524)
+                client = NovelAIClient(access_token="mock")
+                for i, sample in enumerate(split_novelai_samples(request)):
+                    params = client.build_payload(sample)["parameters"]
+                    self.assertEqual(params["seed"], 6_193_685_524 + i)
+                    self.assertEqual(params["extra_noise_seed"], 2**64 - 1)
+
+    def test_sample_split_increments_default_noise_seed_past_32_bits(self):
+        request = self.adapter.build_request(
+            self.bundle, model="nai-diffusion-5-full", seed=2**32 - 1, params={"n_samples": 2},
+        )
+        samples = split_novelai_samples(request)
+        for i, sample in enumerate(samples):
+            self.assertEqual(sample.seed, 2**32 - 1 + i)
+            self.assertEqual(sample.params["seed"], sample.seed)
+            self.assertEqual(sample.params["extra_noise_seed"], sample.seed)
+
+    def test_invalid_seeds_and_uint64_overflow_are_rejected(self):
+        for key in ("seed", "extra_noise_seed"):
+            for value in (True, 5.5, 2**64, -1):
+                with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, key):
+                    self.adapter.build_request(self.bundle, params={key: value})
+        request = self.adapter.build_request(self.bundle, seed=2**64 - 1, params={"n_samples": 2})
+        with self.assertRaisesRegex(ValueError, "seed"):
+            split_novelai_samples(request)
 
 
 if __name__ == "__main__":

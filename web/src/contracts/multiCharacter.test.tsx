@@ -107,6 +107,12 @@ describe("multi-character blocks", () => {
     expect(blockCharacters(prompts, ["c1", "c2"])).toEqual(["c1", "c2"]);
   });
 
+  it("appends unlisted characters in positive block order, ignoring earlier negatives", () => {
+    const extra = { "negative c3": "hat", "positive c4": "red_hair", "positive c3": "green_hair" };
+    expect(blockCharacters(extra, ["c1", "c2"])).toEqual(["c4", "c3"]);
+    expect(orderBlockKeys(Object.keys(extra), ["c1", "c2"])).toEqual(["positive c4", "positive c3", "negative c3"]);
+  });
+
   it("flattens inline ::character X: blocks without touching numeric weights", () => {
     const flat = flattenInlineCharacters(ACTION_POSITIVE);
     expect(flat).not.toContain("::character");
@@ -188,7 +194,7 @@ describe("multi-character blocks", () => {
       onTogglePick: noop,
       onViewAll: noop,
     };
-    const { container, unmount } = render(<FrameCard frame={frame} {...props} />);
+    const { container, rerender, unmount } = render(<FrameCard frame={frame} {...props} />);
     const labels = [...container.querySelectorAll(".ct-blocks .ct-block-label")].map((node) => node.textContent);
     expect(labels).toEqual([
       "主提示词 · 正向",
@@ -200,6 +206,15 @@ describe("multi-character blocks", () => {
     expect(container.querySelector(".ct-block-char.origin-c2 .is-misplaced")?.textContent).toContain("black_hair");
     // 词挪进角色块后，Diff 不把它们算作删除。
     expect(within(container.querySelector(".ct-diff") as HTMLElement).queryByText("sitting behind")).toBeNull();
+    const trio = {
+      ...frame, characters: ["c1", "c3", "c2"],
+      prompts: { ...prompts, "positive c3": "girl, green_hair", "negative c3": "hat" },
+    };
+    rerender(<FrameCard frame={trio} {...props} />);
+    const expected = ["c1", "c1", "c3", "c3", "c2"];
+    expect([...container.querySelectorAll(".ct-block-char .ct-block-label")].map(n => n.textContent?.slice(0, 2))).toEqual(expected);
+    fireEvent.click(screen.getByText("编辑"));
+    expect([...container.querySelectorAll(".ct-edit .ct-block-char span")].map(n => n.textContent?.slice(0, 2))).toEqual(expected);
     unmount();
 
     const onlyMain = { ...frame, prompts: { positive: "2girls" }, submit: { positive: "2girls" }, character_prompts: [] };

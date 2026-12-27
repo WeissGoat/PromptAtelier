@@ -2,6 +2,7 @@ import { useCallback, useMemo, useRef, useState } from "react";
 
 import { apiGet, apiPost, errorMessage } from "../api/client";
 import type { ComposePreviewResponse, JobRecord } from "../api/types";
+import type { Seed } from "../generation/seed";
 import { cloneNode } from "../nodes/temporaryNodes";
 import type { GroupRole, NodeRole } from "../nodes/types";
 import { resolveRandomItems, type RandomSelectionRecord } from "../randomNodes/resolve";
@@ -17,7 +18,7 @@ export type CompareCombinationStatus = "queued" | "running" | "succeeded" | "fai
 export type CompareCombinationResult = {
   runId: string;
   groupIndex: number;
-  groupSeed: number;
+  groupSeed: Seed;
   combination: CompareCombination;
   labels: Record<NodeRole, string>;
   behavior: {
@@ -41,7 +42,7 @@ export type CompareRunSummary = {
 
 export type CompareGroupSummary = CompareRunSummary & {
   groupIndex: number;
-  seed: number;
+  seed: Seed;
 };
 
 type ControllerDependencies = {
@@ -63,7 +64,7 @@ export function createCompareOutputDir(prefix: string = "compare"): string {
   return `compares/${prefix}_${timestamp}_${suffix}`;
 }
 
-export function createCompareGroupOutputDir(parent: string, groupIndex: number, seed: number): string {
+export function createCompareGroupOutputDir(parent: string, groupIndex: number, seed: Seed): string {
   const root = parent.replace(/[\\/]+$/, "");
   return `${root}/group_${String(groupIndex).padStart(3, "0")}_seed_${seed}`;
 }

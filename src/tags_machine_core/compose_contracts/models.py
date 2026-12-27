@@ -9,7 +9,7 @@ CONTRACT_SCHEMA = "tags-machine.compose-contract/v1"
 ContractStatus = Literal["pending", "done"]
 Severity = Literal["error", "warn", "info"]
 SIZE_CHOICES = ("portrait", "landscape", "square")
-FRAME_META_KEYS = ("source", "inspired_by", "characters", "size")
+FRAME_META_KEYS = ("source", "inspired_by", "characters", "size", "locked", "stage")
 CUSTOM_SOURCE = "custom"
 
 
@@ -21,8 +21,13 @@ class NodeRefEntry(BaseModel):
 class ContractNodes(BaseModel):
     characters: dict[str, NodeRefEntry] = Field(default_factory=dict)
     action_group: NodeRefEntry | None = None
+    action_groups: list[NodeRefEntry] = Field(default_factory=list)
     clothing: NodeRefEntry | None = None
     background: NodeRefEntry | None = None
+
+    @property
+    def ordered_groups(self) -> list[NodeRefEntry]:
+        return self.action_groups or ([self.action_group] if self.action_group else [])
 
 
 class ContractOptions(BaseModel):
@@ -68,10 +73,12 @@ class PromptBlock(BaseModel):
 class ParsedFrame(BaseModel):
     id: str
     title: str = ""
+    stage: str | None = None
     source: str | None = None
     inspired_by: list[str] = Field(default_factory=list)
     characters: list[str] = Field(default_factory=list)
     size: str | None = None
+    locked: bool = False
     meta: dict[str, str] = Field(default_factory=dict)
     blocks: list[PromptBlock] = Field(default_factory=list)
     notes: str = ""

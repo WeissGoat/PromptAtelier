@@ -242,6 +242,35 @@ describe("CompareStudio v2", () => {
     expect(dragOverEvt.defaultPrevented).toBe(true);
   });
 
+  it("puts reviewed experiments last without selecting them and restores their order when unchecked", async () => {
+    const experiments = [
+      mockIndex.experiments[0],
+      { ...mockIndex.experiments[0], name: "新实验", id: "new", updatedAt: "2026-12-02T00:00:00Z" },
+      { ...mockIndex.experiments[0], name: "已看过", id: "old", updatedAt: "2026-12-01T00:00:00Z" },
+    ];
+    const fetchMock = setupFetchMock().mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes("/compare/v2/index")) {
+        return Response.json({ ...mockIndex, experiments, reviewedExperimentIds: ["old"] });
+      }
+      if (url.endsWith("/experiments/new/review")) return new Response(init?.body);
+      return Response.json(new URL(url, "http://localhost").pathname.endsWith("/experiments/exp_1") ? mockExperiment : {});
+    });
+    const { container } = render(<CompareStudio />);
+    const order = () => Array.from(container.querySelectorAll(".cv2-exp-name"), (item) => item.textContent);
+    await screen.findByText("homura_01");
+    expect(order()).toEqual(["新实验", mockExperiment.name, "已看过"]);
+    fireEvent.click(screen.getByRole("button", { name: "标记为已审 · 新实验" }));
+    await waitFor(() => expect(order()).toEqual([mockExperiment.name, "新实验", "已看过"]));
+    expect(fetchMock).toHaveBeenCalledWith(expect.stringContaining("/experiments/new/review"),
+      expect.objectContaining({ method: "PUT", body: JSON.stringify({ reviewed: true }) }));
+    expect(container.querySelector(".cv2-exp-item.active .cv2-exp-name")?.textContent).toBe(mockExperiment.name);
+    fireEvent.click(screen.getByRole("button", { name: "取消已审 · 新实验" }));
+    await waitFor(() => expect(order()).toEqual(["新实验", mockExperiment.name, "已看过"]));
+    expect(fetchMock).toHaveBeenCalledWith(expect.stringContaining("/experiments/new/review"),
+      expect.objectContaining({ method: "PUT", body: JSON.stringify({ reviewed: false }) }));
+  });
+
   it("requests server pages, keeps the global pending count and searches beyond the visible rows", async () => {
     const requests: URL[] = [];
     setupFetchMock().mockImplementation(async input => {

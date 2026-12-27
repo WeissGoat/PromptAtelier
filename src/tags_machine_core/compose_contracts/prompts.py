@@ -14,8 +14,9 @@ FRAME_FORMAT_GUIDE = """\
 ## f01 帧标题（简短中文）
 source: <动作节点 ref>             # 主组成员 ref / #序号，或跨组动作节点 ref（new/...、st_*/...）；纯自定义帧写 source: custom
 inspired_by: <参考动作 ref>        # 可选，辅助参考动作 ref（主组/跨组/custom 帧均可写）；多个用逗号分隔
-characters: c1                     # 本帧出现的角色
+characters: c1                     # 按分角色提示词的提交顺序列出本帧角色
 size: portrait                     # 可选：portrait / landscape / square
+stage: 第二幕 · 重逢               # 可选，阶段或幕号，单行自由文本，仅供展示
 
 ```positive
 完整正向提示词，可以随意换行分组
@@ -43,8 +44,13 @@ def prompt_reviewer_guide() -> str:
     return Path(__file__).with_name("prompt_reviewer_guide.md").read_text(encoding="utf-8").strip()
 
 
+def image_blind_guide() -> str:
+    """图片复核子 Agent 阶段一盲看规范（由 pack-review --kind image 盲看模式自动嵌入）。"""
+    return Path(__file__).with_name("image_blind_guide.md").read_text(encoding="utf-8").strip()
+
+
 def image_reviewer_guide() -> str:
-    """图片复核子 Agent 专用规范（由 pack-review --kind image 自动嵌入材料包）。"""
+    """图片复核子 Agent 专用规范（由 pack-review --kind image 或 unlock-review 自动嵌入材料包）。"""
     return Path(__file__).with_name("image_reviewer_guide.md").read_text(encoding="utf-8").strip()
 
 
@@ -71,7 +77,8 @@ MULTI_CHARACTER_GUIDE = """\
 - ```positive：画面共用的部分——人数 tag（2girls 等）、互动、构图镜头、背景环境。不写某一个角色专属的词。
 - ```positive c1 / ```positive c2：这个角色自己的全部内容——性别词（girl / boy）、身份词（角色名、发色瞳色）、服装，以及动作里属于这个人的那部分（姿势、表情、谁对谁做什么）。
 - ```negative c1 / ```negative c2：可选，只对这个角色生效的负面词。
-- 帧的 characters: 列出本帧出现的角色，每个都要有自己的 ```positive cN。
+- 帧头按提交顺序列出角色。例如 characters: c1, c3, c2 把临时配角 c3 放在第二位。每人写一个非空的 `positive cN`，`negative cN` 按同一 ID 配对。
+- 合并时保留帧头顺序，勿按编号重排。帧头未列出的正向角色块先按顶层节点顺序补齐，其余按正向块出现顺序追加。
 - 动作素材里的行内写法 `::character A: … ::`、`::character B: … ::`：把 A、B 里的词挪进对应的 cN 块，主提示词里删掉这一段，不要两种写法混用。
   默认 A→c1、B→c2…；定制要求说明了谁做什么时，按要求对应。块里原来的角色名、发色等换成该角色自己的身份词。
 - 只有一个角色出现的帧（如单人特写），可以只写 ```positive，不用分块。
@@ -122,7 +129,8 @@ def _format_notes(profile: FormatProfile | None, target_format: str) -> str:
         )
     if profile.multi_character.supported:
         lines.append(
-            f"- 分角色提示词：支持，最多 {profile.multi_character.max} 个；每个角色一个 ```positive cN（c1、c2…），主提示词只写画面共用的部分"
+            f"- 分角色提示词：支持，最多 {profile.multi_character.max} 个。主提示词只写画面共用的部分。"
+            "帧头 characters 按提交顺序列出角色，含临时配角，每人一个 `positive cN`。"
         )
     else:
         lines.append("- 分角色提示词：不支持，所有角色写在同一个 positive 里")
@@ -133,13 +141,16 @@ def _request_lines(detail: dict[str, Any]) -> list[str]:
     request = detail["request"]
     nodes = request["nodes"]
     sources = detail["sources"]
-    has_group = bool(nodes.get("action_group"))
+    entries = nodes.get("action_groups") or ([nodes["action_group"]] if nodes.get("action_group") else [])
+    has_group = bool(entries)
     group = sources.get("action_group") or {}
     lines = [
-        f"- 动作组：{nodes['action_group']['ref']}（{group.get('member_count', 0)} 个成员）"
+        f"- 动作组：{' → '.join(entry['ref'] for entry in entries)}（{group.get('member_count', 0)} 个成员）"
         if has_group
         else "- 动作组：（无主动作组；自由 / 跨组编排模式）"
     ]
+    if len(entries) > 1:
+        lines.append("- 多组成员按所选组顺序连续编号。source 使用完整组名/成员名或全局 #序号，新增帧上限按整份契约计算。")
     for key, entry in (nodes.get("characters") or {}).items():
         name = (sources.get("characters") or {}).get(key, {}).get("name") or ""
         lines.append(f"- 角色 {key}：{entry['ref']}" + (f"（{name}）" if name else ""))

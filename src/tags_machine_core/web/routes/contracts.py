@@ -15,6 +15,7 @@ from tags_machine_core.compose_contracts.generation import (
 )
 from tags_machine_core.compose_contracts.storyboard import storyboard_url
 from tags_machine_core.compose_contracts.parser import ContractParseError
+from tags_machine_core.json_tools import sanitize_json_for_display
 from tags_machine_core.prompt_tokens import render_request_token_usage
 from tags_machine_core.web.errors import ApiError
 from tags_machine_core.web.services.contract_prompt_recovery import recover_submission
@@ -57,7 +58,7 @@ def generate_contract(contract_id: str, payload: dict[str, Any], request: Reques
             previews.append({
                 "frame_id": item["display"]["labels"]["frame"],
                 "token_usage": usage,
-                "render_request": plan["render_request"],
+                "render_request": sanitize_json_for_display(plan["render_request"]),
             })
         over = [p["frame_id"] for p in previews if (p["token_usage"] or {}).get("over")]
         if over and not settings["dry_run"] and not settings["allow_over_limit"]:
@@ -169,6 +170,33 @@ def get_contract(contract_id: str, request: Request) -> dict[str, Any]:
     return _call(lambda: _service(request).detail(contract_id))
 
 
+@router.get("/contracts/{contract_id}/preview")
+def preview_contract(contract_id: str, request: Request, frame: str | None = None) -> dict[str, Any]:
+    return _call(lambda: _service(request).preview(contract_id, frame))
+
+
+@router.post("/contracts/{contract_id}/clone")
+def clone_contract(contract_id: str, payload: dict[str, Any], request: Request) -> dict[str, Any]:
+    expected = payload.get("hash")
+    fields = {key: payload[key] for key in ("title", "requirements", "slug") if key in payload}
+    if (not isinstance(expected, str) or not expected or payload.get("with_frames", True) is not True
+            or any(not isinstance(value, str) for value in fields.values())):
+        raise ApiError(code="contract_invalid", message="派生需要来源文件 hash 和完整帧", status_code=400)
+    return _call(lambda: _service(request).clone(contract_id, fields, with_frames=True, expected_hash=expected))
+
+
+@router.put("/contracts/{contract_id}/history-link")
+def link_contract_history(contract_id: str, payload: dict[str, Any], request: Request) -> dict[str, Any]:
+    frames = payload.get("frames")
+    if (not isinstance(frames, list) or not all(isinstance(fid, str) for fid in frames)
+            or not all(isinstance(payload.get(k), str) and payload[k] for k in ("source", "hash", "source_hash"))):
+        raise ApiError(code="contract_invalid", message="需要来源契约、双方文件 hash 和沿用的帧号列表", status_code=400)
+    return _call(lambda: _service(request).link_history(
+        contract_id, payload["source"], frames, expected_hash=payload["hash"],
+        source_hash=payload["source_hash"], dry_run=bool(payload.get("dry_run")),
+    ))
+
+
 @router.get("/contracts/{contract_id}/prompt")
 def contract_prompt(contract_id: str, request: Request, kind: str = "tools") -> dict[str, Any]:
     return _call(lambda: _service(request).prompt(contract_id, kind))
@@ -198,8 +226,11 @@ def save_contract_requirements(contract_id: str, payload: dict[str, Any], reques
 @router.put("/contracts/{contract_id}/frames/{frame_id}")
 def save_contract_frame(contract_id: str, frame_id: str, payload: dict[str, Any], request: Request) -> dict[str, Any]:
     prompts = payload.get("prompts")
+    stage = payload.get("stage")
+    if stage is not None and not isinstance(stage, str):
+        raise ApiError(code="contract_invalid", message="阶段 / 幕号应为文本", status_code=400)
     expected = payload.get("hash")
-    if not isinstance(prompts, dict) or not isinstance(expected, str):
+    if not isinstance(prompts, dict) or not isinstance(expected, str) or not isinstance(payload.get("new_shot", False), bool):
         raise ApiError(code="contract_invalid", message="需要 prompts（对象）和 hash（文件 hash）", status_code=400)
     return _call(
         lambda: _service(request).save_frame(
@@ -207,6 +238,8 @@ def save_contract_frame(contract_id: str, frame_id: str, payload: dict[str, Any]
             frame_id,
             {str(key): str(value or "") for key, value in prompts.items()},
             expected_hash=expected,
+            new_shot=payload.get("new_shot", False),
+            stage=stage,
         )
     )
 
@@ -223,13 +256,18 @@ def contract_results(contract_id: str, request: Request) -> dict[str, Any]:
 
 
 @router.get("/contracts/{contract_id}/frames/{frame_id}/image-prompts")
-def image_prompts(contract_id: str, frame_id: str, run: str, path: str, prompt_hash: str, request: Request):
-    prompts = _call(lambda: _service(request).image_prompt_snapshot(contract_id, frame_id, run, path, prompt_hash))
+def image_prompts(contract_id: str, frame_id: str, request: Request, run: str = "", path: str = "",
+                  prompt_hash: str = "", record_id: str = ""):
+    service = _service(request)
+    record = _call(lambda: service.prompt_record(contract_id, frame_id, run, path, prompt_hash, record_id))
+    prompts = _call(lambda: service.record_prompts(contract_id, record))
     if prompts is not None:
         return {"source": "contract", "prompts": prompts}
 
-    recovered = _call(lambda: recover_submission(request.app.state.job_manager, _service(request).store.history,
-                                                 contract_id, frame_id, prompt_hash, run, path))
+    recovered = _call(lambda: recover_submission(
+        request.app.state.job_manager, service.store.history, record.get("source_contract_id", contract_id),
+        frame_id, record.get("prompt_hash"), record["run"], record["path"], target_id=contract_id,
+    ))
     if recovered:
         return recovered
     raise ApiError(code="contract_prompts_unavailable", status_code=404,

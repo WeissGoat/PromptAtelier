@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 import sqlite3
+import tempfile
 import threading
 import time
 from contextlib import closing
@@ -24,6 +25,7 @@ class ContractHistory:
         self.stop_event = threading.Event()
         self.thread = None
         self._restored_versions = {}
+        self._version_signatures = {}
 
     def record(self, contract_id: str, text: str, source: str):
         digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
@@ -78,26 +80,82 @@ class ContractHistory:
                            ((self.root, json.dumps(key, ensure_ascii=False), json.dumps(value, ensure_ascii=False))
                             for key, value in entries))
 
+    @staticmethod
+    def version_key(frame_id, positive, negative, size):
+        value = json.dumps([frame_id, positive, negative, size or "portrait"], ensure_ascii=False)
+        return hashlib.sha256(value.encode()).hexdigest()
+
     def restored_versions(self, contract_id: str):
-        """Map a saved legacy submission (including frame size) back to its PNG version(s)."""
-        if not self.database.is_file():
+        """Cache legacy matches across Web restarts. The cache contains digests only."""
+        try:
+            signature = self.signature(self.database)
+        except FileNotFoundError:
             return {}
-        with closing(sqlite3.connect(self.database)) as db:
+        if self._version_signatures.get(contract_id) == signature:
+            return self._restored_versions[contract_id][1]
+        scope = hashlib.sha256(json.dumps([self.root, contract_id]).encode()).hexdigest()
+        path = self.database.parent / "contract-versions-v1" / (scope + ".json")
+        if contract_id not in self._restored_versions:
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if data["signature"] == list(signature) and isinstance(data["versions"], dict):
+                    versions = {key: set(values) for key, values in data["versions"].items()}
+                    self._restored_versions[contract_id] = tuple(data["stamp"]), versions
+                    self._version_signatures[contract_id] = signature
+                    return versions
+            except (OSError, ValueError, TypeError, KeyError):
+                pass
+        try:
+            versions = self._read_restored_versions(contract_id)
+        except sqlite3.OperationalError as exc:
+            if getattr(exc, "sqlite_errorcode", None) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                raise
+            # 修订库被写入时沿用最近结果，下一次轮询仍会重试。
+            return self._restored_versions.get(contract_id, (None, {}))[1]
+        if contract_id not in self._restored_versions or self.signature(self.database) != signature:
+            return versions
+        self._version_signatures[contract_id] = signature
+        temp = None
+        try:
+            path.parent.mkdir(exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", delete=False) as f:
+                temp = Path(f.name)
+                json.dump({"signature": signature, "stamp": self._restored_versions[contract_id][0],
+                           "versions": {key: sorted(values) for key, values in versions.items()}}, f)
+            temp.replace(path)
+        except OSError:
+            pass  # A read-only cache is optional.
+        finally:
+            if temp:
+                temp.unlink(missing_ok=True)
+        return versions
+
+    def _read_restored_versions(self, contract_id: str):
+        """Map a saved legacy submission (including frame size) back to its PNG version(s)."""
+        with closing(sqlite3.connect(self.database, timeout=0.25)) as db:
             db.execute("BEGIN")
             tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             if not {"image_submissions", "revisions"} <= tables:
                 return {}
             scope = (self.root, contract_id)
             # Both tables are append-only. Rebuild only after a save or newly recovered images.
+            prefix = json.dumps([contract_id], ensure_ascii=False)[:-1]
+            bounds = (self.root, prefix, prefix + "\uffff")
             stamp = db.execute("""SELECT
                 (SELECT MAX(revision) FROM revisions WHERE root=? AND contract_id=? AND source='web'),
-                (SELECT MAX(rowid) FROM image_submissions)""", scope).fetchone()
+                (SELECT MAX(rowid) FROM image_submissions WHERE root=? AND image_key BETWEEN ? AND ?)""",
+                (*scope, *bounds)).fetchone()
             cached = self._restored_versions.get(contract_id)
             if cached and cached[0] == stamp:
                 return cached[1]
+            if None in stamp:
+                self._restored_versions[contract_id] = stamp, {}
+                return {}
             candidates = {}
+            # image_key 由 record_image_submissions 序列化为 [契约 ID, ...]。
+            # 直接用 (root, image_key) 主键范围，避免每次打开契约都解析整个库的 JSON。
             for key, value in db.execute("""SELECT image_key, submission FROM image_submissions
-                    WHERE root=? AND json_extract(image_key, '$[0]')=?""", scope):
+                    WHERE root=? AND image_key BETWEEN ? AND ?""", bounds):
                 _, frame_id, digest, *_ = json.loads(key)
                 prompts = json.loads(value)["prompts"]
                 candidates.setdefault((frame_id, prompts["positive"], prompts.get("negative", "")), set()).add(digest)
@@ -124,7 +182,8 @@ class ContractHistory:
                     for frame, digests in matches:
                         prior = previous.frame(frame.id) if previous else None
                         if prior is None or prior.prompts() != frame.prompts():
-                            versions.setdefault((frame.id, frame.positive, frame.negative, frame.size or "portrait"), set()).update(digests)
+                            key = self.version_key(frame.id, frame.positive, frame.negative, frame.size)
+                            versions.setdefault(key, set()).update(digests)
             self._restored_versions[contract_id] = stamp, versions
             return versions
 

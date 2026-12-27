@@ -16,16 +16,18 @@ def submission_key(contract_id, frame_id, digest, run, path):
     return contract_id, frame_id, digest, run, path, stat.st_size, stat.st_mtime_ns
 
 
-def recover_submission(jobs, history, contract_id, frame_id, digest, run, path):
+def recover_submission(jobs, history, contract_id, frame_id, digest, run, path, *, target_id=None):
     key = submission_key(contract_id, frame_id, digest, run, path)
-    if history:
-        cached = history.image_submission(key)
-        if cached:
-            return cached
-    result = submitted_image_prompts(jobs, contract_id, frame_id, digest, run, path)
+    cached = history.image_submission(key) if history else None
+    result = cached or submitted_image_prompts(jobs, contract_id, frame_id, digest, run, path)
     if result and history:
+        entries = [] if cached else [(key, result)]
+        if target_id and target_id != contract_id:
+            # 旧图实际提交的词可能已经合并换行。子帧保存后也要能认出这一版。
+            entries.append(((target_id, *key[1:]), result))
         try:
-            history.record_image_submissions([(key, result)])
+            if entries:
+                history.record_image_submissions(entries)
         except (OSError, sqlite3.Error):
             logger.exception("Cannot archive contract image submission")
     return result

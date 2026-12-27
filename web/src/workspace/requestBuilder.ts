@@ -1,3 +1,4 @@
+import { jsonSeed, parseSeed, type Seed } from "../generation/seed";
 import { cloneNode, nodeSlotStatus, serializeNodeSlot } from "../nodes/temporaryNodes";
 import type { NodeVariantSlot, PromptBehaviorParams, RenderWorkspaceParams, SizeOrientation } from "./types";
 
@@ -24,7 +25,7 @@ export type ComposeRenderRequest = {
     artist?: string;
     width: number;
     height: number;
-    seed?: number;
+    seed?: Seed;
     params: Record<string, unknown>;
   };
 };
@@ -102,7 +103,7 @@ export function buildComposeRenderRequest(
     .filter((node): node is NonNullable<typeof node> => Boolean(node));
   const artistIsInline = Boolean(selected.artist?.draftNode) && nodeSlotStatus(selected.artist!) !== "original";
   const backend = artistBackend(selected.artist);
-  const parsedSeed = Number(params.seed);
+  const parsedSeed = parseSeed(params.seed);
   const promptBehavior = options.promptBehavior;
   const compose: ComposeRenderRequest["compose"] = {
     nodes,
@@ -174,7 +175,7 @@ export function buildComposeRenderRequest(
       artist: !artistIsInline ? selected.artist?.sourceRef ?? undefined : undefined,
       width: params.width,
       height: params.height,
-      seed: Number.isFinite(parsedSeed) && parsedSeed >= 0 ? parsedSeed : undefined,
+      seed: parsedSeed === null ? undefined : jsonSeed(parsedSeed),
       params: renderParams,
     },
   };

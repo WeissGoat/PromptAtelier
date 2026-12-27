@@ -350,6 +350,7 @@ export function GenerationTasksPanel({ contractId, onOpenImage, pollIntervalMs =
   const [tileSize, setTileSize] = useState<TileSize>(loadTileSize);
   const [toggled, setToggled] = useState<Record<string, boolean>>({});
   const panel = useRef<HTMLElement>(null);
+  const inFlight = useRef<{ url: string; version: number; request: Promise<TaskPage> }>();
   const legacy = !!data && !data.counts;
   const filtered = filters.scope !== "all" || !!(filters.text.trim() || filters.start || filters.end) || filters.sort !== defaultFilters.sort;
   const url = legacy ? taskQuery(defaultFilters, 0, (page + 1) * PAGE_SIZE + 1) : taskQuery(filters, page, PAGE_SIZE, contractId);
@@ -367,8 +368,13 @@ export function GenerationTasksPanel({ contractId, onOpenImage, pollIntervalMs =
     let ignore = false;
     let timer: number;
     async function load() {
+      // 重复挂载的同一轮查询共享请求。主动刷新或切换契约仍立即读取。
+      const current = inFlight.current;
+      const request = current && current.url === url && current.version === version
+        ? current.request : apiGet<TaskPage>(url);
+      inFlight.current = { url, version, request };
       try {
-        const response = await apiGet<TaskPage>(url);
+        const response = await request;
         if (ignore) return;
         if (contractId && response.contract_id !== contractId) {
           setData(undefined);
@@ -386,6 +392,8 @@ export function GenerationTasksPanel({ contractId, onOpenImage, pollIntervalMs =
         }
       } catch (requestError) {
         if (!ignore) setError(errorMessage(requestError));
+      } finally {
+        if (inFlight.current?.request === request) inFlight.current = undefined;
       }
     }
     if (filters.text) timer = window.setTimeout(load, 220);

@@ -17,6 +17,12 @@ from tags_machine_core.web.services.compare_v2 import apply_tag_diff, resolve_ce
 from tags_machine_core.web.services.job_manager import JobManager
 
 
+def test_seed_offset_preserves_large_source_seed():
+    case = {"template": {"model": "nai-diffusion-5-full", "seed": 6_193_685_524}}
+    result = resolve_cell_effective(case, {"paramOverrides": {"seedOffset": 2}})
+    assert result["effectiveParams"]["seed"] == 6_193_685_526
+
+
 def _make_png(
     path: Path,
     *,
@@ -253,6 +259,29 @@ class CompareV2ApiTest(TestCase):
         groups = self.client.get(f"/api/compare/v2/artists/{aid}/diff-groups", params=query).json()
         self.assertEqual(groups["totalGroups"], 1)
         self.assertEqual(groups["groups"][0]["items"][0]["caseId"], "c4")
+
+    def test_review_flag_survives_saves_without_touching_experiment_and_is_reversible(self):
+        store = self.app.state.compare_v2_store
+        artist = store.create_artist("artist")
+        exp = store.create_experiment(artist["id"], "review")
+        exp_id = exp["id"]
+        url = f"/api/compare/v2/experiments/{exp_id}/review"
+        original = store.get_index()["experiments"]
+        self.assertEqual(self.client.put(url, json={"reviewed": "false"}).status_code, 400)
+        for _ in range(2):
+            self.assertEqual(self.client.put(url, json={"reviewed": True}).status_code, 200)
+        index = self.client.get("/api/compare/v2/index").json()
+        self.assertEqual(index["reviewedExperimentIds"], [exp_id])
+        self.assertEqual(index["experiments"], original)
+        self.assertEqual(store.get_experiment(exp_id), exp)
+        store.save_experiment(exp_id, {"name": "renamed"})
+        self.assertEqual(store.get_index()["reviewedExperimentIds"], [exp_id])
+        self.assertEqual(self.client.put(url, json={"reviewed": False}).status_code, 200)
+        self.assertEqual(store.get_index()["reviewedExperimentIds"], [])
+        store.set_experiment_reviewed(exp_id, True)
+        store.delete_experiment(exp_id)
+        self.assertEqual(store.get_index()["reviewedExperimentIds"], [])
+        self.assertEqual(self.client.put(url, json={"reviewed": True}).status_code, 404)
 
     def test_experiment_tags_aggregate_and_backfill_without_reordering(self):
         store = self.app.state.compare_v2_store

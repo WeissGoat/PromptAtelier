@@ -1,4 +1,5 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ApiClientError } from "../api/client";
@@ -57,6 +58,10 @@ function selectHistory(id: string) {
   fireEvent.click(requestPanel().getByRole("button", { name: new RegExp(`历史 ${id}`) }));
 }
 
+function reuseCurrent() {
+  fireEvent.click(requestPanel().getByRole("button", { name: "套用当前" }));
+}
+
 function savedDraft() {
   return JSON.parse(localStorage.getItem(STORAGE_KEYS.draft)!);
 }
@@ -74,7 +79,114 @@ describe("AgentStudio history request reuse", () => {
 
   afterEach(() => {
     cleanup();
+    vi.unstubAllGlobals();
     vi.restoreAllMocks();
+  });
+
+  it("opens the selected contract once, showing read-only Markdown while the full request is pending", async () => {
+    localStorage.setItem("promptatelier.agent-studio.active/v1", "a");
+    let finish!: (data: ContractDetail) => void;
+    vi.mocked(contractsApi.get).mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+    const preview = vi.spyOn(contractsApi, "preview").mockResolvedValue({
+      title: "先读正文", requirements: "已保存的要求", frame_count: 131,
+      frames: [{ id: "f01", title: "开场", positive: "first prompt" }],
+    });
+    render(<StrictMode><AgentStudio /></StrictMode>);
+    expect(screen.queryByText(/在左侧选角色/)).toBeNull();
+    expect(await screen.findByText("first prompt")).toBeTruthy();
+    expect(contractsApi.get).toHaveBeenCalledTimes(1);
+    expect(contractsApi.results).toHaveBeenCalledTimes(1);
+    expect(preview).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("button", { name: "编辑定制要求" })).toBeNull();
+    await act(async () => finish(contract()));
+    expect(screen.queryByText("first prompt")).toBeNull();
+    expect(await screen.findByRole("button", { name: "编辑定制要求" })).toBeTruthy();
+  });
+
+  it("can edit only the stage without resubmitting prompt blocks", async () => {
+    const detail = contract();
+    detail.sources = { characters: {}, clothing: null, background: null, action_group: null, references: {} };
+    detail.frames = [{
+      id: "f01", title: "镜头", stage: "序章", is_custom: true, inspired_by: [], characters: [], size: null,
+      meta: {}, notes: "", source: null, member_ref: null, member_index: null, token_usage: null,
+      prompts: { positive: "sky" }, submit: { positive: "sky" }, prompt_hash: "new",
+    }];
+    vi.mocked(contractsApi.get).mockResolvedValue(detail);
+    const save = vi.spyOn(contractsApi, "saveFrame").mockResolvedValue(detail);
+    localStorage.setItem("promptatelier.agent-studio.active/v1", "a");
+    render(<AgentStudio />);
+    expect(await screen.findByText("序章")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "编辑" }));
+    fireEvent.change(screen.getByLabelText(/阶段 \/ 幕号/), { target: { value: "第二幕 · 重逢" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存到契约" }));
+    fireEvent.click(screen.getByRole("button", { name: "确认保存" }));
+    await waitFor(() => expect(save).toHaveBeenCalledWith("a", "f01", {}, "a", false, "第二幕 · 重逢"));
+  });
+
+  it("keeps all jump targets but only mounts editors and images near the viewport", async () => {
+    const visible = new Map<string, () => void>();
+    vi.stubGlobal("IntersectionObserver", class {
+      constructor(private callback: (items: { isIntersecting: boolean }[]) => void) {}
+      observe(el: Element) { visible.set(el.id, () => this.callback([{ isIntersecting: true }])); }
+      disconnect() {}
+    });
+    const detail = contract();
+    detail.sources = { characters: {}, clothing: null, background: null, action_group: null, references: {} };
+    detail.frames = Array.from({ length: 131 }, (_, i) => ({
+      id: "f" + (i + 1), title: "镜头", is_custom: true, inspired_by: [], characters: [], size: null,
+      meta: {}, notes: "", source: null, member_ref: null, member_index: null, token_usage: null,
+      prompts: { positive: "sky" }, submit: { positive: "sky" }, prompt_hash: "new",
+    }));
+    vi.mocked(contractsApi.get).mockResolvedValue(detail);
+    localStorage.setItem("promptatelier.agent-studio.active/v1", "a");
+    render(<AgentStudio />);
+    await waitFor(() => expect(visible.has("frame-f131")).toBe(true));
+    expect(document.querySelectorAll(".ct-frames > .ct-frame")).toHaveLength(131);
+    expect(document.querySelectorAll(".ct-frame-actions")).toHaveLength(2);
+    const target = document.getElementById("frame-f131")!;
+    act(() => visible.get("frame-f131")!());
+    expect(document.getElementById("frame-f131")).toBe(target);
+    expect(within(target).getByRole("button", { name: "编辑" })).toBeTruthy();
+  });
+
+  it("pins the latest favorites without opening them, remembers them and restores the original order", async () => {
+    const contracts = ["a", "b", "c"].map((id) => contract(id).summary);
+    vi.mocked(contractsApi.list).mockResolvedValue({ contracts, now: 1 });
+    const order = () => requestPanel().getAllByText(/^历史 /, { selector: "strong" }).map((title) => title.textContent);
+    const { unmount } = render(<AgentStudio />);
+    await screen.findByText("历史 c", { selector: "strong" });
+    fireEvent.change(screen.getByLabelText("定制要求"), { target: { value: "保留草稿" } });
+    fireEvent.click(requestPanel().getByRole("button", { name: "收藏契约 b" }));
+    fireEvent.click(requestPanel().getByRole("button", { name: "收藏契约 c" }));
+    expect(order()).toEqual(["历史 c", "历史 b", "历史 a"]);
+    expect(requestPanel().getByText("已收藏 2 份，始终置顶")).toBeTruthy();
+    expect(contractsApi.get).not.toHaveBeenCalled();
+    expect(savedDraft().requirements).toBe("保留草稿");
+    unmount();
+    render(<AgentStudio />);
+    await screen.findByText("历史 c", { selector: "strong" });
+    expect(order()).toEqual(["历史 c", "历史 b", "历史 a"]);
+    fireEvent.click(requestPanel().getByRole("button", { name: "取消收藏契约 c", pressed: true }));
+    expect(order()).toEqual(["历史 b", "历史 a", "历史 c"]);
+    fireEvent.click(requestPanel().getByRole("button", { name: "取消收藏契约 b" }));
+    expect(order()).toEqual(["历史 a", "历史 b", "历史 c"]);
+  });
+
+  it("keeps favorites above node matches without duplicating them", async () => {
+    const favorite = { ...contract("b").summary, nodes: { characters: { c1: "unrelated" } } };
+    vi.mocked(contractsApi.list).mockResolvedValue({ contracts: [contract().summary, favorite], now: 1 });
+    localStorage.setItem(STORAGE_KEYS.favorites, JSON.stringify({ ids: ["b", "removed"] }));
+    render(<AgentStudio />);
+    await screen.findByText("历史 a", { selector: "strong" });
+    selectHistory("a");
+    await screen.findByText("要求 a", { selector: "blockquote" });
+    reuseCurrent();
+    expect(requestPanel().getByText("已收藏 1 份，始终置顶")).toBeTruthy();
+    expect(requestPanel().getAllByText("历史 b", { selector: "strong" })).toHaveLength(1);
+    fireEvent.click(requestPanel().getByRole("button", { name: "取消收藏契约 b" }));
+    expect(requestPanel().queryByText("历史 b", { selector: "strong" })).toBeNull();
+    fireEvent.click(requestPanel().getByLabelText("按所选节点"));
+    expect(requestPanel().getByText("历史 b", { selector: "strong" })).toBeTruthy();
   });
 
   it("only mounts the task panel for the selected contract", async () => {
@@ -88,6 +200,36 @@ describe("AgentStudio history request reuse", () => {
     selectHistory("b");
     expect(await screen.findByText("任务范围 b")).toBeTruthy();
     expect(screen.queryByText("任务范围 a")).toBeNull();
+  });
+
+  it("derives the saved frames and their history without a separate selection or a generation request", async () => {
+    const detail = contract();
+    detail.sources = { characters: {}, clothing: null, background: null, action_group: null, references: {} };
+    detail.frames = [{
+      id: "f01", title: "第一帧", is_custom: true, inspired_by: [], characters: [], size: null,
+      meta: {}, notes: "", source: null, member_ref: null, member_index: null, token_usage: null,
+      prompts: { positive: "solo" }, submit: { positive: "solo" }, prompt_hash: "new",
+    }];
+    const child = contract("child");
+    vi.mocked(contractsApi.get).mockImplementation(async id => id === "a" ? detail : child);
+    vi.mocked(contractsApi.results).mockImplementation(async id => ({ id, picks: {}, frames: { f01: [{
+      frame_id: "f01", path: "one.png", run: "run", current: true, created_at: 9, picked: true,
+    }] } }));
+    const clone = vi.spyOn(contractsApi, "clone").mockResolvedValue(child);
+    const previous = window.location.hash;
+    render(<AgentStudio />);
+    await screen.findByText("历史 a", { selector: "strong" });
+    selectHistory("a");
+    fireEvent.click(await screen.findByRole("button", { name: "派生契约" }));
+    const modal = within(screen.getByRole("dialog", { name: "派生契约" }));
+    expect(modal.queryByRole("checkbox")).toBeNull();
+    expect(modal.getByText(/自动关联 1 帧的 1 张历史图片/)).toBeTruthy();
+    fireEvent.change(modal.getByLabelText("新契约标题"), { target: { value: "新分镜" } });
+    fireEvent.click(modal.getByRole("button", { name: "创建派生契约" }));
+    expect(clone).toHaveBeenCalledWith("a", { hash: "a", title: "新分镜", requirements: "要求 a" });
+    expect(await screen.findByText("任务范围 child")).toBeTruthy();
+    expect(window.location.hash).toContain("contract=child");
+    window.history.replaceState(null, "", previous || "#/agent");
   });
 
   it("shows the full plan separately from the original requirements", async () => {
@@ -213,7 +355,7 @@ describe("AgentStudio history request reuse", () => {
     expect(save).toHaveBeenLastCalledWith(original.id, "我的草稿", "new");
   });
 
-  it("fills the full request, restores it on reselect, and creates with the edited request", async () => {
+  it("copies the full request only on demand and clears the submitted draft after creation", async () => {
     const original = contract();
     vi.spyOn(contractsApi, "create").mockResolvedValue({ ...original, id: "new" });
     vi.spyOn(contractsApi, "prompt").mockResolvedValue("agent prompt");
@@ -221,6 +363,9 @@ describe("AgentStudio history request reuse", () => {
     await screen.findByText("历史 a", { selector: "strong" });
     selectHistory("a");
 
+    await screen.findByText("要求 a", { selector: "blockquote" });
+    expect(savedDraft()).toEqual(EMPTY_DRAFT);
+    reuseCurrent();
     await waitFor(() => expect(savedDraft().requirements).toBe("要求 a"));
     const panel = requestPanel();
     expect(panel.getAllByText(/角色[一二]/).map((node) => node.textContent)).toEqual(["角色一", "角色二"]);
@@ -236,6 +381,8 @@ describe("AgentStudio history request reuse", () => {
     await waitFor(() => expect(contractsApi.get).toHaveBeenCalledTimes(2));
     expect((panel.getByLabelText("定制要求") as HTMLTextAreaElement).value).toBe("临时修改");
     selectHistory("a");
+    expect(savedDraft().requirements).toBe("临时修改");
+    reuseCurrent();
     await waitFor(() => expect(savedDraft().requirements).toBe("要求 a"));
 
     fireEvent.change(panel.getByLabelText("定制要求"), { target: { value: "新要求" } });
@@ -248,9 +395,25 @@ describe("AgentStudio history request reuse", () => {
       options: { keep_order: false, allow_new_frames: false, max_new_frames: 0 },
     }));
     await screen.findByRole("dialog", { name: "要求 prompt" });
+    expect(savedDraft()).toEqual(EMPTY_DRAFT);
   });
 
-  it("preserves the saved draft on page load and clears absent optional nodes on explicit selection", async () => {
+  it("keeps a new draft typed while creation is still pending", async () => {
+    localStorage.setItem(STORAGE_KEYS.draft, JSON.stringify(draftFromContract(contract())));
+    let finish!: (created: ContractDetail) => void;
+    vi.spyOn(contractsApi, "create").mockReturnValue(new Promise(resolve => { finish = resolve; }));
+    vi.spyOn(contractsApi, "prompt").mockResolvedValue("agent prompt");
+    vi.mocked(contractsApi.get).mockResolvedValue(contract("new"));
+    render(<AgentStudio />);
+    const panel = requestPanel();
+    fireEvent.click(panel.getByRole("button", { name: "新建并生成要求" }));
+    fireEvent.change(panel.getByLabelText("定制要求"), { target: { value: "下一份草稿" } });
+    await act(async () => { finish(contract("new")); });
+    await screen.findByRole("dialog", { name: "要求 prompt" });
+    expect(savedDraft().requirements).toBe("下一份草稿");
+  });
+
+  it("keeps the draft on page load and history clicks, with undo for both copying and clearing", async () => {
     const previous = { ...draftFromContract(contract()), requirements: "未提交草稿" };
     localStorage.setItem(STORAGE_KEYS.draft, JSON.stringify(previous));
     localStorage.setItem("promptatelier.agent-studio.active/v1", "a");
@@ -266,9 +429,22 @@ describe("AgentStudio history request reuse", () => {
     await screen.findByText("历史 a", { selector: "strong" });
     expect(savedDraft().requirements).toBe("未提交草稿");
     selectHistory("a");
+    expect(savedDraft()).toEqual(previous);
+    reuseCurrent();
     await waitFor(() => expect(savedDraft().requirements).toBe("要求 a"));
     expect(savedDraft().clothing).toBeNull();
     expect(savedDraft().background).toBeNull();
+    const panel = requestPanel();
+    fireEvent.click(panel.getByRole("button", { name: "撤销" }));
+    expect(savedDraft()).toEqual(previous);
+    fireEvent.change(panel.getByLabelText("添加角色"), { target: { value: "未选中的搜索词" } });
+    fireEvent.click(panel.getByRole("button", { name: "清空" }));
+    expect(savedDraft()).toEqual(EMPTY_DRAFT);
+    expect((panel.getByLabelText("添加角色") as HTMLInputElement).value).toBe("");
+    expect((panel.getByLabelText("最多新增") as HTMLInputElement).value).toBe("2");
+    expect(screen.getByRole("heading", { name: "历史 a" })).toBeTruthy();
+    fireEvent.click(panel.getByRole("button", { name: "撤销" }));
+    expect(savedDraft()).toEqual(previous);
   });
 
   it("keeps the last selected contract when detail requests finish out of order", async () => {
@@ -279,9 +455,12 @@ describe("AgentStudio history request reuse", () => {
     render(<AgentStudio />);
     await screen.findByText("历史 b", { selector: "strong" });
     selectHistory("a");
+    expect((requestPanel().getByRole("button", { name: "套用当前" }) as HTMLButtonElement).disabled).toBe(true);
     selectHistory("b");
-    await waitFor(() => expect(savedDraft().requirements).toBe("要求 b"));
+    await screen.findByRole("heading", { name: "历史 b" });
+    expect(savedDraft()).toEqual(EMPTY_DRAFT);
     await act(async () => { resolveFirst(contract("a")); });
+    reuseCurrent();
     expect(savedDraft().requirements).toBe("要求 b");
     expect(screen.getByRole("heading", { name: "历史 b" })).toBeTruthy();
   });
@@ -293,6 +472,7 @@ describe("AgentStudio history request reuse", () => {
     await screen.findByText("历史 a", { selector: "strong" });
     selectHistory("a");
     await screen.findByText("契约文件无法解析：YAML 格式错误");
+    expect((requestPanel().getByRole("button", { name: "套用当前" }) as HTMLButtonElement).disabled).toBe(true);
     expect(savedDraft().requirements).toBe("保留草稿");
 
     const missing = contract();
@@ -300,7 +480,48 @@ describe("AgentStudio history request reuse", () => {
     missing.sources.action_group = null;
     const recovered = draftFromContract(missing);
     expect(recovered.characters).toEqual([{ ref: "series/one", name: "one" }, { ref: "series/two", name: "two" }]);
-    expect(recovered.actionGroup).toEqual({ ref: "st_1", name: "st_1" });
+    expect(recovered.actionGroups).toEqual([{ ref: "st_1", name: "st_1" }]);
+  });
+
+  it("migrates the single group draft, adds, reorders and submits groups without duplicates", async () => {
+    const { actionGroups, ...legacy } = draftFromContract(contract());
+    localStorage.setItem(STORAGE_KEYS.draft, JSON.stringify({ ...legacy, actionGroup: actionGroups[0] }));
+    vi.spyOn(contractsApi, "actionGroups").mockResolvedValue(["st_1", "st_2", "st_3"].map(name => ({
+      name, ref: name, path: "F:/动作改2/" + name, kind: "st", member_count: 2, first_member: null,
+    })));
+    const create = vi.spyOn(contractsApi, "create").mockResolvedValue(contract());
+    vi.spyOn(contractsApi, "prompt").mockResolvedValue("tools prompt");
+    render(<AgentStudio />);
+    const panel = requestPanel();
+    expect(savedDraft().actionGroups).toEqual(actionGroups);
+    fireEvent.focus(panel.getByLabelText("搜索动作组"));
+    fireEvent.click(await panel.findByRole("option", { name: /st_2/ }));
+    expect(panel.queryByRole("option", { name: /st_1|st_2/ })).toBeNull();
+    fireEvent.click(panel.getByRole("option", { name: /st_3/ }));
+    fireEvent.click(panel.getByRole("button", { name: "移除动作组 st_2" }));
+    fireEvent.click(panel.getByRole("button", { name: "上移动作组 st_3" }));
+    expect(savedDraft().actionGroups.map((g: { name: string }) => g.name)).toEqual(["st_3", "st_1"]);
+    fireEvent.click(panel.getByRole("button", { name: "新建并生成要求" }));
+    expect(create).toHaveBeenCalledWith(expect.objectContaining({ action_groups: ["st_3", "F:/动作改2/st_1"] }));
+    await screen.findByRole("dialog", { name: "要求 prompt" });
+  });
+
+  it("restores all selected groups from history and matches the second group in filters", async () => {
+    const detail = contract();
+    detail.request.nodes.action_group = null;
+    detail.request.nodes.action_groups = [{ ref: "st_1" }, { ref: "st_2" }];
+    detail.summary.nodes.action_group = null;
+    detail.summary.nodes.action_groups = ["st_1", "st_2"];
+    detail.sources.action_group = null;
+    vi.mocked(contractsApi.list).mockResolvedValue({ contracts: [detail.summary], now: 1 });
+    vi.mocked(contractsApi.get).mockResolvedValue(detail);
+    localStorage.setItem(STORAGE_KEYS.draft, JSON.stringify({ ...EMPTY_DRAFT, actionGroups: [{ ref: "st_2", name: "st_2" }] }));
+    render(<AgentStudio />);
+    await screen.findByText("历史 a", { selector: "strong" });
+    selectHistory("a");
+    await screen.findByRole("heading", { name: "历史 a" });
+    reuseCurrent();
+    expect(savedDraft().actionGroups).toEqual([{ ref: "st_1", name: "st_1" }, { ref: "st_2", name: "st_2" }]);
   });
 
   it("allows creating a groupless contract and opening referenced action drawer", async () => {

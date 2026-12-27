@@ -2,7 +2,55 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
+
+# 数字前缀完整保留，f461 是独立编号，f46c1b 和 f46_1 才归入 f46。
+FRAME_SUFFIX_PATTERN = r"(?:[a-zA-Z][a-zA-Z0-9]*|_[0-9]+)?"
+_NUMBERED_FRAME = re.compile(r"(f[0-9]+)" + FRAME_SUFFIX_PATTERN)
+
+
+def frame_base(frame_id: str) -> str:
+    match = _NUMBERED_FRAME.fullmatch(frame_id)
+    if not match:
+        raise ValueError(f"需要编号帧，如 f21、f21a、f21c1b、f21_1：{frame_id}")
+    return match[1]
+
+
+def select_frames(
+    frames: list[dict[str, Any]], spec: str | None, *, section: str | None = None,
+) -> list[dict[str, Any]]:
+    """阶段按原帧编号归属，包含末帧的扩展帧。可进一步指定本轮要处理的子集。"""
+    targets = _select_by_position(frames, spec)
+    if section is None:
+        return targets
+    match = re.fullmatch(r"(f[0-9]+)(?:-(f[0-9]+))?", section)
+    if not match:
+        raise ValueError("--section 需要原始帧范围，如 f01-f10 或 f21")
+    first, last = match[1], match[2] or match[1]
+    # 端点按整份契约的编号判断，即使原帧已被拆分，或 --frames 只选了段内子集。
+    bases = {
+        frame["id"]: numbered[1]
+        for frame in frames
+        if (numbered := _NUMBERED_FRAME.fullmatch(frame["id"]))
+    }
+    for anchor in (first, last):
+        if anchor not in bases.values():
+            raise ValueError(f"没有阶段端点 {anchor}")
+    low, high = int(first[1:]), int(last[1:])
+    if low > high:
+        raise ValueError("--section 起始帧不能晚于结束帧")
+    selected = []
+    for frame in targets:
+        fid = frame["id"]
+        base = bases.get(fid)
+        if base and low <= int(base[1:]) <= high:
+            selected.append(frame)
+        elif spec:
+            raise ValueError(f"帧 {fid} 不属于阶段 {section}")
+    if not selected:
+        raise ValueError(f"阶段 {section} 没有选中任何帧")
+    return selected
 
 
 def _parts(spec: str) -> list[str]:
@@ -27,7 +75,7 @@ def select_indexes(spec: str | None, total: int) -> set[int]:
     return result
 
 
-def select_frames(frames: list[dict[str, Any]], spec: str | None) -> list[dict[str, Any]]:
+def _select_by_position(frames: list[dict[str, Any]], spec: str | None) -> list[dict[str, Any]]:
     """按帧 id 选帧：`f01-f30` 取两帧之间（按契约里的顺序，含插入的 f02b）；也可以逗号列出。"""
     if not spec:
         return frames
@@ -55,12 +103,13 @@ def select_frames_with_context(
     frames: list[dict[str, Any]],
     spec: str | None,
     context: int = 1,
+    *, section: str | None = None,
 ) -> tuple[list[dict[str, Any]], list[str], list[str]]:
     """按帧 id 选帧并自动附带前后各 context 帧衔接上下文，均按契约原顺序返回。"""
-    if not spec:
+    if not spec and section is None:
         all_frames = list(frames)
         return all_frames, [frame["id"] for frame in all_frames], []
-    selected = select_frames(frames, spec)
+    selected = select_frames(frames, spec, section=section)
     target_set = {frame["id"] for frame in selected}
     target_ids = [frame["id"] for frame in frames if frame["id"] in target_set]
     if context <= 0:

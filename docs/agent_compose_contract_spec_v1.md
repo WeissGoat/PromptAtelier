@@ -146,6 +146,7 @@ red_glasses
 
 ## f03b 窗边回头
 source: custom
+stage: 第二幕 · 重逢
 inspired_by: new/2025-xx-xx_窗边回头
 characters: c1
 
@@ -162,7 +163,8 @@ looking back, standing, by window, night, classroom
 - 帧元数据：标题下方 `key: value` 行，目前有：
   - `source`：动作 ref，或 `custom`
   - `inspired_by`：可选，多个用逗号分隔
-  - `characters`：本帧出现的角色，如 `c1, c2`
+  - `stage` 可选，阶段或幕号。单行自由文本，如 `序章`、`03`、`第二幕 · 重逢`。帧卡和故事板显示标签，帧目录可搜索。省略或清空时隐藏，不继承前一帧，也不影响提示词和出图关联。
+  - `characters`：本帧出现的角色，按分角色提示词的提交顺序列出，如 `c1, c3, c2`（见 §4.4）
   - `size`：可选，本帧分辨率方向，取 `portrait`（竖）/ `landscape`（横）/ `square`（方）。只写方向，具体像素由所选画风的尺寸预设决定（与 Custom 的尺寸选项一致）；不写表示由生图时决定
 - 提示词：
   - ```` ```positive ```` / ```` ```negative ```` 是本帧主提示词。
@@ -186,11 +188,18 @@ looking back, standing, by window, night, classroom
 - 帧的 `characters:` 中每个角色都应有 ```` ```positive cN ````；单人帧可以只写主提示词。
 - 对支持分角色提示词的格式，临时配角可以用本帧非空的 `positive c2` 定义，再用 `negative c2` 写对应负面词，无需在契约头添加角色节点。将 `c2` 列入本帧的 `characters:` 即可通过角色列表检查；若只列主角，校验会提醒，配角提示词仍会提交。
 - 动作库里的行内写法 `::character A: … ::` 由 Agent 转写成 cN 块（默认 A→c1、B→c2，定制要求优先），不与 cN 块混用。只有行内块、没有 cN 块的帧仍可出图（走 Character Prompts 的 Auto 拆分），校验器给 info 提示改写。
-- 出图：
-  - NovelAI 画风、Character Prompts 开着：cN 块按 c1、c2… 的顺序作为角色提示词提交（`character_prompts: {mode: explicit}`），主提示词不拆分；没有 cN 块的帧仍用 Auto。
-  - 画风模型不支持分角色（V3）：renderer 把 cN 块并进主提示词（`unsupported: merge`）。
-  - ComfyUI 画风或关掉 Character Prompts：前端把 cN 块并进主提示词。
-- `prompt_hash` 包含各 cN 块；没有 cN 块时与只算主提示词的结果相同。
+
+**提交顺序**由每帧独立决定。只取有 `positive cN` 的角色，按以下优先级依次追加，同一 ID 只取第一次。每个 `negative cN` 按 ID 配对，缺少时留空。
+
+1. 帧头 `characters` 的列举顺序。
+2. 尚未列出的顶层 `nodes.characters` 声明顺序。
+3. 其余角色的 `positive cN` 代码块出现顺序。省略帧头时沿用第 2、3 步。
+
+例如顶层只有 `c1, c2`，帧头写 `characters: c1, c3, c2`，即使代码块按编号排列，提交的第二位也是临时配角 `c3`。合并草稿时保留帧头，建议正负块按相同顺序成对排列。仅移动代码块无法覆盖显式声明。提交顺序不保证画面站位。
+
+- NovelAI 支持分角色且开启 Character Prompts 时，按上述顺序提交 `character_prompts: {mode: explicit}`，主提示词不拆分。没有角色正向块时仍用 Auto。
+- V3 的 `unsupported: merge`、ComfyUI 和关闭 Character Prompts 时，均按同一顺序把角色词并入主提示词。
+- `prompt_hash` 包含有效顺序中的角色 ID 和正负词。只改帧头就能改变提交顺序并产生新词版，旧图保留为历史结果。若有效顺序和内容不变，仅调整代码块排版不改变词版。没有角色正向块时保留原主提示词和画幅的哈希规则。
 
 ---
 
@@ -332,12 +341,14 @@ class ContractValidator(Protocol):
 |---|---|
 | `contract create --action-group … --character … [--requirements …]` | 新建契约（同 Web 新建） |
 | `contract clone <id> [--requirements …] [--with-frames]` | 基于此契约新建：复制请求部分，可替换要求和选项；`--with-frames` 连帧一起复制 |
-| `contract show <id> [--summary] [--frames f01-f30]` | 契约的请求部分、目标格式摘要、已写的帧；`--summary` 不含提示词 |
+| `contract show <id> [--summary] [--section f01-f30] [--frames f01,f02]` | 契约的请求部分、目标格式摘要、已写的帧；`--summary` 不含提示词 |
 | `contract context <id> [--summary] [--members 1-20] [--member N]` | 角色分区词表、动作组各成员内容、服装、背景；先 `--summary` 看结构，再分段取，控制上下文长度 |
 | `contract check <id>` | 解析 + 校验，输出 issues（JSON） |
 | `contract results <id> [--frames] [--artist] [--current-only] [--all]` | 每帧出图状态（有图 / 缺图 / 只有旧图 / 最近一次失败 / 排队）、最新一轮的图、轮次、失败原因 |
 | `contract review <id> [--sheets]` | 出图复核：代表图、PNG 元数据检查、连续性校验结果、待办；`--sheets` 生成联系表 |
 | `kb facets/search/show/similar/collections/status` | 免 `--config` 检索参考动作、近似骨架与 `stn_*`/`st_*` 动作组 |
+
+`--section` 按原编号选择整段，保留契约顺序。范围两端可以只有扩展帧。例如 `--section f46-f48` 包含 `f46c1b` 和 `f48_1`，即使没有 `f46` 或 `f48`。单独用 `--section f48` 会选中该编号的全部帧。如果某个端点连扩展帧也没有，命令会报错。搭配 `--frames` 时只选段内指定的实际帧 ID 或位置范围，越界会报错。帧头的 `stage` 仅供展示。
 
 Agent 直接编辑契约文件，不需要额外的写入命令。命令输出统一 UTF-8（设了 `PYTHONIOENCODING` 时按它）。
 出图后的复核由单独的 Skill `compose-contract-review` 负责，见 §8.3。

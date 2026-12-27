@@ -121,6 +121,15 @@ def make_design_root(base: Path, *, external_store: bool = False) -> Path:
 
 
 class ContractParserTest(unittest.TestCase):
+    def test_stage_is_optional_free_text_between_metadata_lines(self):
+        for label in ("03", "第二幕 · 重逢", "Part A: 2/3, #4", ""):
+            text = CONTRACT.replace("characters: c1", f"stage: {label}  \ncharacters: c1")
+            first, second = parse_contract(text).frames
+            self.assertEqual(first.stage, label or None)
+            self.assertEqual(first.characters, ["c1"])
+            self.assertEqual(first.notes, "备注一行")
+            self.assertIsNone(second.stage)
+
     def test_parses_front_matter_frames_blocks_and_notes(self):
         contract = parse_contract(CONTRACT)
         self.assertEqual(contract.request.requirements, "夜晚教室")
@@ -254,6 +263,38 @@ class ContractServiceTest(unittest.TestCase):
         self.assertEqual(st_group["members"][0]["source_file"], "tags.txt")
         refs = [group["ref"] for group in self.service.action_groups()]
         self.assertEqual(sorted(refs), ["st_demo", "stn_20260101_0001"])
+
+    def test_ordered_groups_keep_separate_positions_and_round_trip(self):
+        refs = ["st_demo", "stn_20260101_0001"]
+        detail = self.service.create({"action_groups": [*refs, "st_demo"], "characters": ["series/char_a"]})
+        identifier = detail["id"]
+        self.assertEqual(detail["summary"]["nodes"]["action_groups"], refs)
+        self.assertEqual([row["id"] for row in self.service.list(node=refs[1])], [identifier])
+        self.assertEqual(detail["coverage"]["total"], 4)
+        context = self.service.context(identifier, members="2-3", summary=True)["action_group"]
+        self.assertEqual([m["index"] for m in context["members"]], [2, 3])
+        self.assertEqual([m["ref"] for m in context["members"]], ["st_demo/10_tenth", "stn_20260101_0001/01_站立"])
+        for kind in ("tools", "standalone"):
+            self.assertIn(" → ".join(refs), self.service.prompt(identifier, kind)["text"])
+        body = "## f01 A\nsource: #3\n```positive\nstanding\n```\n\n## f02 B\nsource: st_demo/2_second\n```positive\nsolo\n```\n"
+        saved = self.service.import_frames(identifier, body)
+        self.assertEqual([frame["member_index"] for frame in saved["frames"]], [3, 1])
+        self.assertEqual(len(saved["coverage"]["missing"]), 2)
+        self.assertTrue(any("keep_order" in item["message"] for item in saved["issues"]))
+        clone = self.service.clone(identifier, with_frames=True)
+        self.assertEqual(clone["coverage"], saved["coverage"])
+        self.assertEqual(self.service.clone(identifier, {"action_group": ""})["coverage"], None)
+        _write(self.design / "动作改2" / "st_demo" / "10_tenth" / "tags.txt", "changed")
+        self.assertEqual(self.service.detail(identifier)["stale"], [{"node": "action_group", "ref": "st_demo"}])
+
+    def test_shared_linked_member_is_counted_once_per_selected_group(self):
+        actions = self.design / "动作改2"
+        os.symlink(Path("..") / "new" / "20260101_0001_01_站立", actions / "st_demo" / "01_站立", target_is_directory=True)
+        detail = self.service.create({"action_groups": ["st_demo", "stn_20260101_0001"], "characters": ["series/char_a"]})
+        saved = self.service.import_frames(detail["id"], "## f01 A\nsource: stn_20260101_0001/01_站立\n```positive\nstanding\n```\n")
+        self.assertEqual(saved["frames"][0]["member_index"], 4)
+        self.assertEqual(saved["coverage"]["missing"][0]["ref"], "st_demo/01_站立")
+        self.assertEqual(len(saved["coverage"]["missing"]), 4)
 
     def test_groups_without_action_nodes_are_not_offered(self):
         _write(self.design / "动作改2" / "st_album_plan" / "AlbumPlan.yaml", "frames: []\n")
@@ -599,7 +640,7 @@ class MultiCharacterContractTest(unittest.TestCase):
     def _issues(self, detail: dict, validator: str = "character_blocks") -> list[tuple[str, str]]:
         return [(item["severity"], item["message"]) for item in detail["issues"] if item["validator"] == validator]
 
-    def test_character_prompts_follow_contract_order_and_enter_prompt_hash(self):
+    def test_character_prompts_follow_frame_order_and_enter_prompt_hash(self):
         detail = self._import(TWO_CHARACTER_FRAME)
         frame = detail["frames"][0]
         self.assertEqual(
@@ -613,6 +654,30 @@ class MultiCharacterContractTest(unittest.TestCase):
         self.assertEqual(self._issues(detail), [])
         changed = self._import(TWO_CHARACTER_FRAME.replace("pink_hair", "pink_hair, twintails"))
         self.assertNotEqual(changed["frames"][0]["prompt_hash"], frame["prompt_hash"])
+
+    def test_frame_order_can_interleave_local_character_and_versions_only_effective_changes(self):
+        local = "\n```positive c3\ngirl, green_hair\n```\n\n```negative c3\nhat\n```\n"
+        body = TWO_CHARACTER_FRAME.replace("2girls", "3girls").replace("c1, c2", "c1, c3, c2")
+        frame = self._import(body + local)["frames"][0]
+        self.assertEqual(
+            [(c["id"], c["negative"]) for c in frame["character_prompts"]],
+            [("c1", ""), ("c3", "hat"), ("c2", "glasses")],
+        )
+        moved = self._import(body.replace("```positive c2", local + "\n```positive c2"))["frames"][0]
+        self.assertEqual(moved["character_prompts"], frame["character_prompts"])
+        self.assertEqual(moved["prompt_hash"], frame["prompt_hash"])
+        reordered = self._import(body.replace("c1, c3, c2", "c2, c1, c3") + local)["frames"][0]
+        self.assertEqual([c["id"] for c in reordered["character_prompts"]], ["c2", "c1", "c3"])
+        self.assertNotEqual(reordered["prompt_hash"], frame["prompt_hash"])
+
+    def test_missing_or_partial_cast_keeps_node_order_then_local_block_order(self):
+        body = TWO_CHARACTER_FRAME.replace("characters: c1, c2\n", "") + (
+            "\n```positive c4\ngirl, red_hair\n```\n\n```positive c3\ngirl, green_hair\n```\n"
+        )
+        legacy = self._import(body)["frames"][0]
+        self.assertEqual([c["id"] for c in legacy["character_prompts"]], ["c1", "c2", "c4", "c3"])
+        partial = self._import(body.replace("source: custom", "source: custom\ncharacters: c3, c3"))["frames"][0]
+        self.assertEqual([c["id"] for c in partial["character_prompts"]], ["c3", "c1", "c2", "c4"])
 
     def test_single_block_frames_keep_previous_hash(self):
         detail = self._import("## f01 x\nsource: custom\ncharacters: c1\n\n```positive\n1girl\n```\n")
@@ -647,11 +712,77 @@ class MultiCharacterContractTest(unittest.TestCase):
         messages = [message for _, message in self._issues(self._import(with_c2))]
         self.assertTrue(any("「pink_hair」是 c2 的角色词，写在了主提示词里" in message for message in messages), messages)
 
+    def test_shared_role_tag_in_other_section_does_not_false_warn(self):
+        from tags_machine_core.compose_contracts.validators import character_tag_keys
+
+        # c1 在 upper_clothes 里写了 magical_girl，同时 c1/c2 的 role 分区都含 magical_girl，不应误判为 c1 专属词
+        keys = character_tag_keys(
+            {
+                "c1": {
+                    "sections": {
+                        "character": ["akemi_homura"],
+                        "role": ["magical_girl"],
+                        "upper_clothes": ["magical_girl", "purple_capelet"],
+                    }
+                },
+                "c2": {
+                    "sections": {
+                        "character": ["kaname_madoka"],
+                        "role": ["magical_girl"],
+                        "upper_clothes": ["pink_dress"],
+                    }
+                },
+            }
+        )
+        self.assertNotIn("magical_girl", keys["c1"])
+        self.assertIn("purple_capelet", keys["c1"])
+        self.assertIn("pink_dress", keys["c2"])
+
+    def test_lock_unlock_and_batch_set_frames(self):
+        body = (
+            "## f01 First\nsource: custom\ncharacters: c1\n\n```positive\nchar_a, 1girl, standing\n```\n\n"
+            "## f02 Second\nsource: custom\ncharacters: c1\n\n```positive\nchar_a, 1girl, sitting\n```\n"
+        )
+        self._import(body)
+
+        # 锁定 f01 后，set-frame 与 batch-set-frames 均被拒绝且文件保持原样
+        locked = self.service.set_frames_locked(self.contract_id, frames="f01", locked=True)
+        self.assertEqual(locked["frames"], ["f01"])
+        summary = self.service.show(self.contract_id, summary=True)
+        self.assertTrue(summary["frames"][0].get("locked"))
+        self.assertFalse(summary["frames"][1].get("locked", False))
+
+        with self.assertRaisesRegex(ValueError, "已锁定"):
+            self.service.set_frame(self.contract_id, "f01", {"positive": "char_a, 1girl, running"})
+        with self.assertRaisesRegex(ValueError, "已锁定"):
+            self.service.batch_set_frames(
+                self.contract_id,
+                {"f02": {"positive": "char_a, 1girl, jumping"}, "f01": {"positive": "char_a, 1girl, running"}},
+            )
+        # 原子性：因 f01 失败，f02 也不应被改动
+        self.assertEqual(self.service.show(self.contract_id, frames="f02")["frames"][0]["prompts"]["positive"], "char_a, 1girl, sitting")
+
+        # 解锁后 batch-set-frames 一次更新两帧
+        self.service.set_frames_locked(self.contract_id, frames="f01", locked=False)
+        res = self.service.batch_set_frames(
+            self.contract_id,
+            {
+                "f01": {"positive": "char_a, 1girl, running", "negative": "blurry"},
+                "f02": {"positive": "char_a, 1girl, jumping"},
+            },
+        )
+        self.assertEqual(res["updated_frames"], ["f01", "f02"])
+        after = self.service.show(self.contract_id)
+        self.assertEqual(after["frames"][0]["prompts"]["positive"], "char_a, 1girl, running")
+        self.assertEqual(after["frames"][0]["prompts"]["negative"], "blurry")
+        self.assertEqual(after["frames"][1]["prompts"]["positive"], "char_a, 1girl, jumping")
+
     def test_requirement_prompts_explain_character_blocks(self):
         for kind in ("tools", "standalone"):
             text = self.service.prompt(self.contract_id, kind)["text"]
             self.assertIn("## 多角色", text)
             self.assertIn("```positive c1", text)
+            self.assertIn("characters: c1, c3, c2", text)
 
 
 class ContractCliAndRouteTest(unittest.TestCase):
@@ -674,6 +805,30 @@ class ContractCliAndRouteTest(unittest.TestCase):
     def tearDown(self):
         self.client.app.state.output_history.close()
         self.temp.cleanup()
+
+    def test_frame_stage_round_trip_preserves_prompts_and_image_identity(self):
+        created = self.client.post("/api/contracts", json={
+            "action_group": "stn_20260101_0001", "characters": ["series/char_a"],
+        }).json()
+        url = f"/api/contracts/{created['id']}"
+        original = self.client.post(f"{url}/import", json={"text": CONTRACT}).json()
+        endpoint = f"{url}/frames/f01"
+        detail = original
+        for label in ("第二幕 · 重逢", "03", ""):
+            response = self.client.put(endpoint, json={"prompts": {}, "stage": label, "hash": detail["file"]["hash"]})
+            self.assertEqual(response.status_code, 200, response.text)
+            detail = response.json()
+            frame = detail["frames"][0]
+            self.assertEqual(frame["stage"], label or None)
+            self.assertEqual(frame["meta"].get("stage"), label or None)
+            preview = self.client.get(f"{url}/preview").json()["frames"][0]
+            self.assertEqual(preview.get("stage"), label or None)
+            for key in ("notes", "submit", "prompts", "prompt_hash"):
+                self.assertEqual(frame[key], original["frames"][0][key])
+            self.assertEqual(detail["frames"][1], original["frames"][1])
+        self.assertEqual(detail["file"]["hash"], original["file"]["hash"])
+        invalid = self.client.put(endpoint, json={"prompts": {}, "stage": "A\nlocked: true", "hash": detail["file"]["hash"]})
+        self.assertEqual(invalid.status_code, 400)
 
     def test_edit_requirements_preserves_plan_and_frames_and_checks_hash(self):
         created = self.client.post(
@@ -700,6 +855,20 @@ class ContractCliAndRouteTest(unittest.TestCase):
             f"{url}/requirements", json={"requirements": "", "hash": saved["file"]["hash"]},
         )
         self.assertEqual(cleared.json()["request"]["requirements"], "")
+
+    def test_multi_group_web_and_cli(self):
+        refs = ["stn_20260101_0001", "st_demo"]
+        response = self.client.post("/api/contracts", json={"action_groups": refs, "characters": ["series/char_a"]})
+        self.assertEqual(response.status_code, 200, response.text)
+        detail = response.json()
+        self.assertEqual([row["ref"] for row in detail["request"]["nodes"]["action_groups"]], refs)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = main(["contract", "create", "--character", "series/char_a", "--action-group", refs[1],
+                         "--action-group", refs[0], "--config", str(self.config)])
+        self.assertEqual(code, 0, out.getvalue())
+        clone = self.client.get("/api/contracts/" + json.loads(out.getvalue())["id"]).json()
+        self.assertEqual(clone["summary"]["nodes"]["action_groups"], refs[::-1])
 
     def test_routes_and_cli_round_trip(self):
         formats = self.client.get("/api/formats").json()["formats"]

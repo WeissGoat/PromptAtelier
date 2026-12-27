@@ -13,6 +13,7 @@ from tags_machine_core.nodes import NodeReader, ResolvedNode, ResolvedNodeSet
 from tags_machine_core.nodes.clothing_overlay import apply_clothing_overlay
 from tags_machine_core.nodes.models import NodeDocument
 from tags_machine_core.nodes.resolved import node_role_order
+from tags_machine_core.novelai_seeds import novelai_seed
 from tags_machine_core.services.generation_service import GenerationService
 from tags_machine_core.services.json_api_models import (
     AgentComposeResolution,
@@ -159,7 +160,7 @@ class GenerationJsonApi:
         request_model = self.service.build_render_request(
             bundle,
             backend=backend,
-            seed=_optional_int(data.get("seed")),
+            seed=_render_seed(data.get("seed"), backend),
             artist=artist,
             resolved_nodes=resolved_nodes,
             width=_int_or_default(data.get("width"), 1024),
@@ -427,10 +428,10 @@ def _optional_non_empty_string_list(value: Any, *, label: str) -> list[str] | No
     return result
 
 
-def _optional_int(value: Any) -> int | None:
+def _render_seed(value: Any, backend: str) -> int | None:
     if value is None or value == "":
         return None
-    return int(value)
+    return novelai_seed(value) if backend == "novelai" else int(value)
 
 
 def _int_or_default(value: Any, default: int) -> int:

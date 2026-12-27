@@ -10,6 +10,28 @@ from tags_machine_core.compose_contracts.service import ContractService
 from tests.test_compose_contracts import CONTRACT, make_design_root
 
 
+def test_version_index_reopens_without_querying_and_invalidates_on_write(tmp_path, monkeypatch):
+    store = ContractStore(tmp_path / "contracts")
+    database = tmp_path / ".web" / "history.sqlite3"
+    history = ContractHistory(store, database)
+    history.record("demo", CONTRACT, "web")
+    key = ("demo", "f01b", "old-hash", "run", "a.png", 1, 2)
+    submitted = {"prompts": {"positive": "1girl, looking back"}}
+    history.record_image_submissions([(key, submitted)])
+    lookup = history.version_key("f01b", "1girl, looking back", "", "portrait")
+    assert history.restored_versions("demo") == {lookup: {"old-hash"}}
+    index, = (database.parent / "contract-versions-v1").glob("*.json")
+    assert "looking back" not in index.read_text(encoding="utf-8")
+    restarted = ContractHistory(store, database)
+    with monkeypatch.context() as mp:
+        mp.setattr(restarted, "_read_restored_versions", lambda _: pytest.fail("database scanned on reopen"))
+        assert restarted.restored_versions("demo") == {lookup: {"old-hash"}}
+    history.record_image_submissions([(("demo", "f01b", "new-hash", *key[3:]), submitted)])
+    assert restarted.restored_versions("demo") == {lookup: {"old-hash", "new-hash"}}
+    index.write_text("bad cache", encoding="utf-8")
+    assert ContractHistory(store, database).restored_versions("demo") == {lookup: {"old-hash", "new-hash"}}
+
+
 def test_external_web_conflict_restart_and_deduplication(tmp_path):
     store = ContractStore(tmp_path / "contracts")
     store.write("demo", CONTRACT, create=True)

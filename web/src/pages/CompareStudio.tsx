@@ -249,6 +249,7 @@ export function CompareStudio({ onOpenNode, history }: { onOpenNode?: OpenImageN
         onDeleteExperiment={ws.removeExperiment}
         onImportFolderNew={() => setImportFolderState({ isOpen: true, mode: "create_new" })}
         onRenameArtist={ws.renameArtist}
+        onReviewExperiment={ws.markReviewed}
         onSelectArtist={(id) => void ws.selectArtist(id)}
         onSelectExperiment={(id) => void ws.selectExperiment(id)}
         onToggleCollapse={() => setSidebarCollapsed((c) => !c)}

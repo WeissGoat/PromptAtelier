@@ -12,13 +12,15 @@
 from __future__ import annotations
 
 import json
-import os
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
+
+from tags_machine_core.file_lock import file_lock
 
 ACTION_VIEW_DIR_NAME = "动作改2"
 MANIFEST_NAME = "category_view_manifest.json"
@@ -162,53 +164,6 @@ def git_pull_ff_only(repo: Path, *, timeout: float = 300.0) -> dict[str, Any]:
     except (OSError, subprocess.SubprocessError) as exc:
         report["skipped"] = str(exc)[:400]
         return report
-
-
-@contextmanager
-def file_lock(path: Path, *, timeout: float = 900.0) -> Iterator[None]:
-    """跨平台排他锁：防止多个进程同时改写同一个生成目录。
-
-    非阻塞重试 + 截止时间：拿不到锁就抛 TimeoutError，绝不无限阻塞（否则重建卡住时
-    Web 就永远起不来）。POSIX 与 Windows 行为一致。
-    """
-    path.parent.mkdir(parents=True, exist_ok=True)
-    handle = path.open("a+")
-    deadline = time.monotonic() + timeout
-    locked = False
-    try:
-        while True:
-            try:
-                if os.name == "nt":
-                    import msvcrt
-
-                    handle.seek(0)
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-                else:
-                    import fcntl
-
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                locked = True
-                break
-            except OSError:
-                if time.monotonic() > deadline:
-                    raise TimeoutError(f"lock busy for {timeout:.0f}s: {path}") from None
-                time.sleep(0.5)
-        yield
-    finally:
-        if locked:
-            try:
-                if os.name == "nt":
-                    import msvcrt
-
-                    handle.seek(0)
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-                else:
-                    import fcntl
-
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-            except OSError:
-                pass
-        handle.close()
 
 
 @contextmanager

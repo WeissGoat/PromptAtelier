@@ -10,6 +10,7 @@ export const STORAGE_KEYS = {
   settings: `${PREFIX}.settings/v1`,
   view: `${PREFIX}.view/v1`,
   selected: `${PREFIX}.selected/v1`,
+  favorites: `${PREFIX}.favorites/v1`,
 } as const;
 
 export function readStored<T extends object>(key: string, fallback: T): T {
@@ -30,6 +31,11 @@ export function writeStored(key: string, value: unknown): void {
   } catch {
     // 记不住也不影响使用。
   }
+}
+
+export function readFavoriteContracts(): string[] {
+  const { ids } = readStored<{ ids: unknown }>(STORAGE_KEYS.favorites, { ids: [] });
+  return Array.isArray(ids) ? ids.filter((id) => typeof id === "string") : [];
 }
 
 type SelectedMap = Record<string, string[]>;

@@ -11,6 +11,7 @@ import type {
 
 export type CreateContractPayload = {
   action_group?: string | null;
+  action_groups?: string[];
   characters: string[];
   clothing?: string | null;
   background?: string | null;
@@ -33,7 +34,13 @@ export const contractsApi = {
       {},
     ),
   create: (payload: CreateContractPayload) => apiPost<ContractDetail>("/contracts", payload),
+  clone: (id: string, payload: { hash: string; title: string; requirements: string }) =>
+    apiPost<ContractDetail>(`/contracts/${encodeURIComponent(id)}/clone`, { ...payload, with_frames: true }),
   get: (id: string) => apiGet<ContractDetail>(`/contracts/${encodeURIComponent(id)}`),
+  preview: (id: string, frame: string | null) =>
+    apiGet<{ title: string; requirements: string; frame_count: number; frames: { id: string; title: string; stage?: string | null; positive: string }[] }>(
+      `/contracts/${encodeURIComponent(id)}/preview${frame ? "?frame=" + encodeURIComponent(frame) : ""}`,
+    ),
   prompt: (id: string, kind: "tools" | "standalone") =>
     apiGet<{ text: string }>(`/contracts/${encodeURIComponent(id)}/prompt?kind=${kind}`).then((data) => data.text),
   previewImport: (id: string, text: string, hash: string) =>
@@ -42,12 +49,13 @@ export const contractsApi = {
     apiPost<ContractDetail>(`/contracts/${encodeURIComponent(id)}/import`, { text, hash }),
   saveRequirements: (id: string, requirements: string, hash: string) =>
     apiPut<ContractDetail>(`/contracts/${encodeURIComponent(id)}/requirements`, { requirements, hash }),
-  saveFrame: (id: string, frameId: string, prompts: Record<string, string>, hash: string) =>
-    apiPut<ContractDetail>(`/contracts/${encodeURIComponent(id)}/frames/${encodeURIComponent(frameId)}`, { prompts, hash }),
+  saveFrame: (id: string, frameId: string, prompts: Record<string, string>, hash: string, newShot = false, stage?: string) =>
+    apiPut<ContractDetail>(`/contracts/${encodeURIComponent(id)}/frames/${encodeURIComponent(frameId)}`,
+      { prompts, hash, stage, ...(newShot ? { new_shot: true } : {}) }),
   results: (id: string) => apiGet<ContractResults>(`/contracts/${encodeURIComponent(id)}/results`),
-  imagePrompts: (id: string, image: { frame_id: string; run: string; path: string; prompt_hash?: string }) =>
+  imagePrompts: (id: string, image: { frame_id: string; run: string; path: string; prompt_hash?: string; source_contract_id?: string; record_id?: string }) =>
     apiGet<{ source: "contract" | "submitted" | "matched_submission"; prompts: Record<string, string> }>(
-      `/contracts/${encodeURIComponent(id)}/frames/${encodeURIComponent(image.frame_id)}/image-prompts?${new URLSearchParams({
+      `/contracts/${encodeURIComponent(id)}/frames/${encodeURIComponent(image.frame_id)}/image-prompts?${new URLSearchParams(image.source_contract_id && image.record_id ? { record_id: image.record_id } : {
         run: image.run, path: image.path, prompt_hash: image.prompt_hash ?? "",
       })}`,
     ),

@@ -8,18 +8,24 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
+import secrets
 import sys
 from collections import Counter, defaultdict
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+from tags_machine_core.file_lock import file_lock
 from tags_machine_core.verification.image_params import read_image_parameters
 
-from .prompts import _request_lines, image_reviewer_guide, prompt_reviewer_guide
+from .links import reset_times
+from .prompts import _request_lines, image_blind_guide, image_reviewer_guide, prompt_reviewer_guide
+from .review_cache import prevent_stale_replay, publish_once, review_key
+from .review_delivery import seal
 from .selection import select_frames, select_frames_with_context
 from .tokens import tag_keys
 
@@ -55,7 +61,10 @@ def generation_attempts(output_dir: Path | None, contract_id: str) -> list[dict[
     for request_path in jobs.glob("*.request.json"):
         job_path = request_path.with_name(request_path.name.replace(".request.json", ".json"))
         try:
-            request = json.loads(request_path.read_text(encoding="utf-8"))
+            raw = request_path.read_text(encoding="utf-8")
+            if contract_id not in raw and "\\u" not in raw:
+                continue
+            request = json.loads(raw)
             job = json.loads(job_path.read_text(encoding="utf-8")) if job_path.is_file() else {}
         except (OSError, ValueError):
             continue
@@ -118,6 +127,7 @@ def results_report(
     contract_id: str,
     *,
     frames: str | None = None,
+    section: str | None = None,
     artist: str | None = None,
     current_only: bool = False,
     all_images: bool = False,
@@ -127,14 +137,21 @@ def results_report(
     if "parse_error" in detail:
         raise ValueError(detail["parse_error"])
     results = service.results(contract_id, detail)
-    attempts = [item for item in generation_attempts(service.output_dir, contract_id) if not artist or item["artist"] == artist]
+    reset = reset_times(detail["request"])
+    attempts = [item for item in generation_attempts(service.output_dir, contract_id)
+                if (not artist or item["artist"] == artist) and item["at"] >= reset.get(item["frame_id"], 0)]
     by_frame_attempts: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for attempt in attempts:
         by_frame_attempts[attempt["frame_id"]].append(attempt)
     phases = _member_phases(detail)
+    linked = results.get("linked")
+    linked_attempts = defaultdict(list)
+    for event in (linked or {}).get("attempts", []):
+        if not artist or event.get("artist") == artist:
+            linked_attempts[event["frame_id"]].append(event)
 
     items: list[dict[str, Any]] = []
-    for frame in select_frames(detail["frames"], frames):
+    for frame in select_frames(detail["frames"], frames, section=section):
         # 状态按这个画风的全部图算；current_only 只影响列出哪些图（否则只有旧图的帧会被当成缺图）。
         everything = [image for image in results["frames"].get(frame["id"], []) if not artist or image.get("artist") == artist]
         images = [image for image in everything if not current_only or image["current"]]
@@ -156,10 +173,24 @@ def results_report(
             entry["pending"] = pending
         shown = images if all_images else (rounds[0]["images"] if rounds else [])
         entry["latest_round" if not all_images else "all_images"] = [_compact_image(image) for image in shown]
+        if linked:
+            fid = frame["id"]
+            history = [im for im in linked["frames"].get(fid, [])
+                       if (not artist or im.get("artist") == artist) and (not current_only or im["current"])]
+            previous = _rounds(history)
+            visible = history if all_images else (previous[0]["images"] if previous else [])
+            local = {im["path"] for im in images}
+            entry["linked"] = {
+                "images": len({im["path"] for im in history} - local), "records": len(history),
+                "current": len({im["path"] for im in history if im["current"]} - local),
+                "picked": len({im["path"] for im in history if im["picked"]} - local),
+                "rounds": len(previous), "attempts": linked_attempts[fid],
+                "all_images" if all_images else "latest_round": [_compact_image(im) for im in visible],
+            }
         items.append(entry)
 
     counts = Counter(item["status"] for item in items)
-    return {
+    report = {
         "id": contract_id,
         "title": detail["request"].get("title") or "",
         "frame_count": len(detail["frames"]),
@@ -171,6 +202,16 @@ def results_report(
         "runs": _runs(results, attempts, artist=artist),
         "frames": items,
     }
+    if linked:
+        rows = [item["linked"] for item in items]
+        report["linked"] = {
+            **{key: linked[key] for key in ("source", "captured_at", "missing", "error", "source_available") if key in linked},
+            "frames": sum(bool(row["records"]) for row in rows),
+            "images": sum(row["images"] for row in rows),
+            "records": sum(row["records"] for row in rows),
+            "attempts": sum(len(row["attempts"]) for row in rows),
+        }
+    return report
 
 
 def _member_phases(detail: dict[str, Any]) -> dict[str, str]:
@@ -193,7 +234,7 @@ def _rounds(images: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """按「结果目录 + 画风」分轮，最新的一轮在前（和 Web 故事板一致）。"""
     rounds: dict[str, dict[str, Any]] = {}
     for image in images:
-        key = f"{image['run']}|{image.get('artist') or ''}"
+        key = f"{image.get('source_contract_id', '')}|{image['run']}|{image.get('artist') or ''}"
         rounds.setdefault(key, {"run": image["run"], "artist": image.get("artist"), "images": []})["images"].append(image)
     return sorted(rounds.values(), key=lambda item: max(image["created_at"] for image in item["images"]), reverse=True)
 
@@ -254,6 +295,10 @@ def _runs(results: dict[str, Any], attempts: list[dict[str, Any]], *, artist: st
 
 def _compact_image(image: dict[str, Any]) -> dict[str, Any]:
     item = {"path": image["path"], "run": image["run"], "artist": image.get("artist"), "seed": image.get("seed")}
+    if image.get("source_contract_id"):
+        item.update({key: image.get(key) for key in (
+            "record_id", "source_contract_id", "source_picked", "prompt_hash", "created_at", "reused",
+        ) if key in image})
     if not image["current"]:
         item["stale"] = True
     if image["picked"]:
@@ -275,7 +320,7 @@ def _is_current_image(image: dict[str, Any]) -> bool:
 
 
 def _build_reviewed_entry(entry: dict[str, Any], candidates: list[dict[str, Any]], *, per_frame: int) -> dict[str, Any]:
-    item = {key: entry[key] for key in entry}
+    item = {key: entry[key] for key in entry if key != "linked"}
     item["images"] = len(candidates)
     item["current"] = sum(1 for image in candidates if _is_current_image(image))
     item["picked"] = sum(1 for image in candidates if image.get("picked"))
@@ -294,6 +339,7 @@ def _build_review_payload(
     sheets: bool,
     out_dir: Path | None,
     per_frame: int,
+    blind_sheets: bool = False,
 ) -> dict[str, Any]:
     frame_details = {frame["id"]: frame for frame in detail["frames"]}
     audit = _audit(reviewed, frame_details, adult=_is_adult(detail))
@@ -321,9 +367,17 @@ def _build_review_payload(
     if sheets:
         target = out_dir or _default_review_dir(service, contract_id)
         review["out_dir"] = str(target)
-        review["sheets"] = write_contact_sheets(target, review_title(detail), reviewed, per_frame=per_frame)
+        review["sheets"] = write_contact_sheets(
+            target, review_title(detail), reviewed, per_frame=per_frame, blind=blind_sheets,
+        )
         target.mkdir(parents=True, exist_ok=True)
-        (target / "review.json").write_text(json.dumps(review, ensure_ascii=False, indent=2), encoding="utf-8")
+        review_json_path = target / "review.json"
+        if blind_sheets:
+            # 盲看模式下不向联系表目录写入包含标题/提示词告警的 review.json，避免提前剧透。
+            if review_json_path.is_file():
+                review_json_path.unlink()
+        else:
+            review_json_path.write_text(json.dumps(review, ensure_ascii=False, indent=2), encoding="utf-8")
     return review
 
 
@@ -332,6 +386,7 @@ def review_contract(
     contract_id: str,
     *,
     frames: str | None = None,
+    section: str | None = None,
     artist: str | None = None,
     current_only: bool = False,
     sheets: bool = False,
@@ -340,8 +395,10 @@ def review_contract(
 ) -> dict[str, Any]:
     detail = service.detail(contract_id)
     report = results_report(
-        service, contract_id, frames=frames, artist=artist, current_only=current_only, all_images=True, detail=detail,
+        service, contract_id, frames=frames, section=section, artist=artist, current_only=current_only, all_images=True, detail=detail,
     )
+    if sheets and section and out_dir is None:
+        out_dir = _default_review_dir(service, contract_id) / section / "sheets" / secrets.token_hex(6)
     reviewed = [
         _build_reviewed_entry(entry, _dedupe_images(_ordered_candidates(entry.pop("all_images"))), per_frame=per_frame)
         for entry in report["frames"]
@@ -531,8 +588,18 @@ MUTED = (160, 160, 170)
 PICKED = (235, 185, 40)
 
 
-def write_contact_sheets(out_dir: Path, title: str, reviewed: list[dict[str, Any]], *, per_frame: int = 8) -> list[str]:
-    """overview_NN.jpg：每帧一张代表图按顺序排；frames_NN.jpg：每帧一行全部候选（已采用、当前提示词的在前）。"""
+def write_contact_sheets(
+    out_dir: Path,
+    title: str,
+    reviewed: list[dict[str, Any]],
+    *,
+    per_frame: int = 8,
+    blind: bool = False,
+) -> list[str]:
+    """overview_NN.jpg：每帧一张代表图按顺序排；frames_NN.jpg：每帧一行全部候选（已采用、当前提示词的在前）。
+
+    blind=True 时剥离契约标题、帧标题和阶段名，防止联系表文字提前泄露剧情/机位预期。
+    """
     from PIL import Image, ImageDraw
 
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -566,14 +633,15 @@ def write_contact_sheets(out_dir: Path, title: str, reviewed: list[dict[str, Any
         rows = (len(chunk) + OVERVIEW_COLUMNS - 1) // OVERVIEW_COLUMNS
         sheet = Image.new("RGB", (OVERVIEW_COLUMNS * (tile_w + 8) + 8, header + rows * (tile_h + caption + 8) + 8), BACKGROUND)
         draw = ImageDraw.Draw(sheet)
-        draw.text((10, 10), label(f"{title} · 总览 {sheet_index}") or f"overview {sheet_index}", fill=TEXT, font=font)
+        overview_heading = f"盲看总览 {sheet_index}" if blind else f"{title} · 总览 {sheet_index}"
+        draw.text((10, 10), label(overview_heading) or f"overview {sheet_index}", fill=TEXT, font=font)
         for offset, entry in enumerate(chunk):
             x = 8 + (offset % OVERVIEW_COLUMNS) * (tile_w + 8)
             y = header + (offset // OVERVIEW_COLUMNS) * (tile_h + caption + 8)
             _tile(draw, sheet, x, y, (tile_w, tile_h), entry, entry["_images"][0] if entry["_images"] else None, thumb, small, label)
-            text = f"{entry['id']} {entry['title']}"
+            text = entry["id"] if blind else f"{entry['id']} {entry['title']}"
             draw.text((x, y + tile_h + 2), label(text)[:22], fill=TEXT, font=small)
-            meta = f"{entry['images']} 张" + (f" · {entry['phase']}" if entry.get("phase") else "")
+            meta = f"{entry['images']} 张" + ("" if blind or not entry.get("phase") else f" · {entry['phase']}")
             draw.text((x, y + tile_h + 19), label(meta) or str(entry["images"]), fill=MUTED, font=small)
         path = out_dir / f"overview_{sheet_index:02d}.jpg"
         sheet.save(path, quality=85)
@@ -587,16 +655,17 @@ def write_contact_sheets(out_dir: Path, title: str, reviewed: list[dict[str, Any
         width = DETAIL_LABEL_WIDTH + columns * (tile_w + 6) + 8
         sheet = Image.new("RGB", (width, header + len(chunk) * (tile_h + 10) + 8), BACKGROUND)
         draw = ImageDraw.Draw(sheet)
-        draw.text((10, 10), label(f"{title} · 候选 {sheet_index}") or f"frames {sheet_index}", fill=TEXT, font=font)
+        detail_heading = f"盲看候选 {sheet_index}" if blind else f"{title} · 候选 {sheet_index}"
+        draw.text((10, 10), label(detail_heading) or f"frames {sheet_index}", fill=TEXT, font=font)
         for row, entry in enumerate(chunk):
             y = header + row * (tile_h + 10)
             color = STATUS_COLORS.get(entry["status"], MUTED)
             draw.rectangle((8, y, 12, y + tile_h), fill=color)
             lines = [
-                f"{entry['id']} {entry['title']}",
+                entry["id"] if blind else f"{entry['id']} {entry['title']}",
                 STATUS_LABELS.get(entry["status"], entry["status"]),
                 f"{entry['images']} 张 · 当前 {entry['current']} · 采用 {entry['picked']}",
-                entry.get("phase") or "",
+                "" if blind else (entry.get("phase") or ""),
                 ((entry.get("failure") or {}).get("error") or "")[:60],
             ]
             for number, line in enumerate(line for line in lines if line):
@@ -670,32 +739,54 @@ def _safe_scope(frames: str | None) -> str:
     return cleaned or "selected"
 
 
+def _pack_root(service: "ContractService", contract_id: str, out: Path | None, section: str | None) -> Path:
+    if service.output_dir is not None:
+        review_dir = _default_review_dir(service, contract_id)
+    elif out is not None:
+        review_dir = out.parent if out.suffix.lower() == ".md" else out
+    else:
+        raise ValueError("没有配置出图目录，请用 --out 指定材料包输出路径")
+    if section:
+        review_dir /= section
+    return review_dir
+
+
 def _resolve_pack_paths(
     service: "ContractService",
     contract_id: str,
     *,
     kind: Literal["prompt", "image"],
     frames: str | None,
+    section: str | None,
     out: Path | None,
-) -> tuple[Path | None, Path, Path]:
-    review_dir: Path | None = None
-    if service.output_dir is not None:
-        review_dir = _default_review_dir(service, contract_id)
-    elif out is None:
-        raise ValueError("没有配置出图目录，请用 --out 指定材料包输出路径")
-
-    filename = f"{kind}_{_safe_scope(frames)}.md"
-    if out is not None:
-        pack_path = out if out.suffix.lower() == ".md" else out / filename
+) -> tuple[Path, Path, list[str], Path]:
+    review_dir = _pack_root(service, contract_id, out, section)
+    report_dir = review_dir / "reports"
+    existing, number = _scan_reports(report_dir, kind)
+    # 原子创建轮次目录即占号，报告尚未写出时并发派单也不会重名。
+    while True:
+        batch = review_dir / "packs" / f"{kind}_r{number}"
+        try:
+            batch.mkdir(parents=True)
+            break
+        except FileExistsError:
+            number += 1
+    suggested = report_dir / f"{batch.name}.md"
+    filename = f"{kind}_{_safe_scope(frames or section)}.md"
+    if out is None:
+        pack_path = batch / filename
+    elif out.suffix.lower() == ".md":
+        pack_path = out
+        pack_path.parent.mkdir(parents=True, exist_ok=True)
+        pack_path.touch(exist_ok=False)
     else:
-        assert review_dir is not None
-        pack_path = review_dir / "packs" / filename
+        pack_path = out / (section or "") / batch.name / filename
+        if pack_path.parent != batch:
+            pack_path.parent.mkdir(parents=True)
+    return review_dir, pack_path, existing, suggested
 
-    report_dir = (review_dir / "reports") if review_dir is not None else (pack_path.parent / "reports")
-    return review_dir, pack_path, report_dir
 
-
-def _scan_reports(report_dir: Path, kind: Literal["prompt", "image"]) -> tuple[list[str], Path]:
+def _scan_reports(report_dir: Path, kind: Literal["prompt", "image"]) -> tuple[list[str], int]:
     existing: list[tuple[int, str]] = []
     if report_dir.is_dir():
         for path in sorted(report_dir.glob(f"{kind}_r*.md")):
@@ -704,7 +795,7 @@ def _scan_reports(report_dir: Path, kind: Literal["prompt", "image"]) -> tuple[l
             existing.append((round_num, str(path)))
     existing.sort(key=lambda item: (item[0], item[1]))
     next_round = (max(item[0] for item in existing) + 1) if existing else 1
-    return [item[1] for item in existing], report_dir / f"{kind}_r{next_round}.md"
+    return [item[1] for item in existing], next_round
 
 
 def _existing_sheets(directory: Path | None) -> list[str]:
@@ -851,6 +942,10 @@ def _resolve_explicit_images_by_frame(
             if key not in by_path or (img.get("picked") and not by_path[key][1].get("picked")):
                 by_path[key] = (fid, img)
 
+    for fid, imgs in all_results.get("linked", {}).get("frames", {}).items():
+        for img in imgs:
+            by_path.setdefault(_norm_image_key(img["path"]), (fid, img))
+
     resolved_by_frame: dict[str, list[dict[str, Any]]] = defaultdict(list)
     seen_per_frame: dict[str, set[str]] = defaultdict(set)
 
@@ -903,13 +998,262 @@ def _resolve_explicit_images_by_frame(
     return dict(resolved_by_frame)
 
 
+_BLIND_VERDICTS = ("视觉硬伤-阻断", "视觉缺陷-重要", "轻微异常", "结构成立")
+_GATE_DIRNAME = ".gates"
+
+
+def _gate_path_for_pack(pack_path: Path) -> Path:
+    return pack_path.parent / _GATE_DIRNAME / f"{pack_path.stem}.gate.json"
+
+
+def _context_pack_path_for_pack(pack_path: Path) -> Path:
+    return pack_path.parent / f"{pack_path.stem}_context.md"
+
+
+def _blind_draft_path_for_pack(pack_path: Path) -> Path:
+    return pack_path.parent / f"{pack_path.stem}_blind_draft.md"
+
+
+def _blind_locked_path_for_pack(pack_path: Path, suggested_report_path: Path, gate_token: str) -> Path:
+    match = _REPORT_ROUND_RE.match(suggested_report_path.name)
+    suffix = f"_r{match.group('round')}_blind_locked.md" if match else "_blind_locked.md"
+    candidate = pack_path.parent / f"{pack_path.stem}{suffix}"
+    if candidate.exists():
+        candidate = pack_path.parent / f"{pack_path.stem}{suffix.removesuffix('.md')}_{gate_token[:8]}.md"
+    return candidate
+
+
+def _format_unlock_command(service: "ContractService", pack_path: Path, blind_draft_path: Path) -> str:
+    cmd = f'{service.cli} contract unlock-review "{pack_path}" --blind-file "{blind_draft_path}"'
+    if service.config_arg:
+        cfg = service.config_arg.strip()
+        if cfg.startswith("--config "):
+            cfg_path = cfg[len("--config "):].strip().strip('"')
+            cmd += f' --config "{cfg_path}"'
+        else:
+            cmd += service.config_arg
+    if service.root_arg:
+        rt = service.root_arg.strip()
+        if rt.startswith("--root "):
+            rt_path = rt[len("--root "):].strip().strip('"')
+            cmd += f' --root "{rt_path}"'
+        else:
+            cmd += service.root_arg
+    return cmd
+
+
+def _build_required_candidates(
+    included_frames: list[dict[str, Any]],
+    target_set: set[str],
+    image_review: dict[str, Any] | None,
+    candidates_meta: dict[str, list[dict[str, Any]]],
+) -> list[dict[str, Any]]:
+    if image_review is None:
+        return []
+    image_frames = {entry["id"]: entry for entry in image_review.get("frames") or []}
+    required: list[dict[str, Any]] = []
+    for frame in included_frames:
+        fid = frame["id"]
+        if fid not in target_set:
+            continue
+        img_entry = image_frames.get(fid) or {}
+        meta_by_path = {_norm_image_key(m["path"]): m for m in candidates_meta.get(fid, [])}
+        for idx, cand in enumerate(img_entry.get("candidates") or [], start=1):
+            meta = meta_by_path.get(_norm_image_key(cand)) or {}
+            required.append({
+                "candidate_id": f"{fid}#{idx}",
+                "frame_id": fid,
+                "index": idx,
+                "path": cand,
+                "filename": Path(cand).name,
+                "seed": meta.get("seed"),
+            })
+    return required
+
+
+def _validate_blind_report(text: str, required_candidates: list[dict[str, Any]]) -> dict[str, Any]:
+    cleaned = text.strip()
+    if not required_candidates:
+        if not cleaned:
+            raise ValueError("盲看记录不能为空（本批无待审候选图时，也请注明“目标帧无待审候选图”再解锁）")
+        return {
+            "total_candidates": 0,
+            "verdicts": {v: 0 for v in _BLIND_VERDICTS},
+            "blocking_count": 0,
+            "major_count": 0,
+        }
+
+    errors: list[str] = []
+    min_chars = max(60, 40 * len(required_candidates))
+    compact_len = len(re.sub(r"\s+", "", cleaned))
+    if compact_len < min_chars:
+        errors.append(
+            f"盲看记录内容过短（当前 {compact_len} 非空白字符，本批 {len(required_candidates)} 张候选至少需 {min_chars} 字符的逐张画面事实与结构核查）"
+        )
+
+    lowered = cleaned.lower()
+    frame_counts = Counter(item["frame_id"] for item in required_candidates)
+    seed_counts = Counter(str(item["seed"]) for item in required_candidates if item.get("seed") is not None)
+    missing: list[str] = []
+    for item in required_candidates:
+        cid = str(item["candidate_id"])
+        fid = str(item["frame_id"])
+        fname = str(item["filename"])
+        seed = item.get("seed")
+        seed_str = str(seed) if seed is not None else ""
+        matched = (
+            cid.lower() in lowered
+            or fname.lower() in lowered
+            or (
+                len(seed_str) >= 4
+                and seed_counts[seed_str] == 1
+                and bool(re.search(rf"(?<![0-9]){re.escape(seed_str)}(?![0-9])", cleaned))
+            )
+            or (
+                frame_counts[fid] == 1
+                and bool(re.search(rf"(?<![0-9A-Za-z_]){re.escape(fid)}(?![0-9A-Za-z_])", cleaned, re.IGNORECASE))
+            )
+        )
+        if not matched:
+            missing.append(f"{cid}（{fname}）")
+    if missing:
+        errors.append("缺少以下目标候选图的盲看条目：" + "、".join(missing))
+
+    verdict_counts = {v: cleaned.count(v) for v in _BLIND_VERDICTS}
+    total_verdicts = sum(verdict_counts.values())
+    if total_verdicts < len(required_candidates):
+        errors.append(
+            f"盲看初判标签数量不足（需至少 {len(required_candidates)} 处，实际 {total_verdicts} 处；每张候选须标注以下之一：{' / '.join(_BLIND_VERDICTS)}）"
+        )
+
+    if errors:
+        raise ValueError("盲看记录未通过门控校验，拒绝解锁阶段二契约上下文：\n- " + "\n- ".join(errors))
+
+    return {
+        "total_candidates": len(required_candidates),
+        "verdicts": verdict_counts,
+        "blocking_count": verdict_counts["视觉硬伤-阻断"],
+        "major_count": verdict_counts["视觉缺陷-重要"],
+    }
+
+
+def _render_blind_pack_markdown(
+    *,
+    pack_path: Path,
+    blind_draft_path: Path,
+    unlock_command: str,
+    included_frames: list[dict[str, Any]],
+    target_set: set[str],
+    target_ids: list[str],
+    context_ids: list[str],
+    ref_ids: list[str] | None = None,
+    image_review: dict[str, Any],
+    candidates_meta: dict[str, list[dict[str, Any]]],
+    sheet_paths: list[str],
+    required_candidates: list[dict[str, Any]],
+) -> str:
+    """渲染纯盲看阶段（阶段一）材料包：不含任何标题、要求、计划、提示词、备注或历史报告。"""
+    ref_set = set(ref_ids or ())
+    image_frames = {entry["id"]: entry for entry in image_review.get("frames") or []}
+    lines: list[str] = [
+        "# 图片复核材料包（阶段一：纯视觉盲看模式）",
+        "",
+        "- 审图模式：两步门控盲看（阶段一零提示词隔离）",
+        f"- 目标帧（{len(target_ids)}）：{', '.join(target_ids) if target_ids else '（无）'}",
+        f"- 衔接参考帧（{len(context_ids)}）：{', '.join(context_ids) if context_ids else '（无）'}",
+    ]
+    if ref_ids:
+        lines.append(f"- 指定对照帧（{len(ref_ids)}）：{', '.join(ref_ids)}")
+    lines.extend([
+        f"- 待盲看目标候选总数：{len(required_candidates)}",
+        f"- 建议盲看记录写入路径：`{blind_draft_path}`",
+        "",
+        "## 阶段一执行指令（盲看）",
+        "",
+        image_blind_guide(),
+        "",
+        "## 盲看图片清单",
+    ])
+    if sheet_paths:
+        lines.append("- 无剧透联系表（已剥离标题与阶段名）：")
+        for sp in sheet_paths:
+            lines.append(f"  - `{sp}`")
+    else:
+        lines.append("- 联系表：未生成（请直接逐张打开下方原图）")
+    lines.append("")
+
+    for frame in included_frames:
+        fid = frame["id"]
+        is_target = fid in target_set
+        if is_target:
+            role_tag = "[本次盲看目标]"
+        elif fid in ref_set:
+            role_tag = "[指定对照图]"
+        else:
+            role_tag = "[衔接参考图]"
+        img_entry = image_frames.get(fid) or {}
+        lines.append(f"### {fid} {role_tag}")
+        lines.append(f"- 出图状态：{img_entry.get('status') or 'missing'}")
+        meta_by_path = {_norm_image_key(m["path"]): m for m in candidates_meta.get(fid, [])}
+        candidates = img_entry.get("candidates") or []
+        if candidates:
+            lines.append("- 原图：")
+            for idx, cand in enumerate(candidates, start=1):
+                meta = meta_by_path.get(_norm_image_key(cand)) or {}
+                cid_prefix = f"`{fid}#{idx}` " if is_target else ""
+                neutral_tags: list[str] = []
+                if meta.get("source_tag"):
+                    neutral_tags.append(str(meta["source_tag"]))
+                if meta.get("seed") is not None:
+                    neutral_tags.append(f"seed={meta['seed']}")
+                tag_str = (" [" + " | ".join(neutral_tags) + "]") if neutral_tags else ""
+                lines.append(f"  - {cid_prefix}`{cand}`{tag_str}")
+        else:
+            lines.append("- 原图：（无）")
+        lines.append("")
+
+    lines.extend(
+        [
+            "---",
+            "## 完成盲看后解锁阶段二（门控接口）",
+            "",
+            f"请将全部目标候选（共 {len(required_candidates)} 张）的盲看记录写入 `{blind_draft_path}`（或通过 stdin 传入），然后执行以下命令锁定盲看快照并获取阶段二契约上下文：",
+            "",
+            "```powershell",
+            unlock_command,
+            "```",
+            "",
+            "该命令校验通过后会永久锁定盲看快照，并返回 `context_pack_path`；请读取 `context_pack_path` 完成阶段二契约对照复核。",
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def load_guidance_file(guidance_file: Path | None) -> str | None:
+    """读取 --guidance-file（支持 UTF-8 文件路径或 - 从 stdin 读取），空内容返回 None。"""
+    if guidance_file is None:
+        return None
+    if str(guidance_file) == "-":
+        raw = sys.stdin.read()
+    else:
+        path = Path(guidance_file).expanduser()
+        if not path.is_file():
+            raise FileNotFoundError(f"核查引导文件不存在：{guidance_file}")
+        raw = path.read_text(encoding="utf-8")
+    cleaned = raw.strip()
+    return cleaned or None
+
+
 def pack_review_materials(
     service: "ContractService",
     contract_id: str,
     *,
     kind: Literal["prompt", "image"] = "prompt",
     frames: str | None = None,
+    section: str | None = None,
     context_frames: int = 1,
+    ref_frames: str | None = None,
     artist: str | None = None,
     current_only: bool = False,
     include_stale: bool = False,
@@ -919,12 +1263,23 @@ def pack_review_materials(
     sheets: bool = False,
     per_frame: int = 8,
     prev_report: Path | None = None,
+    guidance: str | None = None,
     out: Path | None = None,
+    blind: bool | None = None,
+    review_round: str | None = None,
+    force_new: bool = False,
 ) -> dict[str, Any]:
-    """一键打包提示词复核 / 图片复核所需的 Markdown 派单材料。"""
+    """一键打包提示词复核 / 图片复核所需的 Markdown 派单材料。
+
+    kind="image" 默认启用两步门控盲看模式（blind=True）：
+    - pack_path 仅含纯视觉盲看材料（零提示词/备注/计划/标题剧透）；
+    - 子 Agent 提交盲看记录调用 unlock_review_materials 后，才锁定快照并生成阶段二契约上下文包。
+    """
     detail = service.detail(contract_id)
     if "parse_error" in detail:
         raise ValueError(detail["parse_error"])
+
+    use_blind = (kind == "image") if blind is None else (kind == "image" and bool(blind))
 
     all_results: dict[str, Any] | None = None
     explicit_by_frame: dict[str, list[dict[str, Any]]] | None = None
@@ -939,23 +1294,27 @@ def pack_review_materials(
             effective_frames = ",".join(ordered_targets)
 
     included_frames, target_ids, context_ids = select_frames_with_context(
-        detail["frames"], effective_frames, context=max(0, context_frames)
+        detail["frames"], effective_frames, context=max(0, context_frames), section=section,
     )
     target_set = set(target_ids)
+    ref_ids: list[str] = []
+    ref_set: set[str] = set()
+    if ref_frames:
+        ref_selected = select_frames(detail["frames"], ref_frames)
+        ref_set = {frame["id"] for frame in ref_selected} - target_set
+        if ref_set:
+            base_included_set = {frame["id"] for frame in included_frames}
+            combined_set = base_included_set | ref_set
+            included_frames = [frame for frame in detail["frames"] if frame["id"] in combined_set]
+            ref_ids = [frame["id"] for frame in detail["frames"] if frame["id"] in ref_set]
+            context_ids = [fid for fid in context_ids if fid not in ref_set]
     included_ids = [frame["id"] for frame in included_frames]
     included_set = set(included_ids)
 
-    review_dir, pack_path, report_dir = _resolve_pack_paths(
-        service, contract_id, kind=kind, frames=effective_frames, out=out
-    )
-    existing_reports, suggested_report_path = _scan_reports(report_dir, kind)
-
-    image_review: dict[str, Any] | None = None
     candidates_meta: dict[str, list[dict[str, Any]]] = {}
-    sheet_paths: list[str] = []
+    effective_per_frame = max(1, per_frame)
     if kind == "image":
         included_spec = ",".join(included_ids) if included_ids else None
-        sheets_dir = pack_path.parent / f"{pack_path.stem}_sheets"
         effective_current_only = current_only or (not include_stale and explicit_by_frame is None)
         if explicit_by_frame is not None:
             report = results_report(
@@ -975,6 +1334,11 @@ def pack_review_materials(
                     chosen = list(explicit_by_frame.get(fid, []))
                 elif fid in explicit_by_frame:
                     chosen = list(explicit_by_frame[fid])
+                elif fid in ref_set:
+                    ordered = _dedupe_images(_ordered_candidates(all_frame_images))
+                    picked = [img for img in ordered if img.get("picked")]
+                    rep = picked[0] if picked else (ordered[0] if ordered else None)
+                    chosen = [{**rep, "source_tag": "指定对照图"}] if rep else []
                 else:
                     ordered = _dedupe_images(_ordered_candidates(all_frame_images))
                     picked = [img for img in ordered if img.get("picked")]
@@ -982,17 +1346,6 @@ def pack_review_materials(
                 candidates_meta[fid] = chosen
                 reviewed.append(_build_reviewed_entry(entry, chosen, per_frame=max(1, len(chosen))))
             effective_per_frame = max(1, per_frame, *(len(e["_images"]) for e in reviewed))
-            image_review = _build_review_payload(
-                service,
-                contract_id,
-                detail,
-                report,
-                reviewed,
-                sheets=sheets,
-                out_dir=sheets_dir if sheets else None,
-                per_frame=effective_per_frame,
-            )
-            image_review["filters"]["explicit_images"] = True
         else:
             report = results_report(
                 service,
@@ -1015,11 +1368,34 @@ def pack_review_materials(
                         if latest_run:
                             ordered = [img for img in ordered if img.get("run") == latest_run]
                     chosen = ordered[: max(1, per_frame)]
+                elif fid in ref_set:
+                    picked = [img for img in ordered if img.get("picked")]
+                    rep = picked[0] if picked else (ordered[0] if ordered else None)
+                    chosen = [{**rep, "source_tag": "指定对照图"}] if rep else []
                 else:
                     picked = [img for img in ordered if img.get("picked")]
                     chosen = [{**picked[0], "source_tag": "衔接代表图"}] if picked else []
                 candidates_meta[fid] = chosen
                 reviewed.append(_build_reviewed_entry(entry, chosen, per_frame=max(1, per_frame)))
+
+    def build() -> dict[str, Any]:
+        if use_blind and explicit_by_frame and not force_new and out is None:
+            prevent_stale_replay(
+                _pack_root(service, contract_id, out, section), candidates=candidates_meta,
+                targets=target_ids, context=context_ids, refs=ref_ids, guidance=guidance,
+                prev_report=prev_report, review_round=review_round, artist=artist, sheets=sheets,
+                per_frame=per_frame,
+            )
+        review_dir, pack_path, existing_reports, suggested_report_path = _resolve_pack_paths(
+            service, contract_id, kind=kind, frames=effective_frames, section=section, out=out
+        )
+        report_dir = suggested_report_path.parent
+        report_dir.mkdir(parents=True, exist_ok=True)
+
+        image_review: dict[str, Any] | None = None
+        sheet_paths: list[str] = []
+        if kind == "image":
+            sheets_dir = pack_path.parent / f"{pack_path.stem}_sheets"
             image_review = _build_review_payload(
                 service,
                 contract_id,
@@ -1028,52 +1404,359 @@ def pack_review_materials(
                 reviewed,
                 sheets=sheets,
                 out_dir=sheets_dir if sheets else None,
-                per_frame=max(1, per_frame),
+                per_frame=effective_per_frame,
+                blind_sheets=use_blind,
             )
-            if run is not None:
+            if explicit_by_frame is not None:
+                image_review["filters"]["explicit_images"] = True
+            elif run is not None:
                 image_review["filters"]["run"] = run
             elif not all_rounds and not include_stale:
                 image_review["filters"]["latest_run_only"] = True
-        sheet_paths = list(image_review.get("sheets") or []) or _existing_sheets(sheets_dir) or _existing_sheets(review_dir)
+            if use_blind:
+                sheet_paths = list(image_review.get("sheets") or [])
+            else:
+                sheet_paths = list(image_review.get("sheets") or []) or _existing_sheets(sheets_dir) or _existing_sheets(review_dir)
 
-    markdown = _render_pack_markdown(
+        pack_path.parent.mkdir(parents=True, exist_ok=True)
+        result: dict[str, Any] = {
+            "id": contract_id,
+            "kind": kind,
+            "pack_path": str(pack_path),
+            "report_dir": str(report_dir),
+            "suggested_report_path": str(suggested_report_path),
+            "existing_reports": existing_reports,
+            "target_frames": target_ids,
+            "context_frames": context_ids,
+            "included_frames": included_ids,
+            "frame_count": len(included_frames),
+        }
+        if ref_ids:
+            result["ref_frames"] = ref_ids
+
+        if use_blind and image_review is not None:
+            blind_draft_path = _blind_draft_path_for_pack(pack_path)
+            unlock_command = _format_unlock_command(service, pack_path, blind_draft_path)
+            required_candidates = _build_required_candidates(included_frames, target_set, image_review, candidates_meta)
+            markdown = _render_blind_pack_markdown(
+                pack_path=pack_path,
+                blind_draft_path=blind_draft_path,
+                unlock_command=unlock_command,
+                included_frames=included_frames,
+                target_set=target_set,
+                target_ids=target_ids,
+                context_ids=context_ids,
+                ref_ids=ref_ids,
+                image_review=image_review,
+                candidates_meta=candidates_meta,
+                sheet_paths=sheet_paths,
+                required_candidates=required_candidates,
+            )
+            pack_path.write_text(markdown, encoding="utf-8")
+
+            gate_token = secrets.token_hex(8)
+            gate_path = _gate_path_for_pack(pack_path)
+            gate_path.parent.mkdir(parents=True, exist_ok=True)
+            gate_manifest = {
+                "gate_version": 2,
+                "review_round": review_round,
+                "snapshot": {
+                    "detail": {
+                        **{key: detail[key] for key in ("id", "request", "preamble", "issue_counts")},
+                        "frames": included_frames,
+                        "issues": [i for i in detail["issues"] if not i.get("frame_id") or i["frame_id"] in included_set],
+                        "sources": {
+                            "characters": {k: {"name": v.get("name")} for k, v in detail["sources"]["characters"].items()},
+                            "action_group": {"member_count": (detail["sources"].get("action_group") or {}).get("member_count", 0)},
+                        },
+                    },
+                    "image_review": image_review,
+                },
+                "gate_token": gate_token,
+                "created_at": datetime.now().isoformat(timespec="seconds"),
+                "contract_id": contract_id,
+                "pack_path": str(pack_path.resolve()),
+                "report_dir": str(report_dir.resolve()),
+                "suggested_report_path": str(suggested_report_path.resolve()),
+                "existing_reports": existing_reports,
+                "prev_report": str(prev_report.resolve()) if prev_report is not None else None,
+                "guidance": guidance.strip() if guidance and guidance.strip() else None,
+                "target_frames": target_ids,
+                "context_frames": context_ids,
+                "ref_frames": ref_ids,
+                "included_frames": included_ids,
+                "per_frame": max(1, per_frame),
+                "filters": image_review.get("filters") or {},
+                "sheet_paths": sheet_paths,
+                "candidates_meta": candidates_meta,
+                "required_candidates": required_candidates,
+                "blind_draft_path": str(blind_draft_path.resolve()),
+                "blind_locked_path": None,
+                "blind_sha256": None,
+                "locked_blind_summary": None,
+                "context_pack_path": None,
+                "unlocked_at": None,
+            }
+            gate_path.write_text(json.dumps(gate_manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            result["mode"] = "two_step_blind"
+            result["blind_draft_path"] = str(blind_draft_path)
+            result["unlock_command"] = unlock_command
+            result["required_candidate_count"] = len(required_candidates)
+        else:
+            markdown = _render_pack_markdown(
+                detail=detail,
+                kind=kind,
+                included_frames=included_frames,
+                target_set=target_set,
+                target_ids=target_ids,
+                context_ids=context_ids,
+                ref_ids=ref_ids,
+                included_set=included_set,
+                suggested_report_path=suggested_report_path,
+                existing_reports=existing_reports,
+                prev_report=prev_report,
+                guidance=guidance.strip() if guidance and guidance.strip() else None,
+                image_review=image_review,
+                candidates_meta=candidates_meta,
+                sheet_paths=sheet_paths,
+            )
+            result["review_id"] = seal(
+                pack_path, markdown, contract_id=contract_id, report=suggested_report_path,
+                frames=target_ids, kind=kind,
+                candidates=_build_required_candidates(included_frames, target_set, image_review, candidates_meta),
+            )
+            if kind == "image":
+                result["mode"] = "single_pack"
+
+        if prev_report is not None:
+            result["prev_report"] = str(prev_report)
+        if guidance and guidance.strip():
+            result["has_guidance"] = True
+        if kind == "image":
+            result["explicit_images"] = explicit_by_frame is not None
+            if explicit_by_frame is not None:
+                result["specified_image_count"] = sum(len(v) for v in explicit_by_frame.values())
+            if sheet_paths:
+                result["sheets"] = sheet_paths
+        return result
+
+    # An explicit filename retains its exclusive-create contract. Managed rounds
+    # claim a number and generate contact sheets only on a cache miss.
+    if out is not None and out.suffix.lower() == ".md":
+        return {**build(), "reused": False, "report_exists": False, "review_status": "pending_review"}
+    key = review_key(
+        submission_schema=1, contract=contract_id, section=section, kind=kind, review_round=review_round,
+        target=target_ids, context=context_ids, refs=ref_ids, frames=included_frames,
+        request=detail["request"], preamble=detail.get("preamble"),
+        issues=[i for i in detail["issues"] if not i.get("frame_id") or i["frame_id"] in included_set],
+        candidates=candidates_meta, prev_report=prev_report, guidance=(guidance or "").strip(),
+        guide=prompt_reviewer_guide() if kind == "prompt" else image_reviewer_guide(),
+        blind_guide=image_blind_guide() if use_blind else None,
+        options=[artist, current_only, include_stale, run, all_rounds, explicit_by_frame is not None,
+                 sheets, effective_per_frame, str(out.resolve()) if out is not None else None],
+    )
+    return publish_once(_pack_root(service, contract_id, out, section), key, build,
+                        gate_for=_gate_path_for_pack if use_blind else None, force_new=force_new)
+
+
+def unlock_review_materials(
+    service: "ContractService",
+    pack_path: Path,
+    *,
+    blind_text: str | None = None,
+    blind_file: Path | None = None,
+) -> dict[str, Any]:
+    """校验并锁定阶段一盲看记录，解锁并生成阶段二契约上下文材料包。"""
+    resolved_pack = Path(pack_path).expanduser().resolve()
+    if not resolved_pack.is_file():
+        raise FileNotFoundError(f"找不到盲看材料包：{pack_path}")
+
+    gate_path = _gate_path_for_pack(resolved_pack)
+    with file_lock(gate_path.with_suffix(".lock"), timeout=15):
+        return _unlock_pack(service, resolved_pack, gate_path, blind_text, blind_file)
+
+
+def _unlock_pack(
+    service: "ContractService", resolved_pack: Path, gate_path: Path,
+    blind_text: str | None, blind_file: Path | None,
+) -> dict[str, Any]:
+    if not gate_path.is_file():
+        raise ValueError(f"该材料包未启用两步门控盲看（缺少门控清单 {gate_path.name}）：{resolved_pack}")
+
+    try:
+        gate = json.loads(gate_path.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        raise ValueError(f"门控清单解析失败：{exc}") from exc
+
+    # 幂等锁定：同一门控批次一旦解锁，严禁二次提交覆盖盲看快照。
+    if gate.get("unlocked_at") and gate.get("blind_locked_path") and gate.get("context_pack_path"):
+        locked_existing = Path(gate["blind_locked_path"])
+        context_existing = Path(gate["context_pack_path"])
+        if locked_existing.is_file() and context_existing.is_file():
+            return {
+                "status": "unlocked",
+                "already_unlocked": True,
+                "review_id": gate.get("review_id"),
+                "warning": "本批次盲看快照已锁定，不可覆盖；已返回原始锁定快照与阶段二上下文包。",
+                "id": gate["contract_id"],
+                "pack_path": str(resolved_pack),
+                "blind_locked_path": str(locked_existing),
+                "blind_sha256": gate.get("blind_sha256"),
+                "locked_blind_summary": gate.get("locked_blind_summary"),
+                "context_pack_path": str(context_existing),
+                "suggested_report_path": gate.get("suggested_report_path"),
+                **({"prev_report": gate["prev_report"]} if gate.get("prev_report") else {}),
+            }
+
+    if blind_file is not None:
+        if str(blind_file) == "-":
+            raw_blind = sys.stdin.read()
+        else:
+            bpath = Path(blind_file).expanduser()
+            if not bpath.is_file():
+                raise FileNotFoundError(f"盲看记录文件不存在：{blind_file}")
+            raw_blind = bpath.read_text(encoding="utf-8")
+    elif blind_text is not None:
+        raw_blind = blind_text
+    else:
+        raise ValueError("请通过 --blind-file 或 --blind-text 提交阶段一盲看记录")
+
+    required_candidates = gate.get("required_candidates") or []
+    summary = _validate_blind_report(raw_blind, required_candidates)
+
+    unlocked_at = datetime.now().isoformat(timespec="seconds")
+    blind_sha256 = "sha256:" + hashlib.sha256(raw_blind.strip().encode("utf-8")).hexdigest()[:16]
+    suggested_report_path = Path(gate["suggested_report_path"])
+    blind_locked_path = _blind_locked_path_for_pack(resolved_pack, suggested_report_path, str(gate.get("gate_token") or ""))
+
+    verdict_line = " | ".join(f"{k}={summary['verdicts'].get(k, 0)}" for k in _BLIND_VERDICTS)
+    locked_doc = "\n".join(
+        [
+            "# 阶段一盲看记录（已锁定快照，不可篡改）",
+            "",
+            f"- 锁定时间：{unlocked_at}",
+            f"- 盲看材料包：`{resolved_pack}`",
+            f"- 门控凭据：`{gate.get('gate_token')}`",
+            f"- 目标候选数：{summary['total_candidates']}",
+            f"- 盲看初判统计：{verdict_line}",
+            f"- 内容指纹：`{blind_sha256}`",
+            "",
+            "---",
+            "",
+            raw_blind.strip(),
+            "",
+        ]
+    )
+    blind_locked_path.parent.mkdir(parents=True, exist_ok=True)
+    blind_locked_path.write_text(locked_doc, encoding="utf-8")
+
+    # 新包只对照派单时的版本。旧门控没有快照，沿用旧版现场读取逻辑。
+    contract_id = str(gate["contract_id"])
+    snapshot = gate.get("snapshot")
+    detail = snapshot["detail"] if snapshot else service.detail(contract_id)
+    if "parse_error" in detail:
+        raise ValueError(detail["parse_error"])
+
+    included_ids = list(gate.get("included_frames") or [])
+    target_ids = list(gate.get("target_frames") or [])
+    context_ids = list(gate.get("context_frames") or [])
+    target_set = set(target_ids)
+    included_set = set(included_ids)
+    frame_map = {frame["id"]: frame for frame in detail["frames"]}
+    included_frames = [frame_map[fid] for fid in included_ids if fid in frame_map]
+    candidates_meta = gate.get("candidates_meta") or {}
+    if snapshot:
+        image_review = snapshot["image_review"]
+    else:
+        included_spec = ",".join(frame["id"] for frame in included_frames) if included_frames else None
+
+        filters = gate.get("filters") or {}
+        report = results_report(
+            service,
+            contract_id,
+            frames=included_spec,
+            artist=filters.get("artist"),
+            current_only=bool(filters.get("current_only")),
+            all_images=True,
+            detail=detail,
+        )
+        reviewed: list[dict[str, Any]] = []
+        per_frame = max(1, int(gate.get("per_frame") or 8))
+        for entry in report["frames"]:
+            fid = entry["id"]
+            entry.pop("all_images", None)
+            chosen = list(candidates_meta.get(fid, []))
+            reviewed.append(_build_reviewed_entry(entry, chosen, per_frame=max(per_frame, len(chosen), 1)))
+        effective_per_frame = max(1, per_frame, *(len(e["_images"]) for e in reviewed)) if reviewed else per_frame
+        image_review = _build_review_payload(
+            service,
+            contract_id,
+            detail,
+            report,
+            reviewed,
+            sheets=False,
+            out_dir=None,
+            per_frame=effective_per_frame,
+        )
+        for flag in ("explicit_images", "run", "latest_run_only"):
+            if flag in filters:
+                image_review["filters"][flag] = filters[flag]
+
+    sheet_paths = list(gate.get("sheet_paths") or [])
+    prev_report = Path(gate["prev_report"]) if gate.get("prev_report") else None
+    blind_lock_info = {
+        "blind_locked_path": str(blind_locked_path),
+        "blind_sha256": blind_sha256,
+        "unlocked_at": unlocked_at,
+        "summary": summary,
+    }
+    context_markdown = _render_pack_markdown(
         detail=detail,
-        kind=kind,
+        kind="image",
         included_frames=included_frames,
         target_set=target_set,
         target_ids=target_ids,
         context_ids=context_ids,
+        ref_ids=list(gate.get("ref_frames") or []),
         included_set=included_set,
         suggested_report_path=suggested_report_path,
-        existing_reports=existing_reports,
+        existing_reports=list(gate.get("existing_reports") or []),
         prev_report=prev_report,
+        guidance=gate.get("guidance"),
         image_review=image_review,
         candidates_meta=candidates_meta,
         sheet_paths=sheet_paths,
+        blind_lock_info=blind_lock_info,
     )
-    pack_path.parent.mkdir(parents=True, exist_ok=True)
-    pack_path.write_text(markdown, encoding="utf-8")
+    context_pack_path = _context_pack_path_for_pack(resolved_pack)
+    gate["review_id"] = seal(
+        resolved_pack, context_markdown, contract_id=contract_id, report=suggested_report_path, frames=target_ids,
+        kind="image", candidates=required_candidates, context=context_pack_path, blind=blind_lock_info,
+    )
+
+    gate["blind_locked_path"] = str(blind_locked_path.resolve())
+    gate["blind_sha256"] = blind_sha256
+    gate["locked_blind_summary"] = summary
+    gate["context_pack_path"] = str(context_pack_path.resolve())
+    gate["unlocked_at"] = unlocked_at
+    gate_path.write_text(json.dumps(gate, ensure_ascii=False, indent=2), encoding="utf-8")
 
     result: dict[str, Any] = {
+        "status": "unlocked",
+        "already_unlocked": False,
+        "review_id": gate["review_id"],
         "id": contract_id,
-        "kind": kind,
-        "pack_path": str(pack_path),
-        "report_dir": str(report_dir),
+        "pack_path": str(resolved_pack),
+        "blind_locked_path": str(blind_locked_path),
+        "blind_sha256": blind_sha256,
+        "locked_blind_summary": summary,
+        "context_pack_path": str(context_pack_path),
         "suggested_report_path": str(suggested_report_path),
-        "existing_reports": existing_reports,
-        "target_frames": target_ids,
-        "context_frames": context_ids,
-        "included_frames": included_ids,
-        "frame_count": len(included_frames),
+        "next_step": f"请读取 {context_pack_path}，在严禁撤销或降级已锁定盲看缺陷的前提下完成阶段二契约对照复核并输出 4 节报告。",
     }
     if prev_report is not None:
         result["prev_report"] = str(prev_report)
-    if kind == "image":
-        result["explicit_images"] = explicit_by_frame is not None
-        if explicit_by_frame is not None:
-            result["specified_image_count"] = sum(len(v) for v in explicit_by_frame.values())
-        if sheet_paths:
-            result["sheets"] = sheet_paths
     return result
 
 
@@ -1099,17 +1782,26 @@ def _render_pack_markdown(
     target_set: set[str],
     target_ids: list[str],
     context_ids: list[str],
+    ref_ids: list[str] | None = None,
     included_set: set[str],
     suggested_report_path: Path,
     existing_reports: list[str],
     prev_report: Path | None,
+    guidance: str | None = None,
     image_review: dict[str, Any] | None,
     candidates_meta: dict[str, list[dict[str, Any]]],
     sheet_paths: list[str],
+    blind_lock_info: dict[str, Any] | None = None,
 ) -> str:
+    ref_set = set(ref_ids or ())
     request = detail["request"]
     title = request.get("title") or detail["id"]
-    kind_label = "提示词复核" if kind == "prompt" else "图片复核"
+    if kind == "prompt":
+        kind_label = "提示词复核"
+    elif blind_lock_info is not None:
+        kind_label = "图片复核 · 阶段二契约对照"
+    else:
+        kind_label = "图片复核"
     lines: list[str] = [
         f"# 契约复核材料包（{kind_label}）",
         "",
@@ -1122,6 +1814,11 @@ def _render_pack_markdown(
         f"- 衔接上下文帧（{len(context_ids)}）：{', '.join(context_ids) if context_ids else '（无）'}",
         f"- 建议报告落盘路径：`{suggested_report_path}`",
     ]
+    if ref_ids:
+        lines.append(f"- 指定对照帧（{len(ref_ids)}）：{', '.join(ref_ids)}")
+    if blind_lock_info is not None:
+        lines.append(f"- 已锁定盲看快照：`{blind_lock_info['blind_locked_path']}`")
+        lines.append(f"- 盲看快照指纹：`{blind_lock_info['blind_sha256']}`")
     if prev_report is not None:
         lines.append(f"- 上一轮报告：`{prev_report}`")
     if existing_reports:
@@ -1129,6 +1826,43 @@ def _render_pack_markdown(
 
     guide_text = prompt_reviewer_guide() if kind == "prompt" else image_reviewer_guide()
     lines.extend(["", "## 复核执行指令", "", guide_text, ""])
+
+    if blind_lock_info is not None:
+        summary = blind_lock_info.get("summary") or {}
+        verdicts = summary.get("verdicts") or {}
+        verdict_str = " | ".join(f"{k}={verdicts.get(k, 0)}" for k in _BLIND_VERDICTS)
+        lines.extend(
+            [
+                "## 已锁定的第一步盲看底账（严禁撤销或降级）",
+                f"- 锁定时间：{blind_lock_info.get('unlocked_at')}",
+                f"- 快照路径：`{blind_lock_info['blind_locked_path']}`（指纹 `{blind_lock_info['blind_sha256']}`）",
+                f"- 盲看初判统计（共 {summary.get('total_candidates', 0)} 张目标候选）：{verdict_str}",
+                "- **强制校验规则**：阶段二只能增补道具、衣着、表情、禁令与连续性缺陷，**严禁以提示词/备注为由撤销或降级阶段一已锁定的 `视觉硬伤-阻断` / `视觉缺陷-重要`**；存在争议时保留原严重度并列写明争议交主 Agent 裁决。",
+                "",
+            ]
+        )
+
+    cleaned_guidance = (guidance or "").strip()
+    if cleaned_guidance:
+        if blind_lock_info is not None:
+            lines.extend(
+                [
+                    "## 主 Agent 阶段二核查引导（本轮改动摘要与重点）",
+                    "以下仅用于阶段二契约与连续性重点核查，**严禁以此撤销、淡化或降级阶段一已锁定的视觉硬伤**：",
+                    "",
+                    cleaned_guidance,
+                    "",
+                ]
+            )
+        else:
+            lines.extend(
+                [
+                    "## 主 Agent 核查引导（本轮改动摘要与重点）",
+                    "",
+                    cleaned_guidance,
+                    "",
+                ]
+            )
 
     lines.extend(["## 用户原始要求与请求参数", *_request_lines(detail), ""])
 
@@ -1205,7 +1939,13 @@ def _render_pack_markdown(
     lines.append("## 帧内容与证据")
     lines.append("")
     for frame in included_frames:
-        role_tag = "[本次复核目标]" if frame["id"] in target_set else "[衔接上下文]"
+        is_target = frame["id"] in target_set
+        if is_target:
+            role_tag = "[本次复核目标]"
+        elif frame["id"] in ref_set:
+            role_tag = "[指定对照帧]"
+        else:
+            role_tag = "[衔接上下文]"
         tokens = frame.get("token_usage") or {}
         token_str = f"{tokens.get('tokens', '?')}/{tokens.get('limit', '?')}" if tokens else "-"
         lines.append(f"### {frame['id']} {frame.get('title') or ''} {role_tag}".strip())
@@ -1232,9 +1972,10 @@ def _render_pack_markdown(
             candidates = img_entry.get("candidates") or []
             if candidates:
                 lines.append("- 候选图：")
-                for cand in candidates:
+                for idx, cand in enumerate(candidates, start=1):
+                    cid_prefix = f"`{frame['id']}#{idx}` " if (is_target and blind_lock_info is not None) else ""
                     tag_str = _format_candidate_tags(meta_by_path.get(_norm_image_key(cand)))
-                    lines.append(f"  - `{cand}`{tag_str}")
+                    lines.append(f"  - {cid_prefix}`{cand}`{tag_str}")
         lines.append("")
 
     lines.extend(

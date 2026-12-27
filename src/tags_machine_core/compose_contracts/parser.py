@@ -20,7 +20,7 @@ from .models import (
     ParsedFrame,
     PromptBlock,
 )
-
+from .selection import frame_base
 
 FRAME_HEADER_RE = re.compile(r"^##(?!#)\s+(\S+)(?:\s+(.*?))?\s*$")
 FRAME_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]*$")
@@ -157,10 +157,12 @@ def _parse_frame(lines: list[str], start: int, end: int) -> ParsedFrame:
     return ParsedFrame(
         id=frame_id,
         title=title,
+        stage=meta.get("stage") or None,
         source=(meta.get("source") or "").strip() or None,
         inspired_by=_split_list(meta.get("inspired_by")),
         characters=_split_list(meta.get("characters")),
         size=(meta.get("size") or "").strip().lower() or None,
+        locked=_parse_bool(meta.get("locked")),
         meta=meta,
         blocks=blocks,
         notes="\n".join(note_lines).strip(),
@@ -168,6 +170,12 @@ def _parse_frame(lines: list[str], start: int, end: int) -> ParsedFrame:
         end_line=end,
         parse_errors=errors,
     )
+
+
+def _parse_bool(value: str | None) -> bool:
+    if not value:
+        return False
+    return value.strip().lower() in {"true", "yes", "1", "on"}
 
 
 def _split_list(value: str | None) -> list[str]:
@@ -181,8 +189,60 @@ def _split_list(value: str | None) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
-def replace_frame_prompts(text: str, frame_id: str, prompts: dict[str, str]) -> str:
-    """只替换某一帧的提示词代码块内容。
+def splice_frames(
+    text: str, frame_id: str, raw: str, *, insert: bool, allow_locked: bool = False,
+) -> tuple[str, list[str]]:
+    """插入同一编号的扩展帧，或原位替换单帧。只接受完整帧，不接受计划和契约头。"""
+    contract = parse_contract(text)
+    anchor = contract.frame(frame_id)
+    if anchor is None:
+        raise KeyError(f"契约中没有帧 {frame_id}")
+    if not insert and anchor.locked and not allow_locked:
+        raise ValueError(f"帧 {frame_id} 已锁定（locked: true），如需替换请先解锁或显式传入 --unlock")
+    ids = [f.id for f in contract.frames]
+    if len(set(ids)) != len(ids):
+        raise ContractParseError("原契约有重复帧 id，请先消除歧义")
+    body = raw.removeprefix("\ufeff").strip().replace("\r\n", "\n")
+    incoming, preamble, _ = _parse_frames(body.splitlines(), 0)
+    if not incoming or preamble:
+        raise ContractParseError("文件只能包含以 ## 帧id 开头的完整帧")
+    new_ids = [f.id for f in incoming]
+    if insert:
+        base = frame_base(frame_id)
+        for fid in new_ids:
+            if frame_base(fid) != base or fid == base:
+                raise ContractParseError(f"只能插入 {base} 的扩展帧，如 {base}a")
+        if len(set(new_ids)) != len(new_ids) or set(ids).intersection(new_ids):
+            raise ContractParseError("插入帧 id 重复")
+    elif new_ids != [frame_id]:
+        raise ContractParseError(f"只能替换单帧，且帧 id 必须保持为 {frame_id}")
+    for frame in incoming:
+        if frame.parse_errors:
+            raise ContractParseError("；".join(frame.parse_errors))
+        if not frame.source or not frame.positive.strip():
+            raise ContractParseError(f"{frame.id} 需要 source 和非空 positive 代码块")
+        if len(frame.prompts()) != len(frame.blocks):
+            raise ContractParseError(f"{frame.id} 提示词代码块重复")
+
+    lines = text.splitlines(keepends=True)
+    start = anchor.end_line if insert else anchor.start_line
+    prefix = "".join(lines[:start])
+    suffix = "".join(lines[anchor.end_line:])
+    if insert and not prefix.endswith("\n\n"):
+        prefix += "\n" if prefix.endswith("\n") else "\n\n"
+    updated = prefix + body + ("\n\n" if suffix else "\n") + suffix
+    index = ids.index(frame_id)
+    expected = ids[:index + 1] + new_ids + ids[index + 1:] if insert else ids
+    if [f.id for f in parse_contract(updated).frames] != expected:
+        raise ContractParseError("写入后帧边界异常，请检查原契约的代码块围栏")
+    return updated, new_ids
+
+
+def replace_frame_prompts(
+    text: str, frame_id: str, prompts: dict[str, str], *, allow_locked: bool = False,
+    stage: str | None = None,
+) -> str:
+    """替换某一帧的提示词代码块，可同时更新阶段。stage 为 None 时保留原值，空串时删除。
 
     prompts 的键为 `positive` / `negative` / `positive c2` 等；值为空字符串时删除该代码块
     （positive 主代码块保留为空块）；该帧原来没有的代码块追加在最后一个代码块之后。
@@ -191,6 +251,8 @@ def replace_frame_prompts(text: str, frame_id: str, prompts: dict[str, str]) -> 
     frame = contract.frame(frame_id)
     if frame is None:
         raise KeyError(f"契约中没有帧 {frame_id}")
+    if frame.locked and not allow_locked:
+        raise ValueError(f"帧 {frame_id} 已锁定（locked: true），如需修改请先解锁或显式传入 --unlock")
     lines = text.splitlines()
     trailing_newline = text.endswith("\n")
 
@@ -226,8 +288,102 @@ def replace_frame_prompts(text: str, frame_id: str, prompts: dict[str, str]) -> 
         else:
             edits.append((anchor + 1, anchor + 1, appended))
 
+    if stage is not None:
+        stage = stage.strip()
+        if len(stage.splitlines()) > 1:
+            raise ValueError("阶段 / 幕号只能占一行")
+        end = _frame_meta_end(lines, frame)
+        rows = [
+            i for i in range(frame.start_line + 1, end)
+            if (match := META_LINE_RE.match(lines[i].strip())) and match.group("key").lower() == "stage"
+        ]
+        for i in rows:
+            edits.append((i, i + 1, []))
+        if stage:
+            anchor = rows[0] if rows else end
+            edits.append((anchor, anchor, [f"stage: {stage}"]))
+
     for start, stop, replacement in sorted(edits, key=lambda item: (item[0], item[1]), reverse=True):
         lines[start:stop] = replacement
+    result = "\n".join(lines)
+    return result + "\n" if trailing_newline or not result.endswith("\n") else result
+
+
+def replace_many_frame_prompts(
+    text: str, updates: dict[str, dict[str, str]], *, allow_locked: bool = False,
+) -> str:
+    """单事务批量替换多帧提示词代码块：先全量检查存在性与锁定状态，任一失败则整批不落盘。"""
+    if not updates:
+        raise ValueError("批量更新至少需要包含一帧")
+    contract = parse_contract(text)
+    locked_hits: list[str] = []
+    for frame_id, prompts in updates.items():
+        frame = contract.frame(frame_id)
+        if frame is None:
+            raise KeyError(f"契约中没有帧 {frame_id}")
+        if frame.locked and not allow_locked:
+            locked_hits.append(frame_id)
+        if not isinstance(prompts, dict) or not prompts:
+            raise ValueError(f"帧 {frame_id} 至少需要提供一个要修改的代码块")
+        for key, value in prompts.items():
+            if not isinstance(key, str) or not key.strip():
+                raise ValueError(f"帧 {frame_id} 的代码块名称必须是非空字符串")
+            if not isinstance(value, str):
+                raise ValueError(f"帧 {frame_id} 的代码块 {key} 内容必须是字符串")
+            _normalize_block_key(key)
+            _content_lines(value)
+    if locked_hits:
+        raise ValueError(
+            "包含已锁定帧（locked: true）："
+            + ", ".join(locked_hits)
+            + "；如需修改请先解锁或显式传入 --unlock"
+        )
+    updated = text
+    for frame_id, prompts in updates.items():
+        updated = replace_frame_prompts(updated, frame_id, prompts, allow_locked=allow_locked)
+    return updated
+
+
+def set_frames_locked(text: str, frame_ids: list[str], locked: bool) -> str:
+    """在指定帧的元数据区原子写入或移除 `locked: true`，其余内容原样保留。"""
+    if not frame_ids:
+        raise ValueError("至少需要指定一个帧 id")
+    contract = parse_contract(text)
+    targets: list[ParsedFrame] = []
+    seen: set[str] = set()
+    for fid in frame_ids:
+        if fid in seen:
+            continue
+        frame = contract.frame(fid)
+        if frame is None:
+            raise KeyError(f"契约中没有帧 {fid}")
+        seen.add(fid)
+        targets.append(frame)
+
+    lines = text.splitlines()
+    trailing_newline = text.endswith("\n")
+    # 倒序修改避免行号偏移
+    for frame in sorted(targets, key=lambda item: item.start_line, reverse=True):
+        meta_start = frame.start_line + 1
+        while meta_start < frame.end_line and not lines[meta_start].strip():
+            meta_start += 1
+        meta_end = meta_start
+        locked_row: int | None = None
+        while meta_end < frame.end_line:
+            match = META_LINE_RE.match(lines[meta_end].strip())
+            if not match or match.group("key").lower() not in FRAME_META_KEYS:
+                break
+            if match.group("key").lower() == "locked":
+                locked_row = meta_end
+            meta_end += 1
+        if locked:
+            if locked_row is not None:
+                lines[locked_row] = "locked: true"
+            else:
+                lines.insert(meta_end, "locked: true")
+        else:
+            if locked_row is not None:
+                del lines[locked_row]
     result = "\n".join(lines)
     return result + "\n" if trailing_newline or not result.endswith("\n") else result
 
@@ -285,14 +441,19 @@ def set_front_matter_fields(text: str, fields: dict[str, str]) -> str:
 
 def replace_requirements(text: str, requirements: str) -> str:
     """Replace the user requirements without reserializing the rest of the contract."""
+    return replace_header_value(text, "requirements", requirements.replace("\r\n", "\n").strip())
+
+
+def replace_header_value(text: str, name: str, payload: Any) -> str:
+    """只写一个顶层字段，保留其余 YAML 的注释、排版和帧正文。"""
     _, lines, body_start = split_front_matter(text)
     front = "\n".join(lines[1 : body_start - 1])
     node = yaml.compose(front, Loader=yaml.SafeLoader)
-    rendered = json.dumps(requirements.replace("\r\n", "\n").strip(), ensure_ascii=False)
+    rendered = json.dumps(payload, ensure_ascii=False)
     rendered = re.sub(r"[\x85\u2028\u2029]", lambda match: f"\\u{ord(match[0]):04x}", rendered)
     entries = node.value if isinstance(node, yaml.MappingNode) else []
     for key, value in reversed(entries):
-        if not isinstance(key, yaml.ScalarNode) or key.value != "requirements":
+        if not isinstance(key, yaml.ScalarNode) or key.value != name:
             continue
         start, end = value.start_mark.index, value.end_mark.index
         if start < key.end_mark.index:
@@ -304,9 +465,9 @@ def replace_requirements(text: str, requirements: str) -> str:
     else:
         if isinstance(node, yaml.MappingNode) and node.flow_style:
             start = node.start_mark.index + 1
-            front = front[:start] + f"requirements: {rendered}" + (", " if entries else "") + front[start:]
+            front = front[:start] + f"{name}: {rendered}" + (", " if entries else "") + front[start:]
         else:
-            front += ("\n" if front else "") + f"requirements: {rendered}"
+            front += ("\n" if front else "") + f"{name}: {rendered}"
     return "\n".join([lines[0], front, *lines[body_start - 1 :]]) + ("\n" if text.endswith("\n") else "")
 
 

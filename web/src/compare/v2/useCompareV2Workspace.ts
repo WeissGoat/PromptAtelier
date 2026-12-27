@@ -16,6 +16,7 @@ import {
   resumeCompareJob,
   runCompareExperiment,
   saveCompareExperiment,
+  setCompareExperimentReviewed,
   updateCompareArtist,
   type InspectedImagePayload,
 } from "./api";
@@ -351,7 +352,12 @@ export function useCompareV2Workspace() {
             curCount !== nextCount ||
             curExpMeta?.updatedAt !== nextExpMeta?.updatedAt ||
             curExpMeta?.activeJobId !== nextExpMeta?.activeJobId;
-          if (!changed) return;
+          if (!changed) {
+            if (JSON.stringify(index?.reviewedExperimentIds ?? []) !== JSON.stringify(latestIdx.reviewedExperimentIds ?? [])) {
+              setIndex(latestIdx);
+            }
+            return;
+          }
           setIndex(latestIdx);
           if (activeExperimentId) {
             await loadExperimentById(activeExperimentId);
@@ -362,7 +368,7 @@ export function useCompareV2Workspace() {
         });
     }, 6000);
     return () => window.clearInterval(timer);
-  }, [activeExperimentId, activeJob, index?.experiments, loadExperimentById, loadingPage]);
+  }, [activeExperimentId, activeJob, index?.experiments, index?.reviewedExperimentIds, loadExperimentById, loadingPage]);
 
   // Poll activeJob until terminal
   useEffect(() => {
@@ -522,6 +528,21 @@ export function useCompareV2Workspace() {
     },
     [mutateExperiment],
   );
+
+  const markReviewed = useCallback(async (expId: string, reviewed: boolean) => {
+    try {
+      await setCompareExperimentReviewed(expId, reviewed);
+      setIndex((prev) => {
+        if (!prev) return prev;
+        const ids = new Set(prev.reviewedExperimentIds);
+        if (reviewed) ids.add(expId);
+        else ids.delete(expId);
+        return { ...prev, reviewedExperimentIds: [...ids].sort() };
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }, []);
 
   const removeExperiment = useCallback(
     async (expId: string) => {
@@ -934,6 +955,7 @@ export function useCompareV2Workspace() {
     removeArtist,
     addExperiment,
     renameExperiment,
+    markReviewed,
     removeExperiment,
     migrateLegacy,
     addInspectedCases,

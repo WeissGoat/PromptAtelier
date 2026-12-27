@@ -93,6 +93,63 @@ describe("ContractStoryboard", () => {
     return props;
   }
 
+  it("shows a stage badge only on labeled frames", () => {
+    renderBoard({ detail: { ...detail, frames: [{ ...detail.frames[0], stage: "03" }, detail.frames[1]] } });
+    expect(document.querySelector("#board-f01 .ct-frame-stage")?.textContent).toBe("03");
+    expect(document.querySelector("#board-f02 .ct-frame-stage")).toBeNull();
+  });
+
+  it("keeps local images first and opens older source images within only this frame and artist", () => {
+    const parent = image({ path: "old.png", seed: 46, source_contract_id: "parent", source_picked: true, current: false });
+    const props = renderBoard({
+      filters: { ...DEFAULT_BOARD_FILTERS, artist: "A" },
+      results: {
+        id: "c", frames: { f01: [images[0]] }, picks: {},
+        linked: {
+          source: { contract_id: "parent", title: "来源", file_hash: "sha" },
+          frames: { f01: [parent, { ...parent, path: "other.png", artist: "B" },
+            { ...images[0], source_contract_id: "parent", run: "original" }],
+            f02: [{ ...parent, frame_id: "f02" }] },
+          attempts: [{ frame_id: "f01", run: "r", source_contract_id: "parent", artist: "A", status: "failed", at: 1, error: "超时" }],
+          counts: { frames: 2, images: 3, records: 4 }, missing: 1,
+        },
+      },
+    });
+    const first = within(document.getElementById("board-f01")!);
+    expect(screen.getByText(/原图缺失/)).toBeTruthy();
+    expect(first.getByText("2 次记录")).toBeTruthy();
+    expect(first.getAllByRole("figure")).toHaveLength(1);
+    fireEvent.click(first.getByRole("button", { name: "展开 1 张旧版图" }));
+    expect(first.getAllByRole("figure")).toHaveLength(2);
+    expect(first.getByText("来源已采用")).toBeTruthy();
+    expect(first.getByText(/来源生成记录/)).toBeTruthy();
+    expect(first.getByRole("link", { name: "查看来源帧" }).getAttribute("href")).toContain("contract=parent&view=board&frame=f01");
+    expect(document.getElementById("board-f02")!.querySelector("figure")).toBeNull();
+    fireEvent.click(first.getByRole("button", { name: "在本契约采用" }));
+    expect(props.onTogglePick).toHaveBeenCalledWith(parent);
+    fireEvent.click(first.getByRole("button", { name: /查看 f01 A seed 46/ }));
+    expect(props.onOpenImage).toHaveBeenCalledWith(detail.frames[0], [
+      expect.objectContaining({ path: images[0].path, otherRecords: [expect.objectContaining({ run: "original" })] }), parent,
+    ], 1);
+    expect(props.onFiltersChange).not.toHaveBeenCalled();
+    expect(images[0].otherRecords).toBeUndefined();
+  });
+
+  it("expands the requested history from a frame card without changing the other frames", () => {
+    const old = image({ source_contract_id: "parent", current: false });
+    const props = renderBoard({
+      focusFrame: "f01", expandHistory: true,
+      results: { id: "c", frames: {}, picks: {}, linked: {
+        frames: { f01: [old], f02: [{ ...old, frame_id: "f02" }] },
+        source: { contract_id: "parent", file_hash: "v" },
+        counts: { frames: 2, records: 2, images: 2 }, missing: 0, attempts: [],
+      } },
+    });
+    expect(document.querySelectorAll("#board-f01 .ct-linked .is-old")).toHaveLength(1);
+    expect(document.querySelectorAll("#board-f02 .ct-linked .is-old")).toHaveLength(0);
+    expect(props.onFiltersChange).not.toHaveBeenCalled();
+  });
+
   it("shows one row per frame with rounds, and generate for frames without images", () => {
     const props = renderBoard();
     const first = document.getElementById("board-f01")!;
@@ -111,6 +168,8 @@ describe("ContractStoryboard", () => {
 
   it("links directly to a frame and marks it when selected", () => {
     renderBoard();
+    expect(within(document.getElementById("board-f01")!).getByText("#1")).toBeTruthy();
+    expect(within(document.getElementById("board-f02")!).getByText("#2")).toBeTruthy();
     const link = screen.getByRole("link", { name: "f02" });
     expect(link.getAttribute("href")).toBe("#/agent?contract=c&view=board&frame=f02");
     fireEvent.click(link);
