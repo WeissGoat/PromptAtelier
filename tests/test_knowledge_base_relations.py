@@ -91,7 +91,7 @@ def test_sources_and_derived_relations(library):
     group = show_collection(db, "stn_demo")
     assert [m["action_ref"] for m in group["items"]] == ["new/standing", None, "new/copy"]
     assert group["items"][0]["categories"] == ["pn_solo"]
-    assert [m["action_ref"] for m in show_collection(db, "st_demo")["items"]] == [
+    assert [m["action_ref"] for m in show_collection(db, "st_demo", full=True)["items"]] == [
         "legacy/a", "legacy/b", "legacy/c", "legacy/a",
     ]
 
@@ -151,7 +151,7 @@ def test_reimport_views_preserves_former_aliases_and_new_originals(library):
     assert CatalogStore.from_config(cfg).open_current().manifest.catalog_hash == stable.catalog_hash
 
 
-def test_similar_modes_scope_and_compact(library):
+def test_similar_modes_scope_and_full(library):
     cfg, _ = library
     base = ["tree", "birds", "rain", "sky", "sun", "leaves", "hill", "grass", "path"]
     for name, extra in [("c1", ["spring"]), ("c2", ["autumn"]), ("c3", ["river", "winter", "snow", "ice"])]:
@@ -159,15 +159,16 @@ def test_similar_modes_scope_and_compact(library):
     import_catalog(cfg)
     db = CatalogStore.from_config(cfg).open_current()
     tags = ", ".join(base)
-    assert find_similar_actions(db, tags=tags, limit=2)["results"][1]["ref"] == "new/c2"
-    diverse = find_similar_actions(db, tags=tags, limit=2, mode="diverse", compact=True)
+    assert find_similar_actions(db, tags=tags, limit=2, full=True)["results"][1]["ref"] == "new/c2"
+    diverse = find_similar_actions(db, tags=tags, limit=2)
     assert diverse["total"] == 3 and diverse["folded"] == 1
     assert [r["ref"] for r in diverse["results"]] == ["new/c1", "new/c3"]
     assert "only_in_candidate" not in diverse["results"][0]
     dup = find_similar_actions(db, ref="new/copy", mode="duplicate")
     assert [r["ref"] for r in dup["results"]] == ["legacy/a"]
     assert dup["results"][0]["similarity"] == 1.0
-    assert not find_similar_actions(db, ref="story2/01_alias")["results"]
+    # Resolving the alias excludes the input itself, but the copy in new/ remains a candidate.
+    assert [r["ref"] for r in find_similar_actions(db, ref="story2/01_alias")["results"]] == ["new/copy"]
     scoped = find_similar_actions(db, tags="tree, fan", source="legacy", collection="st_demo")
     assert scoped["results"][0]["ref"] == "legacy/a"
     assert find_similar_actions(db, ref="legacy/b", min_sim=0.3, cross_collection=True)["total"] == 0
@@ -178,11 +179,11 @@ def test_relation_cli(library, capsys):
     def run(*args):
         assert main(["kb", *args]) == 0
         return json.loads(capsys.readouterr().out)
-    hits = run("search", "--collection", "st_demo", "--category", "pn_legacy_standing", "--compact")
-    assert hits["total"] == 2 and hits["results"][0]["source"] == "legacy"
+    hits = run("search", "--collection", "st_demo", "--category", "pn_legacy_standing")
+    assert hits["total"] == 2 and hits["results"][0]["ref"] == "legacy/a"
     assert "alias_group" not in hits["results"][0]
     assert run("categories", "--source", "legacy", "--collection", "st_demo")["total"] == 2
     assert run("collections", "--kind", "story")["total"] == 1
-    assert run("related", "legacy/a", "--neighbors", "1", "--compact")["total"] == 2
-    assert run("similar", "new/copy", "--mode", "duplicate", "--compact")["total"] == 1
+    assert run("related", "legacy/a", "--neighbors", "1", "--full")["total"] == 2
+    assert run("similar", "new/copy", "--mode", "duplicate")["total"] == 1
     assert main(["kb", "related", "new/copy", "--neighbors", "0"]) != 0

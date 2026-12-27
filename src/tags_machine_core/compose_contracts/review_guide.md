@@ -4,7 +4,9 @@
 
 ### 分级评审
 
-在盲看结束、负责人决定更换构图时，用 `uv run tm-core kb similar <ref> --mode diverse --compact --cross-collection` 找替代动作。候选少可放宽到 `--min-sim 0.35`，或用 `kb related <ref> --by category --compact` 换角度查找。用 `kb related <ref> --neighbors 2 --compact` 检查组内衔接。先按 `kb show <ref>` 核对实际属性和完整提示词，按[编写规范](authoring_guide.md#动作知识库检索kb)登记原始来源。检索内容不要传给阶段一盲审人。
+盲看结束后，负责人需要换构图时用 `uv run tm-core kb similar <ref> --cross-collection --min-sim 0.40 --fold-threshold 0.80`。候选少可把输入匹配下限 `--min-sim` 降到 0.35，或用 `kb related <ref> --by category`。默认以候选间相似度折叠，`--full` 展开当页。两者都返回完整正向词和分类，省略负向词。`variants[].diff` 只对比正向词，选中变体后用 `kb show <变体ref>` 核对正向词与分类。通过 `kb related <ref> --neighbors 2 --full` 逐位置检查衔接。按[编写规范](authoring_guide.md#动作知识库检索kb)登记实际来源，盲看阶段不传检索内容。
+
+本轮为同一帧寻找替代动作时，使用独立 `--session <契约ID-帧ID-轮次>`，在 `search`、`related`、`similar` 间复用以跳过已展示的代表项和变体。可重复指定 `--exclude-ref <ref>`。普通搜索先折叠再按每组 2 个代表项优先展示。默认 `--max-chars 8000`。无会话时按 `next_offset` 传入 `--offset` 继续浏览。会话中 0 表示继续，`null` 表示当前条件看完。核对原始组序和前后位置时，省略会话与排除条件。
 
 按改动影响选择评审深度，避免局部微调触发全组重审：
 

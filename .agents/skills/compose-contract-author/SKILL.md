@@ -56,10 +56,16 @@ description: >-
 | `uv run tm-core contract generate <id> --artist <ref> [--frames f01,f05] [--nt 1] [--dry-run] [--wait] [--allow-locked]` | 按契约帧出图；草稿可用。`--dry-run` 预检不花额度且已自动剥离 vibe base64；去掉 `--dry-run` 提交后台任务（同渲染后端自动 FIFO 排队，默认保护锁定帧） |
 | `uv run tm-core contract job <任务id> [--wait] [--timeout 1800]` | 查出图进度和结果；超时返回 `wait_timed_out/still_running`，切勿重提，也无需手写轮询脚本 |
 | `uv run tm-core contract results <id> [--frames f01] [--all]` / `contract review <id> --sheets` | `results` 的每帧 `linked` 另列来源图、原始轮次及失败或取消项。可直接查图，无需重新生成。换号、新增帧不继承。默认复核和本地状态只统计本契约，详见 `compose-contract-review` Skill |
-| `uv run tm-core kb facets` / `kb search --compact [--source new] [--cast …] [--pose …] [--text "词"] [--limit 10]` / `kb show <ref>` | 先用结构化条件和短关键词取摘要，再对入选动作看完整正负词。省略 `--source` 同搜 `new`、`legacy`。`--clean-only` 可过滤旧语法及画风残留。 |
-| `uv run tm-core kb similar <ref> --mode diverse --compact [--cross-collection] [--min-sim 0.35]` | 换构图时折叠相互近似的候选。初查默认 0.40，跨组结果少可降到 0.35。找变体用 `--mode similar`，查重用 `--mode duplicate`。 |
-| `uv run tm-core kb categories` / `kb collections` / `kb search --collection <组> --category <分类目录> --compact` | 按组或分类找动作。两者同时指定取交集。要精确姿势再传 `--pose`，不能从目录名推断。 |
-| `uv run tm-core kb related <ref> --by category --compact` / `--by collection --compact` / `--neighbors 2 --compact` | 反查同分类、同组或相邻位置。跨组重复时用 `--collection <组>` 限定。`kb show-collection <组> --all` 逐位置看原顺序和空缺。 |
+| `uv run tm-core kb facets` / `kb search [--source new] [--cast …] [--pose …] [--text "词"] [--limit 10]` | 搜索直接给完整正向词、分类、组内位置和质量提醒。省略 `--source` 同搜 `new`、`legacy`。可用 `--clean-only` 过滤旧语法和画风残留。 |
+| `uv run tm-core kb similar <ref> --cross-collection --min-sim 0.40 --fold-threshold 0.80` | `--min-sim` 控制输入与候选的匹配下限，结果少可降到 0.35。`--fold-threshold` 控制候选间折叠，调高可少折叠。查重用 `--mode duplicate --full`。 |
+| `uv run tm-core kb categories` / `kb collections` / `kb search --collection <组> --category <分类目录>` | 按组或分类找动作，同时指定时取交集。要精确姿势请加 `--pose`，不能从目录名推断。 |
+| `uv run tm-core kb related <ref> --by category` / `--by collection` / `--neighbors 2 --full` | 反查同分类、同组或相邻位置。跨组重复时用 `--collection <组>` 限定。`kb show-collection <组> --all --full` 逐位置核对原顺序和空缺。 |
+
+**查看变体再选材**。`search`、`similar`、`related`、`show-collection` 默认按正向标签相似度 ≥ 0.80 折叠。代表项的 `positive` 是全文。`variants` 仅含 `ref`、相对代表项的 `similarity` 和正向词 `diff`（`added`、`removed`、`order_changed`）。空差异不保证分类相同。选中变体用 `kb show <变体ref>` 核对独立正向词和分类，登记变体自己的 ref。`--full` 逐条展开当前页，`--all --full` 取全部。两种模式都省略负向词。
+
+**多轮选材**。普通搜索先折叠，再优先展示每组 2 个代表项。同一选材任务从第一轮起复用 `--session <契约ID-段落-轮次>`，换关键词或改用 `similar`、`related` 时也沿用。仅实际输出的动作和变体会被记住。可重复传 `--exclude-ref <ref>` 手动排除。换任务时换会话名。核对完整组序和相邻帧时去掉会话与排除条件。
+
+**继续浏览**。四种列表默认 `--max-chars 8000`，整条保留正文和 Diff。普通翻页将返回的 `next_offset` 传给 `--offset`，不要按 `limit` 推算下一页。会话中 `next_offset` 为 0 时直接重复命令取新候选，为 `null` 时当前条件已看完。详见[分页和会话说明](../../../docs/knowledge_base_readme.md#同一条件翻页)。
 
 `show`、`generate`、`results`、`review`、`pack-review` 支持 `--section f11-f20`。单独用 `--frames f11-f20` 仍会在 f20 处停止。三个局部写入命令可用 `--expected-hash` 校验普通 `show` 返回的整份契约 `file_hash`，其他段改动也会使它失效。
 

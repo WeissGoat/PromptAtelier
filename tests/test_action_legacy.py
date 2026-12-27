@@ -116,7 +116,8 @@ class ActionLegacyTest(TestCase):
         db = CatalogStore.from_config(cfg).open_current()
         self.assertEqual(show_action(db, "st_shared/01_original", compact=True)["ref"], "legacy/original-name")
         self.assertEqual(show_action(db, "new/renamed", compact=True)["categories"], ["pn_pose"])
-        self.assertEqual(show_action(db, "pn_pose/renamed", compact=True)["collections"], ["stn_queue"])
+        self.assertEqual(show_action(db, "pn_pose/renamed", compact=True)["memberships"],
+                         [{"ref": "stn_queue", "position": 1, "total": 1}])
 
     def test_registered_collection_and_category_links_keep_their_identity(self):
         from tags_machine_core.knowledge_base.legacy_identity import matches_legacy_id

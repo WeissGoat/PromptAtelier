@@ -8,7 +8,9 @@ description: >-
 
 ## 主 Agent 准备材料与裁决
 
-**审后更换动作参考**。仅由负责修订的人在盲审结束后查询。用 `uv run tm-core kb show <ref>` 确认 `new/...` 或 `legacy/...` 原始动作与 `memberships`，用 `kb related <ref> --neighbors 2 --compact` 查看前后位置。构图反复偏离时用 `kb similar <ref> --mode diverse --compact --cross-collection`，候选少可降到 `--min-sim 0.35` 或查 `kb related <ref> --by category --compact`。按需用 `kb search --collection <组> --category <分类> --pose <姿势> --compact` 验证交集。动作库只提供素材，判断画面仍以实际图片为准。盲看阶段不提供任何检索结果。
+**审后更换动作参考**。仅由修订负责人在盲审结束后查询。用 `uv run tm-core kb related <ref> --neighbors 2 --full` 逐位置检查衔接。换构图用 `kb similar <ref> --cross-collection --min-sim 0.40 --fold-threshold 0.80`。结果少可降低 `--min-sim` 到 0.35 或用 `kb related <ref> --by category`。用 `kb search --collection <组> --category <分类> --pose <姿势>` 验证交集。默认折叠，`--full` 展开当页。两者都提供独立展示动作的完整正向词和分类，省略负向词。`variants[].diff` 仅为相对代表项的正向增删或词序变化。若选变体，用 `kb show <变体ref>` 核对其完整正向词和分类。判断画面仍以实际图片为准，盲看阶段不提供检索结果。
+
+审后换构图时，普通搜索先折叠，再优先展示每组 2 个代表项。同一帧的本轮选材复用 `--session <契约ID-帧ID-轮次>` 跳过已展示的动作和变体。可重复传 `--exclude-ref <ref>` 排除不合适的动作。默认 `--max-chars 8000`。普通翻页把 `next_offset` 传给 `--offset`，会话中为 0 时重复查询，为 `null` 时当前条件已查完。逐位置核对时省略会话和排除条件。详见[KB 使用说明](../../../docs/knowledge_base_readme.md#换条件继续选材)。
 
 打包复用和重审规则适用于审词和审图。使用稳定的 `--review-round <轮次>` 时，整批重试沿用原标识。重复请求会返回 `reused=true` 和原材料路径。先查原负责人和报告，`report_exists=true` 仅表示文件存在。复核人按包尾命令用 `submit-review` 提交完整原文。负责人执行 `uv run tm-core contract validate-review "<原始 pack_path>"`，确认 `verified` 后核对内容与授权。`needs_check` 须核查，草稿通过不算正式提交。已有审查在跑时等待回报，不重复派发。若旧图已有报告且词版已变化，先核实是否传入旧任务文件，优先使用新版出图。仅在明确要求独立重审或已确认原包损坏时加 `--force-new`，保留原始报告和盲看快照。
 

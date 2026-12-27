@@ -346,9 +346,10 @@ class ContractValidator(Protocol):
 | `contract check <id>` | 解析 + 校验，输出 issues（JSON） |
 | `contract results <id> [--frames] [--artist] [--current-only] [--all]` | 每帧出图状态（有图 / 缺图 / 只有旧图 / 最近一次失败 / 排队）、最新一轮的图、轮次、失败原因 |
 | `contract review <id> [--sheets]` | 出图复核：代表图、PNG 元数据检查、连续性校验结果、待办；`--sheets` 生成联系表 |
-| `kb search --compact`、`kb show <ref>` | 用 `--source`、`--collection`、`--category` 和真实分类属性组合搜索，再读完整动作 |
-| `kb categories`、`kb collections`、`kb show-collection <组> --all` | 发现分类和动作组，完整查看有序位置 |
-| `kb related <ref> --neighbors 2`、`kb similar <ref> --mode diverse --compact` | 查看相邻动作或寻找不同构图，按需用 `--by category` 或 `--by collection` 反查关系 |
+| `kb search`、`kb show <ref>` | 用 `--source`、`--collection`、`--category` 和属性组合检索。默认折叠，`--full` 展开当前页，两种模式都返回完整正向词、完整分类与关系，省略负向词和哈希。`variants` 只有 `ref`、相对代表项的 `similarity` 和正向 `diff`。用变体自己的 ref 核对详情和登记来源 |
+| `kb search --session <任务名> --exclude-ref <ref> --max-chars 8000` | 普通搜索先折叠，再优先展示每组前 2 个代表。可重复指定排除项。四种动作列表默认每页 8000 字符。按 `next_offset` 传入 `--offset` 翻页。同一选材任务跨命令复用会话，已展示的动作和变体自动跳过，0 表示继续，`null` 表示当前条件已查完。核对组序时省略会话和排除项 |
+| `kb categories`、`kb collections`、`kb show-collection <组> --all --full` | 发现分类和动作组，完整查看重复位置和空缺 |
+| `kb related <ref> --neighbors 2 --full`、`kb similar <ref> --min-sim 0.40 --fold-threshold 0.80` | 按位置核对衔接或寻找相似动作。`--min-sim` 过滤输入与候选的相似度，`--fold-threshold` 控制各列表中候选之间的折叠阈值 |
 
 `--section` 按原编号选择整段，保留契约顺序。范围两端可以只有扩展帧。例如 `--section f46-f48` 包含 `f46c1b` 和 `f48_1`，即使没有 `f46` 或 `f48`。单独用 `--section f48` 会选中该编号的全部帧。如果某个端点连扩展帧也没有，命令会报错。搭配 `--frames` 时只选段内指定的实际帧 ID 或位置范围，越界会报错。帧头的 `stage` 仅供展示。
 

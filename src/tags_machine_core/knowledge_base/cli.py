@@ -1,19 +1,18 @@
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 from pathlib import Path
-from typing import Any
 
-import yaml
 from pydantic import ValidationError
 
 from tags_machine_core.logging_config import get_logger
 
 from .catalog import CatalogStore
-from .config import load_default_knowledge_base_config
+from .config import KnowledgeBaseConfig, load_default_knowledge_base_config
+from .folding import DEFAULT_FOLD_THRESHOLD
 from .importer import import_catalog
+from .paging import DEFAULT_MAX_CHARS, render_action_page, search_session, serialize
 from .query import (
     ActionSearchFilters,
     audit_catalog,
@@ -73,21 +72,19 @@ def add_knowledge_base_subparser(
         search_parser.add_argument(f"--{field}", action="append")
     search_parser.add_argument("--text")
     search_parser.add_argument("--limit", type=int, default=10)
-    search_parser.add_argument("--offset", type=int, default=0)
-    search_parser.add_argument("--all", dest="show_all", action="store_true", help="显示全部匹配动作")
-    search_parser.add_argument("--compact", action="store_true", help="只返回动作摘要和关系")
+    _add_action_view(search_parser)
     search_parser.add_argument(
         "--max-per-group",
         type=int,
         default=2,
-        help="同一故事集/作品前缀最多优先返回的代表条数（默认 2 防连拍刷屏，传 0 关闭）",
+        help="先折叠，再优先展示每个动作组或作品系列的前几条代表动作（默认 2，传 0 关闭）",
     )
     search_parser.add_argument("--min-star", type=int, choices=(1, 2, 3, 4, 5), help="最低星级过滤（1~5）")
     classify_group = search_parser.add_mutually_exclusive_group()
     classify_group.add_argument("--missing-classify", action="store_true", help="只看缺少 classify.yaml 的节点")
     classify_group.add_argument("--classified-only", action="store_true", help="只看已有 classify.yaml 的节点")
     search_parser.add_argument("--clean-only", action="store_true", help="过滤掉含旧版权重语法或画风残留的节点")
-    search_parser.add_argument("--all-sources", action="store_true")
+    search_parser.add_argument("--all-sources", action="store_true", help=argparse.SUPPRESS)
     search_parser.add_argument("--include-empty", action="store_true")
     search_parser.set_defaults(func=cmd_search)
 
@@ -100,7 +97,7 @@ def add_knowledge_base_subparser(
     collections_parser = commands.add_parser(
         "collections",
         parents=parents,
-        help="List and search action groups / story sets (stn_* and st_*)",
+        help="List and search action groups / story sets (stn_*, st_* and story*)",
     )
     _add_common(collections_parser)
     collections_parser.add_argument("--text")
@@ -127,7 +124,7 @@ def add_knowledge_base_subparser(
     related.add_argument("--collection", help="限定到其中一个动作组")
     related.add_argument("--neighbors", type=int, help="每次出现位置前后各 N 个成员")
     related.add_argument("--limit", type=int, default=10)
-    related.add_argument("--compact", action="store_true")
+    _add_action_view(related)
     related.set_defaults(func=cmd_related)
 
     show_col_parser = commands.add_parser(
@@ -138,8 +135,7 @@ def add_knowledge_base_subparser(
     _add_common(show_col_parser)
     show_col_parser.add_argument("ref")
     show_col_parser.add_argument("--limit", type=int, default=30, help="最多返回的成员数（默认 30，避免大组刷屏）")
-    show_col_parser.add_argument("--offset", type=int, default=0, help="从第几个成员开始分页（0-based，默认 0）")
-    show_col_parser.add_argument("--all", dest="show_all", action="store_true", help="返回全部成员（忽略 --limit）")
+    _add_action_view(show_col_parser)
     show_col_parser.set_defaults(func=cmd_show_collection)
 
     similar_parser = commands.add_parser(
@@ -151,15 +147,15 @@ def add_knowledge_base_subparser(
     similar_parser.add_argument("ref", nargs="?", default=None, help="已有动作节点 ref（与 --tags 二选一）")
     similar_parser.add_argument("--tags", default=None, help="直接传一段正向标签文本查重/找相似动作（与 ref 二选一）")
     similar_parser.add_argument("--min-sim", type=float, help="最低相似度（默认 0.40，查重 0.80）")
-    similar_parser.add_argument("--mode", choices=("similar", "diverse", "duplicate"), default="similar")
-    similar_parser.add_argument("--dedup-threshold", type=float, default=0.8, help="diverse 模式的结果间去重阈值")
-    similar_parser.add_argument("--compact", action="store_true")
+    similar_parser.add_argument("--mode", choices=("similar", "diverse", "duplicate"), default="similar",
+                                help="duplicate 默认将输入相似度下限提高到 0.80，展开用 --full")
+    _add_action_view(similar_parser)
     for field in ("source", "collection", "category"):
         similar_parser.add_argument(f"--{field}", action="append")
     similar_parser.add_argument("--max-sim", type=float, default=1.0, help="最高 Jaccard 相似度（默认 1.0）")
     similar_parser.add_argument("--limit", type=int, default=10, help="最多返回条数（默认 10）")
     similar_parser.add_argument("--cross-collection", action="store_true", help="排除与目标 ref 同属一个动作组的连拍帧")
-    similar_parser.add_argument("--all-sources", action="store_true")
+    similar_parser.add_argument("--all-sources", action="store_true", help=argparse.SUPPRESS)
     similar_parser.set_defaults(func=cmd_similar)
 
     status_parser = commands.add_parser(
@@ -169,6 +165,29 @@ def add_knowledge_base_subparser(
     )
     _add_common(status_parser)
     status_parser.set_defaults(func=cmd_status)
+
+
+def _add_action_view(parser: argparse.ArgumentParser) -> None:
+    parser.set_defaults(action_list=True)
+    parser.add_argument("--offset", type=int, default=0, help="从 0 起算，默认按代表项分页，--full 按原始结果分页")
+    parser.add_argument("--all", dest="show_all", action="store_true", help="取消条数和默认字符限制，仍遵守显式 --max-chars")
+    parser.add_argument("--session", help="同一选材任务复用会话名，跳过已返回的动作和变体。继续搜索时从 0 开始")
+    parser.add_argument("--exclude-ref", action="append", default=[], help="排除原始 ref 或对应视图路径，可重复指定")
+    parser.add_argument(
+        "--max-chars", type=int,
+        help=f"每页字符预算（默认 {DEFAULT_MAX_CHARS}），首条超限时仍保留全文和全部变体",
+    )
+    parser.add_argument("--full", action="store_true", help="关闭折叠，按原始命中逐条分页。--all --full 取所有页")
+    parser.add_argument(
+        "--fold-threshold", "--dedup-threshold", type=float, default=DEFAULT_FOLD_THRESHOLD,
+        help="候选之间的正向标签相似度达到该值时折叠，范围 (0, 1]，默认 %(default)s",
+    )
+    # Earlier agent scripts passed --compact. It no longer changes the result fields.
+    parser.add_argument("--compact", action="store_true", help=argparse.SUPPRESS)
+    parser.epilog = (
+        "默认按相似度折叠，variants 中仅返回 ref、similarity 和正向词 diff。两种模式都不返回负向词。"
+        "继续翻页时将 next_offset 传给 --offset，null 表示结束。"
+    )
 
 
 def cmd_import(args: argparse.Namespace) -> int:
@@ -184,15 +203,13 @@ def cmd_facets(args: argparse.Namespace) -> int:
 
 
 def cmd_search(args: argparse.Namespace) -> int:
-    def execute(config):
-        catalog = CatalogStore.from_config(config).open_current()
+    def execute(catalog, **view):
         has_classify = False if args.missing_classify else (True if args.classified_only else None)
         filters = ActionSearchFilters(
             source=args.source,
             collection=args.collection,
             category=args.category,
-            compact=args.compact,
-            offset=args.offset,
+            **view,
             phase=args.phase,
             species=args.species,
             cast=args.cast,
@@ -205,7 +222,6 @@ def cmd_search(args: argparse.Namespace) -> int:
             clothing=args.clothing,
             character_scope=args.character_scope,
             text=args.text,
-            limit=max(1, catalog.manifest.record_count) if args.show_all else args.limit,
             max_per_group=args.max_per_group,
             min_star=args.min_star,
             has_classify=has_classify,
@@ -237,9 +253,8 @@ def cmd_categories(args: argparse.Namespace) -> int:
 
 
 def cmd_related(args: argparse.Namespace) -> int:
-    return _run(args, lambda config: related_actions(
-        CatalogStore.from_config(config).open_current(), args.ref, by=args.by,
-        collection=args.collection, neighbors=args.neighbors, limit=args.limit, compact=args.compact,
+    return _run(args, lambda catalog, **view: related_actions(
+        catalog, args.ref, by=args.by, collection=args.collection, neighbors=args.neighbors, **view,
     ))
 
 
@@ -259,33 +274,23 @@ def cmd_collections(args: argparse.Namespace) -> int:
 
 
 def cmd_show_collection(args: argparse.Namespace) -> int:
-    return _run(
-        args,
-        lambda config: show_collection(
-            CatalogStore.from_config(config).open_current(),
-            args.ref,
-            limit=None if args.show_all else args.limit,
-            offset=args.offset,
-        ),
-    )
+    return _run(args, lambda catalog, **view: show_collection(catalog, args.ref, **view))
 
 
 def cmd_similar(args: argparse.Namespace) -> int:
     return _run(
         args,
-        lambda config: find_similar_actions(
-            CatalogStore.from_config(config).open_current(),
+        lambda catalog, **view: find_similar_actions(
+            catalog,
             ref=args.ref,
             tags=args.tags,
             min_sim=args.min_sim,
             max_sim=args.max_sim,
             mode=args.mode,
-            dedup_threshold=args.dedup_threshold,
             source=args.source,
             collection=args.collection,
             category=args.category,
-            compact=args.compact,
-            limit=args.limit,
+            **view,
             cross_collection=args.cross_collection,
             all_sources=args.all_sources,
         ),
@@ -309,8 +314,11 @@ def _add_common(parser: argparse.ArgumentParser) -> None:
 def _run(args: argparse.Namespace, operation) -> int:
     try:
         config = load_default_knowledge_base_config(args.config)
-        payload = operation(config)
-        _print_payload(payload, args.format, compact=getattr(args, "compact", False))
+        if getattr(args, "action_list", False):
+            _run_action_list(args, config, operation)
+        else:
+            payload = operation(config)
+            _write_text(serialize(payload, args.format, compact=args.kb_command == "show"))
         return 0
     except (FileNotFoundError, KeyError, TypeError, ValueError, ValidationError, OSError) as exc:
         logger.error("knowledge base command failed: %s", exc)
@@ -318,16 +326,33 @@ def _run(args: argparse.Namespace, operation) -> int:
         return 2
 
 
-def _print_payload(payload: dict[str, Any], output_format: str, *, compact: bool = False) -> None:
-    if output_format == "yaml":
-        text = yaml.safe_dump(payload, allow_unicode=True, sort_keys=False)
-    elif compact:
-        text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+def _run_action_list(args: argparse.Namespace, config: KnowledgeBaseConfig, operation) -> None:
+    max_chars = args.max_chars
+    if max_chars is not None and max_chars < 1:
+        raise ValueError("--max-chars 必须是正整数")
+    if max_chars is None and not args.show_all:
+        max_chars = DEFAULT_MAX_CHARS
+    with search_session(config, args.session) as seen:
+        catalog = CatalogStore.from_config(config).open_current()
+        payload = operation(
+            catalog, limit=None if args.show_all else args.limit, offset=args.offset,
+            full=args.full, fold_threshold=args.fold_threshold,
+            exclude_refs=tuple(args.exclude_ref), seen_refs=frozenset(seen) if seen is not None else None,
+        )
+        text, returned = render_action_page(
+            payload, args.format, max_chars=max_chars, session=args.session, seen=seen,
+        )
+        _write_text(text)
+        if seen is not None:
+            sys.stdout.flush()
+            seen.update(returned)
+
+
+def _write_text(text: str) -> None:
+    # Windows text streams expand LF to CRLF after page sizing, especially for YAML.
+    buffer = getattr(sys.stdout, "buffer", None)
+    if buffer is None:
+        sys.stdout.write(text)
     else:
-        text = json.dumps(payload, ensure_ascii=False, indent=2)
-    try:
-        print(text, end="" if text.endswith("\n") else "\n")
-    except UnicodeEncodeError:
-        sys.stdout.buffer.write(text.encode("utf-8"))
-        if not text.endswith("\n"):
-            sys.stdout.buffer.write(b"\n")
+        sys.stdout.flush()
+        buffer.write(text.encode("utf-8"))

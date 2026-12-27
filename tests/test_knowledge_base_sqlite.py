@@ -98,7 +98,7 @@ def test_sqlite_fts5_word_boundary_cjk_tier_and_empty_filtering(tmp_path: Path) 
     # 1. 英文词边界：搜 tea 不得命中 tears / tearing up，且同分时 new/ 排在 st_old 前面
     tea = search_actions(db, ActionSearchFilters(text="tea"))
     assert [r["ref"] for r in tea["results"]] == ["new/01_品茶静坐", "st_old/02_legacy_drink"]
-    assert "drinking tea" in tea["results"][0]["positive_preview"]
+    assert tea["results"][0]["positive"] == "1girl, sitting, drinking tea, teacup, table"
 
     # 2. 多词 AND
     multi = search_actions(db, ActionSearchFilters(text="sitting teacup"))
@@ -116,7 +116,7 @@ def test_sqlite_fts5_word_boundary_cjk_tier_and_empty_filtering(tmp_path: Path) 
 
     # 5. compact show 无需读盘且返回精简结构
     compact = show_action(db, "new/01_品茶静坐", compact=True)
-    assert compact["source_tier"] == "new"
+    assert compact["ref"] == "new/01_品茶静坐"
     assert "drinking tea" in compact["positive"]
     assert "item" not in compact
 
@@ -162,7 +162,7 @@ def test_junction_new_and_stn_collection_without_action_duplication(tmp_path: Pa
     # search 结果自动反挂所属 stn_* collection
     found = search_actions(db, ActionSearchFilters(text="tea"))
     assert found["results"][0]["ref"] == "new/20260922_01_坐姿喝茶"
-    assert found["results"][0]["collections"] == ["stn_20260922"]
+    assert found["results"][0]["memberships"] == [{"ref": "stn_20260922", "position": 1, "total": 3}]
 
     # collections & show-collection 正常工作
     cols = list_collections(db, kind="stn", text="喝茶")
@@ -228,7 +228,7 @@ def test_default_config_derives_from_local_yaml_and_cli_collections(tmp_path: Pa
     assert "item" not in shown
 
 
-def test_diversity_cap_star_ranking_and_preview_noise_filter(tmp_path: Path) -> None:
+def test_diversity_cap_star_ranking_and_complete_positive(tmp_path: Path) -> None:
     action_root = tmp_path / "actions"
     (action_root / "new").mkdir(parents=True)
     # 同一系列 4 帧（无 stn 也能按作品前缀打散）
@@ -256,11 +256,11 @@ def test_diversity_cap_star_ranking_and_preview_noise_filter(tmp_path: Path) -> 
     assert sum(1 for r in refs if "seriesA" in r) == 2
     assert refs[-1] == "new/20260501_low_1star"
 
-    # positive_preview 跳过画风/质量前缀
+    # 正向全文保留质量词，残留信息单独提示。
     series_item = next(r for r in res["results"] if "seriesA" in r["ref"])
-    assert series_item["positive_preview"].startswith("1girl, undressing")
-    assert "masterpiece" not in series_item["positive_preview"]
-    assert "ultra detailed" not in series_item["positive_preview"]
+    assert series_item["positive"].startswith("masterpiece, best quality, ultra detailed anime style, year 2024")
+    assert "style_noise" in series_item["hygiene_notes"]
+    assert "positive_preview" not in series_item
 
     # max_per_group=0 时关闭打散
     unbounded = search_actions(db, ActionSearchFilters(domain="body", limit=6, max_per_group=0))
@@ -301,8 +301,13 @@ def test_similar_hygiene_filters_normalized_dedup_prune_and_status(tmp_path: Pat
     assert res1.alias_group_count == 4
 
     db = CatalogStore.from_config(cfg).open_current()
-    # 验证 canonical 选择 st_body_neco 而非 st_select_neco
-    cat_hits = search_actions(db, ActionSearchFilters(text="cat ears"))
+    # 0.80 includes both four-tag variants under the five-tag representative.
+    default_hits = search_actions(db, ActionSearchFilters(text="cat ears"))
+    first = default_hits["results"][0]
+    assert first["ref"] == "new/20260501_cat_sit_5star"
+    assert {v["ref"] for v in first["variants"]} == {"st_body_neco/01_cat", "st_select_neco/01_cat"}
+    # At 1.0 only identical normalized positive sets collapse.
+    cat_hits = search_actions(db, ActionSearchFilters(text="cat ears", fold_threshold=1.0))
     cat_refs = [r["ref"] for r in cat_hits["results"]]
     assert "st_body_neco/01_cat" in cat_refs
     assert "st_select_neco/01_cat" not in cat_refs
@@ -325,7 +330,8 @@ def test_similar_hygiene_filters_normalized_dedup_prune_and_status(tmp_path: Pat
     sim_by_ref = find_similar_actions(db, ref="new/20260501_cat_sit_5star", min_sim=0.50)
     assert sim_by_ref["results"][0]["ref"] == "st_body_neco/01_cat"
     assert sim_by_ref["results"][0]["similarity"] == 0.8
-    assert sim_by_ref["results"][0]["only_in_query"] == ["smile"]
+    assert sim_by_ref["results"][0]["positive"] == "1girl, cat ears, sitting, tail"
+    assert sim_by_ref["results"][0]["variants"][0]["ref"] == "st_select_neco/01_cat"
 
     sim_by_tags = find_similar_actions(db, tags="1.3::1girl::, cat_ears, sitting, tail, smile", min_sim=0.95)
     assert [r["ref"] for r in sim_by_tags["results"]] == ["new/20260501_cat_sit_5star"]
