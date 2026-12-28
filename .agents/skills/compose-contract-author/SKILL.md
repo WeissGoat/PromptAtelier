@@ -56,10 +56,11 @@ description: >-
 | `uv run tm-core contract generate <id> --artist <ref> [--frames f01,f05] [--nt 1] [--dry-run] [--wait] [--allow-locked]` | 按契约帧出图；草稿可用。`--dry-run` 预检不花额度且已自动剥离 vibe base64；去掉 `--dry-run` 提交后台任务（同渲染后端自动 FIFO 排队，默认保护锁定帧） |
 | `uv run tm-core contract job <任务id> [--wait] [--timeout 1800]` | 查出图进度和结果；超时返回 `wait_timed_out/still_running`，切勿重提，也无需手写轮询脚本 |
 | `uv run tm-core contract results <id> [--frames f01] [--all]` / `contract review <id> --sheets` | `results` 的每帧 `linked` 另列来源图、原始轮次及失败或取消项。可直接查图，无需重新生成。换号、新增帧不继承。默认复核和本地状态只统计本契约，详见 `compose-contract-review` Skill |
-| `uv run tm-core kb facets` / `kb search [--source new] [--cast …] [--pose …] [--text "词"] [--limit 10]` | 搜索直接给完整正向词、分类、组内位置和质量提醒。省略 `--source` 同搜 `new`、`legacy`。可用 `--clean-only` 过滤旧语法和画风残留。 |
-| `uv run tm-core kb similar <ref> --cross-collection --min-sim 0.40 --fold-threshold 0.80` | `--min-sim` 控制输入与候选的匹配下限，结果少可降到 0.35。`--fold-threshold` 控制候选间折叠，调高可少折叠。查重用 `--mode duplicate --full`。 |
+| `uv run tm-core kb facets` / `kb search ["词"] [--source new] [--cast …] [--pose …] [--text "词"] [--limit 10]` | 位置关键词与 `--text` 合并，所有词均须命中。零命中时保留核心动作或道具，逐步减少次要词再查。`--cast` 支持 `1girl`、`"1boy 2girls"`、`2boys2girls` 等别名。省略 `--source` 同搜 `new`、`legacy`。可用 `--clean-only` 过滤旧语法和画风残留。 |
+| `uv run tm-core kb show <ref1> [<ref2> …]` | 核对正向全文、分类和组内位置，普通查询省略负向词。多个输入固定读 `results`，动作组和分类路径会按原始 ref 去重并保留首次出现顺序。检查 `missing`，登记实际入选的原始 ref。仅排查源文件时加 `--raw`。 |
+| `uv run tm-core kb similar <ref> --cross-collection --min-sim 0.40 --fold-threshold 0.80` | **已有好参考想扩多种体位/构图变体、或连续重出崩构图换骨架时优先用**。`--min-sim` 控制输入与候选的匹配下限，结果少可降到 0.35。`--fold-threshold` 控制候选间折叠，调高可少折叠。查重用 `--mode duplicate --full`。 |
 | `uv run tm-core kb categories` / `kb collections` / `kb search --collection <组> --category <分类目录>` | 按组或分类找动作，同时指定时取交集。要精确姿势请加 `--pose`，不能从目录名推断。 |
-| `uv run tm-core kb related <ref> --by category` / `--by collection` / `--neighbors 2 --full` | 反查同分类、同组或相邻位置。跨组重复时用 `--collection <组>` 限定。`kb show-collection <组> --all --full` 逐位置核对原顺序和空缺。 |
+| `uv run tm-core kb related <ref> --by category` / `--by collection` / `--neighbors 2 --full` | **命中高星动作后顺藤摸瓜看同分类其他写法、同动作组或前后衔接帧**。跨组重复时用 `--collection <组>` 限定。`kb show-collection <组> --all --full` 逐位置核对原顺序和空缺。 |
 
 **查看变体再选材**。`search`、`similar`、`related`、`show-collection` 默认按正向标签相似度 ≥ 0.80 折叠。代表项的 `positive` 是全文。`variants` 仅含 `ref`、相对代表项的 `similarity` 和正向词 `diff`（`added`、`removed`、`order_changed`）。空差异不保证分类相同。选中变体用 `kb show <变体ref>` 核对独立正向词和分类，登记变体自己的 ref。`--full` 逐条展开当前页，`--all --full` 取全部。两种模式都省略负向词。
 
@@ -69,7 +70,7 @@ description: >-
 
 `show`、`generate`、`results`、`review`、`pack-review` 支持 `--section f11-f20`。单独用 `--frames f11-f20` 仍会在 f20 处停止。三个局部写入命令可用 `--expected-hash` 校验普通 `show` 返回的整份契约 `file_hash`，其他段改动也会使它失效。
 
-`--config` 默认取 `$TAGS_MACHINE_CONFIG`，再找 `configs/local.yaml`、`configs/cloud.yaml`。契约文件在 `<design_root>/动作改2/contracts/<id>.md`。`tm-core kb` 命令无需手动传 `--config`，自动按 `$TAGS_MACHINE_KB_CONFIG` → `configs/knowledge_base.yaml` → `configs/local.yaml` 推导并查询本地 SQLite 索引（未构建或素材库大更新后运行一次 `uv run tm-core kb import`）。
+契约命令省略 `--config` 时先取 `TAGS_MACHINE_CONFIG`，再查 `configs/local.yaml`、`configs/cloud.yaml`。契约文件在 `<design_root>/动作改2/contracts/<id>.md`。`tm-core kb` 默认按 `TAGS_MACHINE_KB_CONFIG`、`configs/knowledge_base.yaml`、`TAGS_MACHINE_CONFIG`、默认应用配置查找。可显式传 `--config configs/local.yaml`。`configs/` 下应用配置的相对路径以项目根目录为准，专用 KB 配置以 YAML 所在目录为准。从仓库外执行时传配置文件绝对路径。未构建或素材库大更新后运行 `uv run tm-core kb import`。
 在**自由或跨组编排**、**新增涉及新体位、道具、互动或构图的帧**、**审图后反复偏离，准备换构图**时先查 KB。局部修词无需全搜。`kb status` 可查索引状态。默认只收录 `new/`、`legacy/` 中存在 `classify.yaml` 的原始节点，动作组和分类由视图关联。用 `categories`、`memberships` 查看来源关系，按 `position` 找组内位置。跨组复用写 `source: new/...` 或 `source: legacy/...`，融合改造写 `source: custom` 并把原始 ref 列入 `inspired_by`。主组内同一动作多次出现时用 `contract context` 返回的 `#序号` 或成员路径。旧视图路径先用 `kb show` 换算，完整规则见[知识库说明](../../../docs/knowledge_base_readme.md)。
 命令输出统一是 UTF-8 的 JSON（要求 prompt 是 Markdown）；在 PowerShell 里中文乱码时先设 `$OutputEncoding = [Console]::OutputEncoding = [Text.UTF8Encoding]::new()`。
 

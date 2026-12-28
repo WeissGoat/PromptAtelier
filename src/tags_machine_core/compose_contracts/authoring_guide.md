@@ -45,13 +45,15 @@
   3. **审图后同帧构图/体位反复抽偏、准备换骨架重写**时（触发连续 3 轮出图熔断前，优先去库里找已验证的稳定动作骨架）。
   - 日常单帧局部微调（改表情、加气泡、调权重、修局部穿帮）**无需**每次查 KB，避免拖慢节奏。
 - **推荐检索路径**：
-  - 用 `uv run tm-core kb facets` 查看条件，再用 `uv run tm-core kb search --cast solo --pose standing --text "umbrella"`。可指定 `--source new` 或 `--source legacy`。列表直接提供完整 `positive`、`classification`、`character_scope`、`clothing_state`、`categories`、`memberships`，检查 `hygiene_notes` 并清理旧权重与画风词。
+  - 用 `uv run tm-core kb facets` 查看条件，再用 `uv run tm-core kb search --cast solo --pose standing --text "umbrella"`。省略 `--source` 时同时查 `new` 和 `legacy`。`--cast` 兼容 `1girl`、`"1boy 2girls"`、`2boys2girls` 等别名。检查输出的 `warnings` 和 `hygiene_notes`。
+  - 位置关键词与 `--text` 合并，所有词均须命中。`total` 为 0 时，保留核心动作或道具，逐步减少次要词再查。`total` 大于 0 且 `remaining` 为 0 时，检查会话和排除条件。数量、字符预算只限制当页输出。
+  - 列表和普通 `kb show` 均提供完整 `positive`、`classification`、`character_scope`、`clothing_state`、`categories`、`memberships`，省略负向词。用 `kb show <ref1> <ref2> …` 批量核对。传多个参数时始终读取 `results`，按原始 ref 去重并保留首次出现顺序。检查 `missing` 后登记实际原始 ref。仅排查源文件时使用 `--raw`。
   - 四种动作列表默认按候选间正向标签相似度 ≥ 0.80 折叠，`--fold-threshold 0.90` 可少折叠。`variants` 仅有 `ref`、相对代表项的 `similarity` 和正向词 `diff`。`added`、`removed` 从代表项指向变体，保留权重差异，仅顺序变化有 `order_changed`。不要根据空的 `diff` 推断分类一致。选中变体时用 `kb show <变体ref>` 核对实际正向词和分类。`--full` 展开当前页，`--all --full` 取全部，两种模式都省略负向词。
   - 普通搜索先折叠，再把每组前 2 个代表项排在前面，`--max-per-group 0` 可关闭该排序。每页默认 `--max-chars 8000`，首条超限也保留完整正文和变体。普通翻页把返回的 `next_offset` 传给 `--offset`，`null` 表示当前条件已看完。
-  - 多轮选材从第一轮起在同一任务内复用 `--session <契约ID-段落-轮次>`，同一会话跨关键词、分类和列表命令跳过已展示的动作及变体。`next_offset` 为 0 时直接重复命令，避免另加偏移。`--exclude-ref <ref>` 可重复指定，手动排除仅本次生效。核对相邻镜头或整个动作组时，省略会话和排除条件。详见[分页和会话说明](../../../docs/knowledge_base_readme.md#同一条件翻页)。
-  - 找替代构图用 `kb similar <ref> --cross-collection --min-sim 0.40 --fold-threshold 0.80`。`--min-sim` 控制输入与候选的匹配下限，结果少可降到 0.35 或去掉跨组限制。`--fold-threshold` 只影响命中后的分组。查重用 `--mode duplicate --full`。只有少量关键词时先用 `search`。
+  - **多轮选材防重复**：同一幕或同一扩帧任务从第一轮起复用 `--session <契约ID-段落-轮次>`，换关键词、改查 `similar` 或 `related` 时都沿用同一会话名，自动跳过已看过的动作与变体。`next_offset` 为 0 时直接重复命令，避免另加偏移。`--exclude-ref <ref>` 可重复指定，手动排除仅本次生效。核对相邻镜头或整个动作组时，省略会话和排除条件。详见[分页和会话说明](../../../docs/knowledge_base_readme.md#同一条件翻页)。
+  - **扩充同类体位 / 换替代构图**：先命中一条高星参考，再跑 `kb similar <ref> --cross-collection --min-sim 0.40 --fold-threshold 0.80`（如用户要求“多给几种双飞体位”或“再找几种剖面图写法”）。`--min-sim` 控制输入与候选的匹配下限，结果少可降到 0.35 或去掉跨组限制。`--fold-threshold` 只影响命中后的分组。查重用 `--mode duplicate --full`。只有少量关键词时先用 `search`。
   - 看 `kb categories --cast solo` 和 `kb collections` 找到合适的目录或组。用 `kb search --collection <组> --category <分类目录>` 取交集，任一条件均可单独使用。目录名称可能包含合并分类，姿势、场景等按 `classification` 核实。
-  - 用 `kb related <ref> --by category`、`--by collection`、`--neighbors 2 --full` 探索同类、同组或相邻位置。`memberships` 保留全部出现位置。需要逐位置核对时用 `kb show-collection <组> --all --full`，包含未收录位置与重复帧。契约主组仅支持 `st_*`、`stn_*`，实际序号以 `contract context <id> --summary` 为准。
+  - **顺藤摸瓜找前后衔接或同分类写法**：命中满意动作后，用 `kb related <ref> --by category` 找同分类其他骨架，用 `kb related <ref> --by collection` / `--neighbors 2 --full` 看该动作在原组内的前后衔接帧。`memberships` 保留全部出现位置。需要逐位置核对时用 `kb show-collection <组> --all --full`，包含未收录位置与重复帧。契约主组仅支持 `st_*`、`stn_*`，实际序号以 `contract context <id> --summary` 为准。
 - **命中后的落盘方式**：直接采用库中某动作作为本帧骨架时，将节点 `ref` 写入 `source:`（照常按当前剧情改词、不改源节点、不挤占 `max_new_frames`）；融合多动作或大幅原创时写 `source: custom`，并在 `inspired_by:` 记录参考动作 `ref`。
 
 ## 写提示词前必读的 Skill

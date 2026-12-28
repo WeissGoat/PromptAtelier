@@ -7,9 +7,9 @@ import yaml
 
 from tags_machine_core.cli import main
 from tags_machine_core.knowledge_base import (
-    ActionSearchFilters, CatalogStore, catalog_status, find_similar_actions, import_catalog,
+    ActionSearchFilters, CatalogStore, build_facets, catalog_status, find_similar_actions, import_catalog,
     list_categories, load_default_knowledge_base_config, related_actions, search_actions,
-    show_action, show_collection,
+    show_action, show_actions, show_collection,
 )
 from tests.knowledge_base_fixtures import write_action
 
@@ -72,10 +72,15 @@ def test_sources_and_derived_relations(library):
     cfg, db = library
     status = catalog_status(cfg)
     assert status["record_count"] == 6
-    assert status["stats"]["searchable_count"] == 5
+    assert status["stats"]["searchable_count"] == 6
+    assert status["stats"]["canonical_count"] == 5
+    assert "new_missing_classify" not in status["stats"]
     assert status["stats"]["unmapped_members"] == 1
     assert status["skipped_unclassified"] == {"new": 1, "legacy": 1}
     assert status["stats"]["category_count"] == 3
+    facets = build_facets(db)
+    assert facets["record_count"] == 6
+    assert facets["facets"]["source"] == {"legacy": 3, "new": 3}
     assert show_action(db, "new/no_category", compact=True)["categories"] == []
     for ref in ["new/unclassified", "legacy/unclassified", "st_not_source/01_unrelated"]:
         with pytest.raises(KeyError):
@@ -94,6 +99,30 @@ def test_sources_and_derived_relations(library):
     assert [m["action_ref"] for m in show_collection(db, "st_demo", full=True)["items"]] == [
         "legacy/a", "legacy/b", "legacy/c", "legacy/a",
     ]
+
+
+def test_batch_show_keeps_input_shape_and_deduplicates_original_refs(library, capsys):
+    cfg, db = library
+    capsys.readouterr()
+    assert main(["kb", "show", "legacy/a", "legacy/a"]) == 0
+    repeated = json.loads(capsys.readouterr().out)
+    assert repeated["schema"] == "tags-machine-core.action-show-batch/v1"
+    assert (repeated["requested_count"], repeated["returned_count"]) == (2, 1)
+    assert repeated["results"][0]["ref"] == "legacy/a"
+
+    # The two different originals are prompt aliases, but remain distinct sources.
+    inputs = ["story2/01_alias", "new/copy", "legacy/a", "st_demo/01_first",
+              "pn_legacy_standing\\one", "./new/copy", "new/missing", "legacy/b"]
+    memory = CatalogStore.from_config(cfg).load_current().model_copy(update={"db_path": None})
+    for catalog in (db, memory):
+        for compact in (True, False):
+            result = show_actions(catalog, inputs, compact=compact)
+            assert result["requested_count"] == len(inputs)
+            assert result["returned_count"] == 3
+            assert result["missing"] == ["new/missing"]
+            refs = [r["ref"] if compact else r["item"]["ref"] for r in result["results"]]
+            assert refs == ["legacy/a", "new/copy", "legacy/b"]
+            assert all("schema" not in r for r in result["results"])
 
 
 def test_scope_before_dedup_and_neighbors(library):

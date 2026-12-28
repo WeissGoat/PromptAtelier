@@ -164,8 +164,11 @@ def _check_payload(payload):
         for element in payload:
             _check_payload(element)
     if isinstance(payload, dict):
-        assert not ({"negative", "positive_preview", "aliases", "alias_group", "canonical_ref",
-                     "score", "query_similarity", "source", "id"} & payload.keys())
+        forbidden = {
+            "positive_preview", "aliases", "alias_group", "canonical_ref",
+            "score", "query_similarity", "source", "id", "negative", "negative_text",
+        }
+        assert not (forbidden & payload.keys())
         assert all("hash" not in key for key in payload)
         for element in payload.values():
             _check_payload(element)
@@ -215,6 +218,7 @@ def test_cli_two_views_all_queries(library, capsys):
         assert all("variants" not in r for r in full)
         assert run(*args, "--full", "--offset", "1", "--limit", "1") == full[1:2]
     assert run("show", "stn_book/02_b")[0]["positive"] == "1.5::tea::, window, tree, rain, sun"
+    assert [r["ref"] for r in run("show", "stn_book/02_b", "new/b", "new/a")] == ["new/b", "new/a"]
     assert run("search", "--compact") == run("search")
     assert len(run("search", "--fold-threshold", "1")) == 3
     assert len(run("similar", "--tags", "tea, tree", "--mode", "duplicate", "--min-sim", "0.4", "--full")) == 4

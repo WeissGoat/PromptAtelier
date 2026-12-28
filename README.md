@@ -296,6 +296,8 @@ uv run --frozen python -m tools.legacy_migration sync-action-meta `
 
 [动作知识库使用说明](docs/knowledge_base_readme.md)介绍双源索引与契约检索。用 `uv run tm-core kb import` 收录 `new/`、`legacy/` 中有 `classify.yaml` 的原始动作。用 `kb categories` 和 `kb collections` 找视图，`kb search --collection <组> --category <分类目录>` 查交集。默认按 `--fold-threshold 0.80` 折叠相似动作，变体仅附原始 ref、相似度和正向词差异。`--full` 展开当页。两种模式均返回完整正向词与分类，省略负向词。逐位置核对用 `kb related <ref> --neighbors 2 --full`。
 
+`kb search` 的所有关键词必须同时命中，零命中时可以减少次要词再查。`kb show <ref1> <ref2>` 批量返回原始动作，按原始 ref 去重并保留首次出现顺序。普通单条和批量详情都省略负向词。
+
 普通搜索先折叠，再优先展示每组前 2 个代表项。动作列表默认每页 `--max-chars 8000`，按 `next_offset` 翻页。多轮选材可在不同查询中复用 `--session <任务名>`，已返回的动作和变体会自动跳过。可重复传 `--exclude-ref <ref>`。详见[分页与会话](docs/knowledge_base_readme.md#同一条件翻页)。
 
 `audit-legacy-tags` 用于迁移前预检，可以扫描单个 `tags.txt`、单个旧节点目录或一个旧节点根目录；它只读源目录，不会生成 `meta.yaml` / `node.yaml`。报告里的 `summary` 会统计 `ok`、`needs_review`、`errors` 和 issue code 数量；`items` 会列出每个旧节点的迁移风险，例如 character 的 `unclassified`、action 的默认 `character_scope`、疑似混入角色外观词、旧扩展字段是否只归档不执行。

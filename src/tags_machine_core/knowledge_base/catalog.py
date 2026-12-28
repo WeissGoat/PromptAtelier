@@ -53,6 +53,16 @@ def _item_classify_tokens(item: ActionCatalogItem) -> str:
     return clean_fts_text(" ".join(parts))
 
 
+def action_search_fields(item: ActionCatalogItem) -> tuple[str, str, str]:
+    """Use the same searchable text for SQLite indexing and in-memory queries."""
+    description = item.action.description
+    if is_boilerplate_description(description):
+        description = None
+    name = " ".join(p for p in (item.id, item.action.name, description) if p)
+    positive = " ".join(item.action.positive_terms) or item.action.positive_text
+    return clean_fts_text(name), clean_fts_text(positive), _item_classify_tokens(item)
+
+
 def _item_facet_rows(item: ActionCatalogItem) -> list[tuple[str, str, str]]:
     rows: list[tuple[str, str, str]] = []
     seen: set[tuple[str, str]] = set()
@@ -346,11 +356,8 @@ def _write_sqlite_catalog(
         facet_rows = []
         fts_rows = []
         for item in items:
-            desc_clean = None if is_boilerplate_description(item.action.description) else item.action.description
-            name_fts = clean_fts_text(" ".join(p for p in (item.id, item.action.name, desc_clean) if p))
             pos_text = item.action.positive_text or ", ".join(item.action.positive_terms)
-            pos_fts = clean_fts_text(" ".join(item.action.positive_terms) or pos_text)
-            cls_fts = _item_classify_tokens(item)
+            name_fts, pos_fts, cls_fts = action_search_fields(item)
             item_json = json.dumps(item.model_dump(by_alias=True, mode="json"), ensure_ascii=False, separators=(",", ":"))
 
             action_rows.append(

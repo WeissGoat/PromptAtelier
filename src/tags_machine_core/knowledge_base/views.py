@@ -107,7 +107,11 @@ def retain_aliases(config: KnowledgeBaseConfig, items: dict[str, ActionCatalogIt
     if not (config.catalog_dir / "current.json").is_file():
         return
     previous = CatalogStore.from_config(config).open_current()
-    if not isinstance(previous, CatalogDatabase) or Path(previous.manifest.action_root) != config.action_root:
+    if (
+        not isinstance(previous, CatalogDatabase)
+        or os.path.normcase(os.path.normpath(previous.manifest.action_root))
+        != os.path.normcase(os.path.normpath(str(config.action_root)))
+    ):
         return
     with closing(previous.connect()) as conn:
         if not previous.manifest.relation_version:

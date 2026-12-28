@@ -346,7 +346,8 @@ class ContractValidator(Protocol):
 | `contract check <id>` | 解析 + 校验，输出 issues（JSON） |
 | `contract results <id> [--frames] [--artist] [--current-only] [--all]` | 每帧出图状态（有图 / 缺图 / 只有旧图 / 最近一次失败 / 排队）、最新一轮的图、轮次、失败原因 |
 | `contract review <id> [--sheets]` | 出图复核：代表图、PNG 元数据检查、连续性校验结果、待办；`--sheets` 生成联系表 |
-| `kb search`、`kb show <ref>` | 用 `--source`、`--collection`、`--category` 和属性组合检索。默认折叠，`--full` 展开当前页，两种模式都返回完整正向词、完整分类与关系，省略负向词和哈希。`variants` 只有 `ref`、相对代表项的 `similarity` 和正向 `diff`。用变体自己的 ref 核对详情和登记来源 |
+| `kb search [关键词] [--text 词]` | 用 `--source`、`--collection`、`--category` 和属性组合检索。所有词须同时命中，零命中时保留核心词逐步减少次要词。默认折叠，`--full` 展开。两种模式均返回完整正向词、分类与关系，省略负向词和哈希。`variants` 仅含 `ref`、`similarity` 和正向 `diff` |
+| `kb show <ref1> [<ref2> …]` | 普通详情省略负向词。传多个参数时固定返回批量结构，`results` 按原始 ref 去重并保留首次出现顺序，`missing` 列出缺失项。用变体自己的原始 ref 登记来源。排查源文件时才加 `--raw` |
 | `kb search --session <任务名> --exclude-ref <ref> --max-chars 8000` | 普通搜索先折叠，再优先展示每组前 2 个代表。可重复指定排除项。四种动作列表默认每页 8000 字符。按 `next_offset` 传入 `--offset` 翻页。同一选材任务跨命令复用会话，已展示的动作和变体自动跳过，0 表示继续，`null` 表示当前条件已查完。核对组序时省略会话和排除项 |
 | `kb categories`、`kb collections`、`kb show-collection <组> --all --full` | 发现分类和动作组，完整查看重复位置和空缺 |
 | `kb related <ref> --neighbors 2 --full`、`kb similar <ref> --min-sim 0.40 --fold-threshold 0.80` | 按位置核对衔接或寻找相似动作。`--min-sim` 过滤输入与候选的相似度，`--fold-threshold` 控制各列表中候选之间的折叠阈值 |

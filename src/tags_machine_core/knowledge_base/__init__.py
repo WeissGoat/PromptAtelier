@@ -14,6 +14,7 @@ from .query import (
     related_actions,
     search_actions,
     show_action,
+    show_actions,
     show_collection,
 )
 
@@ -35,5 +36,6 @@ __all__ = [
     "load_knowledge_base_config",
     "search_actions",
     "show_action",
+    "show_actions",
     "show_collection",
 ]

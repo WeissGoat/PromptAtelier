@@ -23,7 +23,7 @@ from .query import (
     list_collections,
     related_actions,
     search_actions,
-    show_action,
+    show_actions,
     show_collection,
 )
 
@@ -70,7 +70,8 @@ def add_knowledge_base_subparser(
         "character-scope",
     ):
         search_parser.add_argument(f"--{field}", action="append")
-    search_parser.add_argument("--text")
+    search_parser.add_argument("query", nargs="*", help="和 --text 合并查询，每个关键词都必须命中")
+    search_parser.add_argument("--text", help="多个关键词取交集，零命中时可手动减少次要词再查")
     search_parser.add_argument("--limit", type=int, default=10)
     _add_action_view(search_parser)
     search_parser.add_argument(
@@ -88,9 +89,9 @@ def add_knowledge_base_subparser(
     search_parser.add_argument("--include-empty", action="store_true")
     search_parser.set_defaults(func=cmd_search)
 
-    show_parser = commands.add_parser("show", parents=parents, help="Show one exact action ref")
+    show_parser = commands.add_parser("show", parents=parents, help="Show one or more exact action refs")
     _add_common(show_parser)
-    show_parser.add_argument("ref")
+    show_parser.add_argument("ref", nargs="+", help="传多个 ref 时固定返回批量结构，按原始 ref 去重并保留首次出现顺序")
     show_parser.add_argument("--raw", action="store_true", help="Read and return full raw YAML/tags.txt from disk")
     show_parser.set_defaults(func=cmd_show)
 
@@ -205,6 +206,10 @@ def cmd_facets(args: argparse.Namespace) -> int:
 def cmd_search(args: argparse.Namespace) -> int:
     def execute(catalog, **view):
         has_classify = False if args.missing_classify else (True if args.classified_only else None)
+        text_parts = [part.strip() for part in (args.query or []) if part and part.strip()]
+        if args.text and args.text.strip():
+            text_parts.append(args.text.strip())
+        merged_text = " ".join(text_parts) or None
         filters = ActionSearchFilters(
             source=args.source,
             collection=args.collection,
@@ -221,7 +226,7 @@ def cmd_search(args: argparse.Namespace) -> int:
             flags=args.flags,
             clothing=args.clothing,
             character_scope=args.character_scope,
-            text=args.text,
+            text=merged_text,
             max_per_group=args.max_per_group,
             min_star=args.min_star,
             has_classify=has_classify,
@@ -237,7 +242,7 @@ def cmd_search(args: argparse.Namespace) -> int:
 def cmd_show(args: argparse.Namespace) -> int:
     return _run(
         args,
-        lambda config: show_action(
+        lambda config: show_actions(
             CatalogStore.from_config(config).open_current(),
             args.ref,
             compact=not args.raw,
@@ -306,7 +311,7 @@ def _add_common(parser: argparse.ArgumentParser) -> None:
         "--config",
         type=Path,
         default=None,
-        help="知识库配置文件；省略时按 $TAGS_MACHINE_KB_CONFIG -> configs/knowledge_base.yaml -> configs/local.yaml 自动推导",
+        help="知识库配置或应用配置。省略时按 $TAGS_MACHINE_KB_CONFIG、configs/knowledge_base.yaml、$TAGS_MACHINE_CONFIG、默认应用配置查找",
     )
     parser.add_argument("--format", default="json", choices=("json", "yaml"))
 

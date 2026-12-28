@@ -151,13 +151,18 @@ class KnowledgeBaseConfig(BaseModel):
         return roots, issues
 
 
-def load_knowledge_base_config(path: str | Path) -> KnowledgeBaseConfig:
-    config_path = _lexical_abspath(Path(path).expanduser())
+def load_knowledge_base_config(path: str | Path, *, cwd: Path | None = None) -> KnowledgeBaseConfig:
+    # The caller's directory locates the file only. Values inside the file must
+    # resolve identically for --config, environment variables and discovery.
+    config_path = _resolve_config_path(path, cwd or Path.cwd(), "config")
     with config_path.open("r", encoding="utf-8") as stream:
         raw = yaml.safe_load(stream) or {}
     if not isinstance(raw, dict):
         raise TypeError(f"knowledge base config must be a YAML mapping: {config_path}")
     base_dir = config_path.parent
+    if _looks_like_app_config(raw):
+        project = base_dir.parent if base_dir.name.casefold() == "configs" else base_dir
+        return _derive_from_app_config_raw(config_path, raw, base=project)
     action_root = _resolve_config_path(raw.get("action_root"), base_dir, "action_root")
     catalog_dir = _resolve_config_path(raw.get("catalog_dir"), base_dir, "catalog_dir")
     payload = dict(raw)
@@ -175,42 +180,51 @@ def load_default_knowledge_base_config(
     cwd: Path | None = None,
 ) -> KnowledgeBaseConfig:
     """按显式路径 -> 环境变量 -> configs/knowledge_base.yaml -> 应用配置自动推导加载 KB 配置。"""
-    if config_path is not None:
-        return load_knowledge_base_config(config_path)
-
     base = _lexical_abspath(cwd or Path.cwd())
+    if config_path is not None:
+        return load_knowledge_base_config(config_path, cwd=base)
+
     env_kb = os.environ.get(KB_CONFIG_ENV_VAR, "").strip()
     if env_kb:
-        return load_knowledge_base_config(Path(env_kb))
+        return load_knowledge_base_config(env_kb, cwd=base)
 
     for rel in DEFAULT_KB_CONFIGS:
         candidate = base / rel
         if candidate.is_file():
             return load_knowledge_base_config(candidate)
 
-    return _derive_from_app_config(base)
-
-
-def _derive_from_app_config(base: Path) -> KnowledgeBaseConfig:
-    app_config_candidates: list[Path] = []
     env_app = os.environ.get(APP_CONFIG_ENV_VAR, "").strip()
     if env_app:
-        app_config_candidates.append(Path(env_app))
-    app_config_candidates.extend(base / rel for rel in DEFAULT_APP_CONFIGS)
+        candidate = _resolve_config_path(env_app, base, APP_CONFIG_ENV_VAR)
+        if candidate.is_file():
+            return load_knowledge_base_config(candidate)
 
-    app_config_path = next((p for p in app_config_candidates if p.is_file()), None)
-    if app_config_path is None:
-        raise FileNotFoundError(
-            "未找到知识库配置（configs/knowledge_base.yaml）或应用配置（configs/local.yaml），"
-            "请通过 --config 指定知识库配置文件"
-        )
+    for rel in DEFAULT_APP_CONFIGS:
+        candidate = base / rel
+        if candidate.is_file():
+            return load_knowledge_base_config(candidate)
+    raise FileNotFoundError(
+        "未找到知识库配置（configs/knowledge_base.yaml）或应用配置（configs/local.yaml），"
+        "请通过 --config 指定知识库配置文件"
+    )
 
-    with app_config_path.open("r", encoding="utf-8") as stream:
-        raw = yaml.safe_load(stream) or {}
-    if not isinstance(raw, dict):
-        raise TypeError(f"app config must be a YAML mapping: {app_config_path}")
 
+def _looks_like_app_config(raw: dict[str, object]) -> bool:
+    if raw.get("schema") == KNOWLEDGE_BASE_SCHEMA or raw.get("action_root"):
+        return False
+    legacy = raw.get("legacy")
+    return isinstance(legacy, dict) and bool(legacy.get("design_root"))
+
+
+def _derive_from_app_config_raw(
+    app_config_path: Path,
+    raw: dict[str, object],
+    *,
+    base: Path,
+) -> KnowledgeBaseConfig:
     legacy = raw.get("legacy") or {}
+    if not isinstance(legacy, dict):
+        legacy = {}
     design_root_raw = legacy.get("design_root")
     if not design_root_raw:
         raise ValueError(f"应用配置缺少 legacy.design_root，无法自动推导动作库路径: {app_config_path}")
@@ -218,6 +232,8 @@ def _derive_from_app_config(base: Path) -> KnowledgeBaseConfig:
     action_root = _lexical_abspath(design_root / "动作改2")
 
     runtime = raw.get("runtime") or {}
+    if not isinstance(runtime, dict):
+        runtime = {}
     cache_dir_raw = runtime.get("cache_dir") or "cache"
     cache_dir = _resolve_config_path(cache_dir_raw, base, "runtime.cache_dir")
     catalog_dir = _lexical_abspath(cache_dir / "action_catalog")

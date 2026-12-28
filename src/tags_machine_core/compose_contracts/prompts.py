@@ -206,6 +206,8 @@ def render_tools_prompt(
             f"2. `{cli} contract show {contract_id}{config_arg}` 看请求和已写的帧；`{cli} contract context {contract_id} --summary{config_arg}` 看角色/素材与主动作组结构，"
             f"再用 `--members 1-20` 分段取提示词（避免一次取全组被截断）。需要跨组借用其他 `st_*` / `stn_*` 动作组时用 `{cli} contract action-group <组ref> --summary{config_arg}` 与 `--members` 分段查阅。已写的帧多时用 `--summary` / `--frames f01-f30` 分段看。",
             f"3. 在对话中提出创作方案并等待用户确认（遇到自由/跨组编排、新增含新体位/道具/构图的 `custom` 帧，或大改骨架时，先用 `{cli} kb search` 查正向全文和分类。默认按候选间相似度折叠（`--fold-threshold 0.80`），`variants[].diff` 只比较正向词。用 `--full` 展开当页，两种模式都省略负向词。选中变体时使用其自身 ref。用 `{cli} kb categories` 和 `{cli} kb collections` 找目录和组，按需交叉指定 `--category` 和 `--collection`。用 `{cli} kb related <ref> --neighbors 2 --full` 看相邻动作，`{cli} kb show <变体ref>` 核对变体正向词和分类。跨组采用 `new/...` 或 `legacy/...` 原始 ref，主组重复位置写 `#序号` 或成员路径，纯原创或融合多动作写 `source: custom` 并在 `inspired_by` 列参考）。确认后写计划区，并按目标格式读完对应提示词 Skill（`nai45-prompt` / `nai5-prompting`）再逐帧拼词。",
+            "   `kb search` 要求全部关键词命中。`total` 为 0 时保留核心动作，减少次要词后重查。"
+            "普通 `kb show` 省略负向词。传多个 ref 时读取按原始 ref 去重的 `results`，同时检查 `missing`。",
             "   普通搜索先折叠，再优先展示每组 2 个代表。多轮选材从第一轮起复用 `--session <契约ID-段落-轮次>`，已展示的动作和变体会自动跳过。"
             "`--exclude-ref <ref>` 可重复指定。默认 `--max-chars 8000`，普通翻页把 `next_offset` 传给 `--offset`。会话中 0 表示继续，`null` 表示当前条件已看完。核对组序或相邻帧时省略会话和排除条件。",
             f"4. `{cli} contract check {contract_id}{config_arg}` 修到无 error 并逐条审阅 warn。有状态变化规划或进入修订时，再按需阅读 `src/tags_machine_core/compose_contracts/review_guide.md` 安排独立复核与裁决，复核报告落盘到 `<出图目录>/.contract_review/{contract_id}/reports/`，完成后将 `status: pending` 改为 `status: done`。",

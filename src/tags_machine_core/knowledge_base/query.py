@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 from collections import Counter, defaultdict
+from collections.abc import Sequence
 from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
@@ -15,8 +16,8 @@ from .catalog import (
     CATALOG_DB_FILENAME,
     CatalogDatabase,
     CatalogStore,
+    action_search_fields,
     clean_fts_text,
-    is_boilerplate_description,
 )
 from .config import KnowledgeBaseConfig, _lexical_abspath
 from .folding import (
@@ -57,12 +58,45 @@ _FACET_ORDER = (
     "clothing",
     "character_scope",
 )
-_STAR_RATING_RE = re.compile(r"(?<!\d)([1-5])\s*star(?![a-z0-9])", re.IGNORECASE)
-_STAR_QUALITY_WEIGHT = {5: 3, 4: 2, 3: 1, 0: 0, 2: -1, 1: -2}
 _SERIES_PREFIX_PATTERNS = (
     re.compile(r"^(\d{4}-\d{2}-\d{2}_\d+_.+?)_\d+_"),
     re.compile(r"^(\d{8}_\d{4})_\d+_"),
     re.compile(r"^(\d{8}_\d+)_\d+_"),
+)
+_CAST_EXACT_ALIASES: dict[str, str] = {
+    "1girl": "solo",
+    "1 girl": "solo",
+    "solo girl": "solo",
+    "single": "solo",
+    "mf": "1boy1girl",
+    "fm": "1boy1girl",
+    "ff": "2girls",
+    "ffm": "1boy2girls",
+    "fmf": "1boy2girls",
+    "mff": "1boy2girls",
+    "mmf": "multi_boys1girl",
+    "fmm": "multi_boys1girl",
+    "mfm": "multi_boys1girl",
+    "mmff": "multi_boys2girls",
+    "ffmm": "multi_boys2girls",
+}
+_CAST_BOYS_GIRLS_RE = re.compile(
+    r"^(?:(?P<boys>\d+|multi)\s*boys?\s*(?P<girls>\d+|multi)\s*girls?"
+    r"|(?P<girls2>\d+|multi)\s*girls?\s*(?P<boys2>\d+|multi)\s*boys?"
+    r"|(?P<only_girls>\d+)\s*girls?)$"
+)
+_VALIDATED_FACET_FIELDS = (
+    "phase",
+    "species",
+    "cast",
+    "domain",
+    "subtype",
+    "pose",
+    "environment",
+    "tone",
+    "flags",
+    "clothing",
+    "character_scope",
 )
 
 
@@ -198,14 +232,14 @@ def build_facets(catalog: CatalogHandle) -> dict[str, Any]:
     if db is not None:
         conn = db.connect()
         try:
-            record_count = conn.execute("SELECT COUNT(*) FROM actions WHERE is_canonical = 1").fetchone()[0]
+            record_count = conn.execute("SELECT COUNT(*) FROM actions WHERE has_positive = 1").fetchone()[0]
             collection_count = conn.execute("SELECT COUNT(*) FROM collections").fetchone()[0]
             rows = conn.execute(
                 """
                 SELECT f.field, f.value, COUNT(*) AS cnt
                 FROM action_facets f
                 JOIN actions a ON a.ref = f.ref
-                WHERE a.is_canonical = 1 AND f.field != 'source_root'
+                WHERE a.has_positive = 1 AND f.field != 'source_root'
                 GROUP BY f.field, f.value
                 ORDER BY f.field, cnt DESC, f.value ASC
                 """
@@ -225,8 +259,8 @@ def build_facets(catalog: CatalogHandle) -> dict[str, Any]:
 
     assert isinstance(catalog, LoadedCatalog)
     facets: dict[str, Counter[str]] = defaultdict(Counter)
-    canonical = _canonical_items(catalog.items)
-    for item in canonical:
+    searchable = [item for item in catalog.items if positive_text(item)]
+    for item in searchable:
         _count(facets["source"], item.source.group)
         _count(facets["phase"], item.classification.phase)
         _count(facets["species"], item.classification.species)
@@ -248,7 +282,7 @@ def build_facets(catalog: CatalogHandle) -> dict[str, Any]:
         _count(facets["character_scope"], item.action.character_scope)
     return {
         "schema": "tags-machine-core.action-facets/v1",
-        "record_count": len(canonical),
+        "record_count": len(searchable),
         "collection_count": len(catalog.collections),
         "facets": {
             name: dict(sorted(facets[name].items(), key=lambda pair: (-pair[1], pair[0])))
@@ -258,11 +292,129 @@ def build_facets(catalog: CatalogHandle) -> dict[str, Any]:
 
 
 def search_actions(catalog: CatalogHandle, filters: ActionSearchFilters) -> dict[str, Any]:
+    prepared, warnings = _prepare_search_filters(catalog, filters)
     db = _as_db(catalog)
     if db is not None:
-        return _search_actions_sqlite(db, filters)
-    assert isinstance(catalog, LoadedCatalog)
-    return _search_actions_memory(catalog, filters)
+        result = _search_actions_sqlite(db, prepared)
+    else:
+        assert isinstance(catalog, LoadedCatalog)
+        result = _search_actions_memory(catalog, prepared)
+    if not result["total"] and len(_split_query_tokens(prepared.text)) > 1:
+        warnings.append("当前条件下没有同时命中全部关键词的动作，可保留核心词并减少次要词后重试")
+    if warnings:
+        result["warnings"] = warnings
+    return result
+
+
+def _normalize_cast_token(raw: str) -> str:
+    norm = normalize_search_text(raw)
+    if not norm:
+        return raw.strip()
+    if norm in _CAST_EXACT_ALIASES:
+        return _CAST_EXACT_ALIASES[norm]
+    match = _CAST_BOYS_GIRLS_RE.match(norm)
+    if not match:
+        return raw.strip()
+    only_girls = match.group("only_girls")
+    if only_girls is not None:
+        count = int(only_girls)
+        if count == 1:
+            return "solo"
+        if count in (2, 3):
+            return f"{count}girls"
+        return raw.strip()
+    boys_raw = match.group("boys") or match.group("boys2")
+    girls_raw = match.group("girls") or match.group("girls2")
+    boys_multi = boys_raw == "multi" or int(boys_raw) >= 2
+    girls_multi = girls_raw == "multi" or int(girls_raw) >= 4
+    if not boys_multi:
+        if int(boys_raw) == 1 and not girls_multi and int(girls_raw) in (1, 2, 3):
+            g = int(girls_raw)
+            return "1boy1girl" if g == 1 else f"1boy{g}girls"
+        return raw.strip()
+    if girls_multi:
+        return "multi_boys_multi_girls"
+    g = int(girls_raw)
+    if g == 1:
+        return "multi_boys1girl"
+    if g in (2, 3):
+        return f"multi_boys{g}girls"
+    return raw.strip()
+
+
+def _normalize_cast_values(values: list[str] | None) -> tuple[list[str], list[str]]:
+    if not values:
+        return [], []
+    normalized: list[str] = []
+    warnings: list[str] = []
+    for raw in values:
+        for part in str(raw).split(","):
+            piece = part.strip()
+            if not piece:
+                continue
+            mapped = _normalize_cast_token(piece)
+            if normalize_search_text(mapped) != normalize_search_text(piece) or (
+                mapped != piece and mapped.casefold() != piece.casefold()
+            ):
+                warnings.append(f"cast 别名已自动归一: {piece!r} -> {mapped!r}")
+            if mapped not in normalized:
+                normalized.append(mapped)
+    return normalized, warnings
+
+
+def _known_facet_values(catalog: CatalogHandle, fields: list[str]) -> dict[str, list[str]]:
+    if not fields:
+        return {}
+    db = _as_db(catalog)
+    if db is not None:
+        marks = ",".join("?" for _ in fields)
+        grouped: dict[str, list[str]] = {field: [] for field in fields}
+        with closing(db.connect()) as conn:
+            rows = conn.execute(
+                f"""
+                SELECT f.field, f.value, COUNT(*) AS cnt
+                FROM action_facets f
+                JOIN actions a ON a.ref = f.ref
+                WHERE a.has_positive = 1 AND f.field IN ({marks})
+                GROUP BY f.field, f.value
+                ORDER BY f.field, cnt DESC, f.value ASC
+                """,
+                fields,
+            ).fetchall()
+        for row in rows:
+            grouped[row["field"]].append(row["value"])
+        return grouped
+
+    facets = build_facets(catalog)["facets"]
+    return {field: list(facets.get(field, {}).keys()) for field in fields}
+
+
+def _prepare_search_filters(
+    catalog: CatalogHandle,
+    filters: ActionSearchFilters,
+) -> tuple[ActionSearchFilters, list[str]]:
+    warnings: list[str] = []
+    prepared = filters
+    if filters.cast:
+        norm_cast, cast_warnings = _normalize_cast_values(filters.cast)
+        warnings.extend(cast_warnings)
+        if norm_cast != filters.cast:
+            prepared = filters.model_copy(update={"cast": norm_cast})
+
+    active_fields = [field for field in _VALIDATED_FACET_FIELDS if getattr(prepared, field)]
+    if active_fields:
+        known = _known_facet_values(catalog, active_fields)
+        for field in active_fields:
+            valid_values = known.get(field, [])
+            valid_norms = {normalize_search_text(v) for v in valid_values}
+            for requested in getattr(prepared, field):
+                if normalize_search_text(requested) not in valid_norms:
+                    sample = ", ".join(valid_values[:12])
+                    if len(valid_values) > 12:
+                        sample += f" 等共 {len(valid_values)} 项"
+                    suffix = f"，可用值: {sample}" if sample else ""
+                    warnings.append(f"{field}={requested!r} 在当前索引中无匹配值{suffix}")
+    return prepared, warnings
 
 
 def _search_actions_sqlite(db: CatalogDatabase, filters: ActionSearchFilters) -> dict[str, Any]:
@@ -422,7 +574,7 @@ def _action_page(
         raise ValueError("offset 不能为负，limit 必须是正整数")
     # Keep original indices for collection positions, neighbor distances and scores.
     # A missing position has no action ref, but its member path can still be paged.
-    manual = {_resolve_ref(catalog, ref) for ref in exclude_refs}
+    manual = set(_resolve_refs(catalog, exclude_refs).values())
     excluded_manual = excluded_seen = 0
     distinct = set() if seen_refs is not None else None
     eligible = []
@@ -457,17 +609,29 @@ def _action_page(
     )
 
 
-def _resolve_ref(catalog: CatalogHandle, ref: str) -> str:
-    ref = ref.replace("\\", "/").removeprefix("./")
+def _resolve_refs(catalog: CatalogHandle, refs: Sequence[str]) -> dict[str, str]:
+    """Map input paths to original actions, preserving request order and distinct source refs."""
+    paths = {ref: ref.replace("\\", "/").removeprefix("./") for ref in refs}
+    if not paths:
+        return {}
     db = _as_db(catalog)
+    aliases: dict[str, str] = {}
     if db is None:
-        return next((it.ref for it in catalog.items if ref in it.path_aliases), ref)
-    if db.manifest.relation_version:
+        wanted = set(paths.values())
+        for item in catalog.items:
+            for alias in item.path_aliases:
+                if alias in wanted:
+                    aliases.setdefault(alias, item.ref)
+    elif db.manifest.relation_version:
+        keys = list(dict.fromkeys(paths.values()))
         with closing(db.connect()) as conn:
-            row = conn.execute("SELECT action_ref FROM action_aliases WHERE alias_ref=?", (ref,)).fetchone()
-            if row:
-                return row[0]
-    return ref
+            for start in range(0, len(keys), 500):
+                chunk = keys[start:start + 500]
+                marks = ",".join("?" for _ in chunk)
+                aliases.update(conn.execute(
+                    f"SELECT alias_ref, action_ref FROM action_aliases WHERE alias_ref IN ({marks})", chunk,
+                ))
+    return {ref: aliases.get(path, path) for ref, path in paths.items()}
 
 
 def _group_order(catalog: CatalogHandle, group: str) -> dict[str, int]:
@@ -524,23 +688,7 @@ def _search_actions_memory(catalog: LoadedCatalog, filters: ActionSearchFilters)
             continue
         if not _matches_filters(item, filters):
             continue
-        desc_clean = None if is_boilerplate_description(item.action.description) else item.action.description
-        name_search = clean_fts_text(" ".join(p for p in (item.id, item.action.name, desc_clean) if p))
-        positive_search = clean_fts_text(" ".join(item.action.positive_terms))
-        classify_search = clean_fts_text(
-            " ".join(
-                [
-                    *(p for p in (item.classification.phase, item.classification.cast, item.classification.tone, item.classification.clothing, item.action.character_scope) if p),
-                    *item.classification.domain,
-                    *item.classification.pose,
-                    *item.classification.environment,
-                    *item.classification.flags,
-                ]
-            )
-        )
-        if query_tokens:
-            if not _matches_all_tokens(query_tokens, name_search, positive_search, classify_search):
-                continue
+        name_search, positive_search, classify_search = action_search_fields(item)
         score = _score_search_fields(
             name_search=name_search,
             positive_search=positive_search,
@@ -550,18 +698,48 @@ def _search_actions_memory(catalog: LoadedCatalog, filters: ActionSearchFilters)
         )
         if query_tokens and score == 0:
             continue
-        quality = _star_quality_rank(item.id)
+        quality = star_quality_rank(item.star_rating or extract_star_rating(item.id))
         group_key = _diversity_group_key(item.ref, item.id, item.collections)
         matches.append(_Hit(item.ref, score, item.source_tier, quality, len(item.warnings), group_key))
     return _ranked_result(catalog, matches, filters)
 
 
 def _get_action(catalog: CatalogHandle, ref: str) -> ActionCatalogItem:
-    key = _resolve_ref(catalog, ref)
+    key = _resolve_refs(catalog, [ref])[ref]
     item = _lookup_items(catalog, [key]).get(key)
     if item is None:
         raise KeyError(f"action ref not found: {ref}")
     return item
+
+
+def show_actions(
+    catalog: CatalogHandle,
+    refs: list[str],
+    *,
+    compact: bool = True,
+) -> dict[str, Any]:
+    if not refs:
+        raise ValueError("show 需要至少一个动作 ref")
+    if len(refs) == 1:
+        return show_action(catalog, refs[0], compact=compact)
+
+    resolved = _resolve_refs(catalog, refs)
+    keys = list(dict.fromkeys(resolved.values()))
+    items = _lookup_items(catalog, keys)
+    missing = [ref for ref, key in resolved.items() if key not in items]
+    if not items:
+        raise KeyError(f"action ref not found: {', '.join(missing)}")
+
+    results = [_show_item(catalog, items[key], compact=compact) for key in keys if key in items]
+    payload: dict[str, Any] = {
+        "schema": "tags-machine-core.action-show-batch/v1",
+        "requested_count": len(refs),
+        "returned_count": len(results),
+        "results": results,
+    }
+    if missing:
+        payload["missing"] = missing
+    return payload
 
 
 def show_action(
@@ -571,8 +749,17 @@ def show_action(
     compact: bool = False,
 ) -> dict[str, Any]:
     item = _get_action(catalog, ref)
+    return {
+        "schema": "tags-machine-core.action-show-result/v1",
+        **_show_item(catalog, item, compact=compact),
+    }
+
+
+def _show_item(
+    catalog: CatalogHandle, item: ActionCatalogItem, *, compact: bool,
+) -> dict[str, Any]:
     if compact:
-        return {"schema": "tags-machine-core.action-show-result/v1", **_action_result(item)}
+        return _action_result(item)
 
     # Explicit raw inspection is kept separate from prompt selection.
     ref = item.ref
@@ -617,7 +804,6 @@ def show_action(
         dynamic_warnings,
     )
     return {
-        "schema": "tags-machine-core.action-show-result/v1",
         "catalog_hash": manifest.catalog_hash,
         "item": item.model_dump(by_alias=True, mode="json"),
         "classify": classify if isinstance(classify, dict) else {},
@@ -674,7 +860,8 @@ def list_collections(
         ]
 
     domain_norms = {normalize_search_text(v) for item in (domain or []) for v in str(item).split(",") if v.strip()}
-    cast_norms = {normalize_search_text(v) for item in (cast or []) for v in str(item).split(",") if v.strip()}
+    norm_cast, _ = _normalize_cast_values(cast)
+    cast_norms = {normalize_search_text(v) for v in norm_cast}
     tokens = _split_query_tokens(text)
 
     matches: list[tuple[int, int, str, CatalogCollection]] = []
@@ -786,7 +973,8 @@ def list_categories(
     text: str | None = None, limit: int = 30, offset: int = 0,
 ) -> dict[str, Any]:
     """Count matching physical members, including nodes with identical prompts."""
-    filters = ActionSearchFilters(source=source, cast=cast, domain=domain, collection=collection,
+    norm_cast, _ = _normalize_cast_values(cast if isinstance(cast, list) else ([cast] if cast else None))
+    filters = ActionSearchFilters(source=source, cast=norm_cast, domain=domain, collection=collection,
                                   limit=limit, offset=offset)
     db = _as_db(catalog)
     counts = Counter()
@@ -1003,7 +1191,7 @@ def catalog_status(config: KnowledgeBaseConfig) -> dict[str, Any]:
             stats["legacy_st_count"] = conn.execute("SELECT COUNT(*) FROM actions WHERE source_group != 'new'").fetchone()[0]
             stats["canonical_count"] = conn.execute("SELECT COUNT(*) FROM actions WHERE is_canonical = 1").fetchone()[0]
             stats["searchable_count"] = conn.execute(
-                "SELECT COUNT(*) FROM actions WHERE is_canonical AND has_positive"
+                "SELECT COUNT(*) FROM actions WHERE has_positive = 1"
             ).fetchone()[0]
             stats["legacy_count"] = conn.execute("SELECT COUNT(*) FROM actions WHERE source_group='legacy'").fetchone()[0]
             if manifest.relation_version:
@@ -1017,17 +1205,18 @@ def catalog_status(config: KnowledgeBaseConfig) -> dict[str, Any]:
             stats["stn_total"] = conn.execute("SELECT COUNT(*) FROM collections WHERE kind = 'stn'").fetchone()[0]
             stats["st_indexed"] = conn.execute("SELECT COUNT(*) FROM collections WHERE kind = 'st' AND indexed_member_count > 0").fetchone()[0]
             if has_v2:
-                stats["new_missing_classify"] = conn.execute(
-                    "SELECT COUNT(*) FROM actions WHERE source_group = 'new' AND has_classify = 0"
-                ).fetchone()[0]
+                if not manifest.originals_only:
+                    stats["new_missing_classify"] = conn.execute(
+                        "SELECT COUNT(*) FROM actions WHERE source_group = 'new' AND has_classify = 0"
+                    ).fetchone()[0]
                 stats["star_rated_count"] = conn.execute(
-                    "SELECT COUNT(*) FROM actions WHERE is_canonical = 1 AND star_rating > 0"
+                    "SELECT COUNT(*) FROM actions WHERE has_positive = 1 AND star_rating > 0"
                 ).fetchone()[0]
                 stats["legacy_syntax_count"] = conn.execute(
-                    "SELECT COUNT(*) FROM actions WHERE is_canonical = 1 AND has_legacy_syntax = 1"
+                    "SELECT COUNT(*) FROM actions WHERE has_positive = 1 AND has_legacy_syntax = 1"
                 ).fetchone()[0]
                 stats["style_noise_count"] = conn.execute(
-                    "SELECT COUNT(*) FROM actions WHERE is_canonical = 1 AND has_style_noise = 1"
+                    "SELECT COUNT(*) FROM actions WHERE has_positive = 1 AND has_style_noise = 1"
                 ).fetchone()[0]
         finally:
             conn.close()
@@ -1124,11 +1313,6 @@ def _token_in_field(token: str, field_text: str) -> bool:
     return bool(re.search(rf"(?<![a-z0-9]){re.escape(token)}(?![a-z0-9])", field_text))
 
 
-def _matches_all_tokens(tokens: list[str], name_search: str, positive_search: str, classify_search: str) -> bool:
-    combined = f"{name_search} {positive_search} {classify_search}"
-    return all(_token_in_field(tok, combined) for tok in tokens)
-
-
 def _score_search_fields(
     *,
     name_search: str,
@@ -1146,22 +1330,18 @@ def _score_search_fields(
         if _token_in_field(phrase, positive_search):
             score += 16
     for tok in tokens:
+        # FTS5 can normalize punctuation differently. Check every requested token
+        # against the same fields in both storage backends.
+        before = score
         if _token_in_field(tok, name_search):
             score += 8
         if _token_in_field(tok, positive_search):
             score += 4
         if _token_in_field(tok, classify_search):
             score += 2
+        if score == before:
+            return 0
     return score
-
-
-def _extract_star_rating(name_or_id: str) -> int:
-    match = _STAR_RATING_RE.search(name_or_id or "")
-    return int(match.group(1)) if match else 0
-
-
-def _star_quality_rank(name_or_id: str) -> int:
-    return _STAR_QUALITY_WEIGHT.get(_extract_star_rating(name_or_id), 0)
 
 
 def _diversity_group_key(ref: str, item_id: str, collections: list[str]) -> str:
@@ -1245,10 +1425,6 @@ def _matches_filters(item: ActionCatalogItem, filters: ActionSearchFilters) -> b
 def _has_any(values: list[object], requested: list[str]) -> bool:
     normalized_values = {normalize_search_text(value) for value in values if value is not None}
     return any(normalize_search_text(value) in normalized_values for value in requested)
-
-
-def _canonical_items(items: list[ActionCatalogItem]) -> list[ActionCatalogItem]:
-    return [item for item in items if item.ref == item.canonical_ref]
 
 
 def _count(counter: Counter[str], value: str | None) -> None:

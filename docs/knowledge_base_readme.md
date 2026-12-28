@@ -10,7 +10,17 @@ uv run tm-core kb import --log-level info
 uv run tm-core kb audit
 ```
 
-配置按 `--config`、`TAGS_MACHINE_KB_CONFIG`、`configs/knowledge_base.yaml`、应用配置（通常是 `configs/local.yaml`）的顺序查找。默认动作根为 `<design_root>/动作改2`，索引在 `cache/action_catalog`。导入构建 SQLite + FTS5，成功后原子切换 `current.json`，保留当前及上一份构建。相同内容可复用。日常查询只读当前索引，`show --raw` 额外读取磁盘文件。显式使用 `--session` 时另存本地查阅记录。
+配置查找顺序为 `--config`、`TAGS_MACHINE_KB_CONFIG`、`configs/knowledge_base.yaml`、`TAGS_MACHINE_CONFIG`，最后依次尝试 `configs/local.yaml`、`configs/cloud.yaml` 和 `configs/local.example.yaml`。默认动作根为 `<design_root>/动作改2`，索引在 `cache/action_catalog`。
+
+| 配置文件 | 文件内相对路径的基准 |
+|---|---|
+| 专用 KB 配置 | YAML 所在目录，适用于 `action_root` 和 `catalog_dir` |
+| `configs/` 下的应用配置 | `configs` 的上一级项目目录，适用于 `legacy.design_root` 和 `runtime.cache_dir` |
+| 其他位置的应用配置 | YAML 所在目录 |
+
+绝对路径按原值使用。命令行和两个环境变量都可以指定同一份应用配置。在仓库外运行时，建议传配置文件的绝对路径。工作目录仅影响从哪里找到配置文件。
+
+导入构建 SQLite + FTS5，成功后原子切换 `current.json`，保留当前及上一份构建。相同内容可复用。日常查询只读当前索引，`show --raw` 额外读取磁盘文件。显式使用 `--session` 时另存本地查阅记录。
 
 使用自定义 KB 配置的旧项目可参照 [配置示例](../configs/knowledge_base.example.yaml) 将动作源调整为 `new` 和 `legacy`，设置 `originals_only: true` 后运行 `kb import`。仍显式指定独立实体动作组目录的旧配置保留原扫描规则。没有挂载 legacy、也没有旧库清单的独立旧项目，支持原来的实体 `st_*` 目录。
 
@@ -30,11 +40,30 @@ uv run tm-core kb audit
 ```powershell
 uv run tm-core kb facets
 uv run tm-core kb search --source new --cast solo --pose standing --text umbrella
+uv run tm-core kb search "cross-section" --limit 5
 uv run tm-core kb search --source legacy --cast solo --limit 5
 uv run tm-core kb show "new/雨中撑伞校服回头"
+uv run tm-core kb show "new/雨中撑伞校服回头" "new/20261005_4_01_狐面和服持扇夜立"
 ```
 
-省略来源时查两个库。不同字段取交集，同字段重复指定或用逗号分隔取并集。英文按词匹配，中文按子串匹配，空格分词后所有词都要命中。可用 `--min-star 3`、`--clean-only`、`--character-scope` 缩小范围。
+省略来源时查两个库。不同字段取交集，同字段重复指定或用逗号分隔取并集。`--cast` 兼容 `1girl`、`"1boy 2girls"`、`2boys2girls`、`ffm` 等别名。`search` 会在 `warnings` 中提示归一化结果或未知属性的可用值。可用 `--min-star 3`、`--clean-only`、`--character-scope` 缩小范围。
+
+**搜索词必须全部命中。** 位置关键词与 `--text` 合并查询，英文按词匹配，中文按子串匹配。各词可以分布在名称、正向词和分类中。例如 `kb search rain --text window` 与 `kb search "rain window"` 等价。没有动作同时命中时返回 `total: 0` 和空列表。按任务保留核心动作或道具，逐次减少次要条件后重查。`total` 大于 0 但 `remaining` 为 0 时，先检查手动排除和会话已看数量。
+
+### 查看动作详情
+
+普通 `kb show` 返回正向全文、分类及关系，省略负向词和内部校验字段。显式传 `--raw` 可检查完整源文件和原始记录。
+
+- 传 1 个参数返回单条对象。传 2 个或更多参数时，即使全部指向同一个动作，也返回 `action-show-batch/v1` 批量结构。
+- `requested_count` 记录输入参数数量。先把组内路径、分类路径和历史路径解析成原始 ref，再按首次出现顺序去重。`returned_count` 记录实际返回的动作数。不同原始 ref 即使正向词相同也分别保留。
+- 部分路径找不到时，`missing` 列出缺失的输入路径。全部找不到时命令返回退出码 2。`--raw` 沿用相同的批量规则。
+
+```powershell
+# 同一动作的组内路径和原始路径，批量返回 1 条，requested_count 为 2
+uv run tm-core kb show "stn_20261005_4/01_狐面和服持扇夜立" "new/20261005_4_01_狐面和服持扇夜立"
+```
+
+### 排序与折叠
 
 普通 `search` 先排除指定和已看过的原始 ref，在相关性排序的候选中折叠相似动作，再优先展示每组前 2 个代表项，最后分页。变体不占组内名额。同组第 3 条及以后的代表项排到后面，仍可翻到。优先级对整份结果计算一次。分组取动作所属的第一个动作组，没有动作组时按可识别的作品编号前缀分组，其余各自独立。`--max-per-group 0` 关闭这个排序偏好，`--full` 只关闭折叠。
 
@@ -116,7 +145,7 @@ uv run tm-core kb similar "new/雨中撑伞校服回头" --session $session --mi
 | `returned_count`、`folded` | 本页实际独立展示的条数、附带变体数 |
 | `session`、`session_seen_count`、`remaining_distinct` | 会话名、本次输出后累计看过的不同 ref 数、这次输出前剩余的不同 ref 数 |
 
-`kb status` 的 `stats.searchable_count` 按建库时归一化的正负词组合去重，只统计有正向词的代表节点。`kb search` 的 `total` 逐个统计匹配的原始 ref，之后才按正向词折叠。要看检索实际覆盖了多少动作，请用 `total`。
+`kb status` 的 `stats.searchable_count` 和 `kb facets` 的 `record_count` 都统计有正向词的原始动作数，与无条件 `kb search` 的 `total` 一致。`stats.canonical_count` 按建库时归一化的正负词组合去重，并包含保留供审计的空正向节点。搜索时先对完整命中集做排除、折叠和排序，再按 `--limit`、`--offset` 和字符预算取页。改变页大小不会改变 `total`。
 
 ## 按目录和动作组查询
 
