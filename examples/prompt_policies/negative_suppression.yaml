@@ -58,3 +58,68 @@ rules:
             - internal_view
             - uterine_cross_section
           remove: [cross_section, x_ray]
+        - id: plain_or_hidden_eyes
+          when_any:
+            - empty_eyes
+            - dull_eyes
+            - blank_eyes
+            - dead_eyes
+            - no_pupils
+            - covered_eyes
+            - shaded_face
+            - shadow_over_eyes
+            - constricted_pupils
+            - mind_control
+            - rolling_eyes
+            - head_out_of_frame
+            - headless
+            - faceless
+            - faceless_female
+            - unformed_eyes
+          unless_any: [beautiful_detailed_eyes]
+          remove_artist_positive: [beautiful_detailed_eyes]
+        - id: wide_or_multi_depth
+          when_any:
+            - wide_shot
+            - very_wide_shot
+            - full_body
+            - scenery
+            - landscape
+            - detailed_background
+            - sharp_focus
+            - crowd
+            - multiple_girls
+            - multiple_boys
+            - group_sex
+            - gangbang
+            - 2koma
+            - 3koma
+            - 4koma
+            - 2panels
+            - 3panels
+            - 4panels
+            - split_screen
+            - multiple_views
+          unless_any: [depth_of_field, bokeh]
+          remove_artist_positive: [depth_of_field]
+        - id: wide_or_multi_focus
+          when_any:
+            - wide_shot
+            - very_wide_shot
+            - scenery
+            - landscape
+            - crowd
+            - multiple_girls
+            - multiple_boys
+            - group_sex
+            - gangbang
+            - 2koma
+            - 3koma
+            - 4koma
+            - 2panels
+            - 3panels
+            - 4panels
+            - split_screen
+            - multiple_views
+          unless_any: [solo_focus, character_focus]
+          remove_artist_positive: [character_focus]
