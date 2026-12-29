@@ -49,6 +49,16 @@ rules:
             - three_panels
             - four_panels
             - before_and_after
+            - inset
+            - picture-in-picture
+            - diptych
+            - triptych
+            - split_frame
+            - comic_panel
+            - character_sheet
+            - reference_sheet
+            - multi-view
+            - multiview
           unless_any: [single_panel, single_view]
           remove: [multiple_views, split_screen, multiple_panels, multi_panel, 2koma, 3koma, 4koma, collage]
         - id: cross_section
@@ -64,17 +74,37 @@ rules:
             - dull_eyes
             - blank_eyes
             - dead_eyes
+            - hollow_eyes
+            - lifeless_eyes
+            - unfocused
+            - unfocused_eyes
+            - ahegao
+            - torogao
             - no_pupils
+            - no_eyes
             - covered_eyes
+            - hair_over_eyes
+            - blindfold
+            - blindfolded
             - shaded_face
+            - shadowed_face
             - shadow_over_eyes
             - constricted_pupils
             - mind_control
             - rolling_eyes
+            - rolling_eyes_up
+            - spiral_eyes
+            - heart-shaped_pupils
+            - symbol-shaped_pupils
             - head_out_of_frame
+            - eyes_out_of_frame
+            - cropped_head
+            - cropped_face
+            - lower_face_only
             - headless
             - faceless
             - faceless_female
+            - faceless_male
             - unformed_eyes
           unless_any: [beautiful_detailed_eyes]
           remove_artist_positive: [beautiful_detailed_eyes]
@@ -82,6 +112,9 @@ rules:
           when_any:
             - wide_shot
             - very_wide_shot
+            - long_shot
+            - establishing_shot
+            - panoramic
             - full_body
             - scenery
             - landscape
@@ -90,6 +123,16 @@ rules:
             - crowd
             - multiple_girls
             - multiple_boys
+            - 2girls
+            - 3girls
+            - 2boys
+            - 3boys
+            - 4boys
+            - threesome
+            - ffm_threesome
+            - mmf_threesome
+            - foursome
+            - orgy
             - group_sex
             - gangbang
             - 2koma
@@ -99,18 +142,45 @@ rules:
             - 3panels
             - 4panels
             - split_screen
+            - horizontal_split_screen
+            - vertical_split_screen
+            - multiple_panels
+            - multi_panel
+            - comic_panels
+            - diptych
+            - triptych
+            - split_frame
+            - inset
+            - picture-in-picture
+            - before_and_after
+            - character_sheet
+            - reference_sheet
             - multiple_views
+            - no_depth_of_field
           unless_any: [depth_of_field, bokeh]
           remove_artist_positive: [depth_of_field]
         - id: wide_or_multi_focus
           when_any:
             - wide_shot
             - very_wide_shot
+            - long_shot
+            - establishing_shot
+            - panoramic
             - scenery
             - landscape
             - crowd
             - multiple_girls
             - multiple_boys
+            - 2girls
+            - 3girls
+            - 2boys
+            - 3boys
+            - 4boys
+            - threesome
+            - ffm_threesome
+            - mmf_threesome
+            - foursome
+            - orgy
             - group_sex
             - gangbang
             - 2koma
@@ -120,6 +190,69 @@ rules:
             - 3panels
             - 4panels
             - split_screen
+            - horizontal_split_screen
+            - vertical_split_screen
+            - multiple_panels
+            - multi_panel
+            - comic_panels
+            - diptych
+            - triptych
+            - split_frame
+            - inset
+            - picture-in-picture
+            - before_and_after
+            - character_sheet
+            - reference_sheet
             - multiple_views
           unless_any: [solo_focus, character_focus]
           remove_artist_positive: [character_focus]
+        - id: allow_blush
+          when_any:
+            - blush
+            - heavy_blush
+            - light_blush
+            - slight_blush
+            - cheek_blush
+            - full-face_blush
+            - ear_blush
+            - nose_blush
+            - blushing
+            - flushed
+            - red_cheeks
+            - blush_stickers
+          remove: [blush, nose_blush]
+        - id: monochrome_manga
+          when_any:
+            - monochrome
+            - greyscale
+            - grayscale
+            - black_and_white
+            - halftone
+            - screentone
+            - dithering
+          unless_any: [anime_coloring, anime_colored, colored, full_color]
+          remove_artist_positive: [anime_coloring, anime_colored]
+          remove: [dithering, halftone, screentone]
+        - id: minimal_background
+          when_any:
+            - white_background
+            - simple_background
+            - plain_background
+            - solid_background
+            - blank_background
+            - negative_space
+            - blank_page
+          remove: [negative_space, blank_page]
+        - id: soft_or_bright_lighting
+          when_any:
+            - bright_lighting
+            - bright
+            - soft_lighting
+            - flat_lighting
+            - even_lighting
+            - flat_color
+            - daylight
+            - overcast
+            - diffused_lighting
+          unless_any: [sidelighting, dramatic_shadows, chiaroscuro, dark, night, dim_lighting, dimly_lit]
+          remove_artist_positive: [sidelighting, dramatic_shadows]
